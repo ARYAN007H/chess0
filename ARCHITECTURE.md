@@ -1,9 +1,9 @@
 # Chess0 — Architecture
 
-A from-scratch TypeScript chess engine with a full web workbench, a
-zero-local-compute NNUE training pipeline, and a self-play tuning loop.
-This document maps the territory: what lives where, how the pieces talk,
-and which invariants hold the whole thing together.
+Chess0 combines a from-scratch TypeScript chess engine, a browser workbench,
+NNUE training tools, and self-play tuning workflows. This document maps the
+system: what lives where, how the pieces interact, and which invariants hold
+the engine together.
 
 For a feature tour see the [README](README.md); for contribution mechanics
 see [CONTRIBUTING.md](CONTRIBUTING.md); for AI-agent operating rules see
@@ -23,7 +23,7 @@ graph TB
     subgraph Workers["Browser — Web Worker(s)"]
         W["EngineClient pool<br/>(lazy SMP fan-out)"]
         SEARCH["search / searchV2 / searchV3"]
-        EVAL["psto · evalV2 · evalV3 · nnue"]
+        EVAL["PeSTO · evalV2 · evalV3 · NNUE"]
         W --> SEARCH --> EVAL
     end
 
@@ -32,9 +32,10 @@ graph TB
     end
 
     subgraph Plane["CI / offline plane"]
-        TUNE["texel-tune → match → tune-session<br/>(self-chaining on Actions)"]
-        TRAIN["Python NNUE pipeline<br/>sample → label → train → quantize"]
-        TRAIN -. "data/nnue-v1.bin" .-> EVAL
+        TUNE["tune-session<br/>Texel tune → SPRT match gate"]
+        TRAIN["NNUE pipeline<br/>generate → label → train → verify"]
+        TRAIN -->|"reviewed and synced"| NET["public/nnue-v1.bin"]
+        NET -.-> EVAL
     end
 
     UI -- "uci move / go" --> W
@@ -48,8 +49,8 @@ Workers, so the interface never freezes while the engine thinks.
 
 ## Engine core (`src/engine/`)
 
-Pure TypeScript — no React, no DOM, no I/O. Everything below allocates
-nothing on the hot path.
+Pure TypeScript — no React, no DOM, no I/O. The engine uses typed arrays and
+preallocated state to limit hot-path allocation.
 
 ### Board & moves (`types.ts`)
 
@@ -87,7 +88,7 @@ check evasions. Verified against the 6 standard perft positions plus a
 
 | File | What it is |
 | --- | --- |
-| `psto.ts` + `eval.ts` | PeSTO tapered eval (mg/eg PSTs blended by phase), incremental — ~8 ns/call |
+| `psto.ts` + `eval.ts` | PeSTO tapered eval (mg/eg PSTs blended by phase), incrementally maintained |
 | `evalV2.ts` | Extended eval: pawn structure, bishop pair, rook files, mobility, king safety |
 | `evalV3.ts` | The v3 evaluation; optionally **delegates to NNUE** when an override net is set (see below) |
 | `see.ts` | Static exchange evaluation, used by v2/v3 pruning and ordering |
@@ -114,14 +115,17 @@ calculates a stronger novelty. It also powers the UI opening explorer
   keeps four H1-wide accumulators per ply on the position stack —
   slot layout `[V0W | V0B | V1W | V1B]` (white/black placements under both
   weight tables). Updates are per-move deltas; eval time reads two slots.
-- Weights load from `data/nnue-v1.bin` (little-endian, magic `C0NNUE01`,
-  header carries `IN/H1/H2/QA/QB/SCALE` so the runtime validates the file).
+- The little-endian network file includes its dimensions and quantization
+  parameters in the header. The loader supports `C0NNUE01` (ClippedReLU) and
+  `C0NNUE02` (Squared ClippedReLU) and validates the header before use.
 - The feature extraction and every quantization step are **mirrored
-  bit-for-bit in `training/nnue_train.py`**; `scripts/nnue-verify.ts` gates
-  TS ↔ Python parity after every training run.
-- Today the net is used as a validated **eval override for v3 in engine
-  matches** (`scripts/match.ts` mode `v3nnue`) while it banks rating games;
-  the browser build runs the hand-written eval.
+  bit-for-bit in `training/nnue_train.py`**. `scripts/nnue-verify.ts` prints
+  TypeScript reference evaluations for comparison with the trainer output;
+  `.github/workflows/nnue-smoke.yml` automates this comparison when run.
+- In the browser, the worker fetches `public/nnue-v1.bin` and installs it as
+  the v3 evaluation override. If the fetch or load fails, search continues
+  with the hand-written evaluation. Offline tools such as `scripts/match.ts`
+  load candidate weights from `data/nnue-v1.bin` for validation.
 
 ## Worker protocol & lazy SMP (`engineClient.ts`, `enginePool.ts`)
 
@@ -169,31 +173,41 @@ one port (3000). In production it serves `dist/` statically.
 
 ## Training plane (`training/`, `scripts/gen-nnue-data.ts`)
 
-Zero local compute: GitHub Actions does data, free Kaggle GPUs train.
+The data tools support self-play NDD1 files and external CSV or Parquet
+evaluation datasets. The typical path is:
 
-1. **Sample** the Lichess open game database into a uniform position corpus
-   (`training/build_uniform_sample.py`)
-2. **Label** with Stockfish (`training/sf_label.py`), or start from the
-   pre-labeled Stockfish Kaggle dataset
-3. **Train** quantization-aware PyTorch net (`training/nnue_train.py`);
-   supports distillation fine-tuning (`--resume`)
-4. **Verify** (`scripts/nnue-verify.ts`, POV-audited data loaders — every
-   `.bin` data path checks piece/color perspective)
+1. **Generate** self-play positions and search-score labels with
+   `scripts/gen-nnue-data.ts`; `.github/workflows/nnue-data.yml` can run the
+   generator in shards.
+2. **Optionally relabel** an NDD1 corpus with Stockfish using
+   `training/nnue_to_fen.py` and `training/sf_label.py`.
+3. **Train** and export a quantized network with `training/nnue_train.py`.
+4. **Verify** TypeScript/Python parity by comparing `scripts/nnue-verify.ts`
+   output with the trainer's reference evaluations; the smoke workflow runs
+   this comparison automatically when dispatched. Then evaluate candidates with the match
+   harness.
+5. **Install an accepted network** at `public/nnue-v1.bin`; the browser worker
+   loads that asset. `scripts/sync-champion-net.ts` copies the candidate from
+   the data directory.
 
-Full runbook with click-by-click instructions: [training/README.md](training/README.md).
+See [training/README.md](training/README.md) for file formats and commands.
 
 ## Tuning plane (`scripts/tune-*.ts`)
 
-The engine improves itself:
+The tuning workflow compares evaluation parameter sets through corpus tuning
+and played matches:
 
-1. `texel-tune.ts` — texel-gradient tuning of eval parameters on quiet
-   positions (compact corpus, time-budgeted)
-2. `match.ts` — champion/challenger engine matches (80 games, ≥ 60 % score
-   to accept, wall-budget safety stops), SPRT-style
-3. `tune-session.ts` — chains the cycle: tune → gate → publish accepted
-   champion to `main` → pick up the next parameter set
-4. `.github/workflows/tune.yml` runs these as **matrix-parallel overnight
-   self-chaining sessions**, so `main` gets stronger autonomously
+1. `texel-tune.ts` tunes v2 or v3 evaluation parameters from a self-play
+   corpus.
+2. `match.ts` compares the challenger with the current champion. The workflow
+   uses a sequential probability ratio test (SPRT) and can stop when the
+   evidence reaches an acceptance or rejection boundary.
+3. `tune-session.ts` runs the tune and match steps, updating the champion only
+   when the challenger passes the gate.
+4. `.github/workflows/tune.yml` generates corpus shards, runs the session,
+   runs `npm test`, and pushes accepted parameters to `main`. Successful
+   sessions dispatch another run unless the engine's stop variable is set;
+   scheduled runs act as a recovery path if a dispatch is missed.
 
 ## Verification layers
 
@@ -201,9 +215,9 @@ The engine improves itself:
 | --- | --- | --- |
 | Perft | `npm run perft` | move generation is exactly correct (6 standard + 14 edge-case positions) |
 | Unit gates | `npm test` | FEN round-trips, make/unmake incremental state, eval mirror symmetry, known mates, SAN, insufficient material, NNUE accumulator regression |
-| Parity | `npx tsx scripts/nnue-verify.ts` | TS NNUE inference ≡ Python trainer reference evals |
+| Parity | `npx tsx scripts/nnue-verify.ts` | Prints fixed-position TS NNUE evals for comparison; `nnue-smoke.yml` checks them against Python output |
 | Bench | `npm run bench` | v1 ≥ 1 M nps and depth ≥ 9 @ 1 s gate; v2/v3 tracked for regressions |
-| Play | `npx tsx scripts/match.ts` | strength changes actually win games (80-game gate) |
+| Play | `npx tsx scripts/match.ts` | compares engine variants in paired games; supports SPRT gates |
 
 ## Design invariants (the laws)
 
@@ -217,5 +231,5 @@ The engine improves itself:
    `nnue_train.py` must never diverge; change both or neither.
 5. **POV auditing** — every data path that touches pieces/colors is gated
    against perspective bugs.
-6. **Strength changes need games** — eval/search modifications earn their
-   way in through the 80-game match gate, not vibes.
+6. **Strength changes need games** — assess evaluation and search changes
+   with paired engine matches; the tuning workflow uses an SPRT gate.

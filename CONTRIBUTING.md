@@ -1,96 +1,69 @@
 # Contributing to Chess0
 
-Thanks for your interest! Chess0 is a from-scratch chess engine and
-workbench — no chess libraries anywhere — and there's genuinely fun work at
-every layer: the engine core, the React UI, the NNUE pipeline, and the
-self-tuning loop.
+Chess0 is a TypeScript chess engine with a React workbench and NNUE training
+tools. Contributions are welcome across the engine, interface, training
+pipeline, tests, and documentation.
 
-New here? Read [ARCHITECTURE.md](ARCHITECTURE.md) for the map of the
-codebase, then come back. If you work with AI coding agents, also see
-[AGENTS.md](AGENTS.md) — this repo has an established multi-agent workflow.
+Start with the [architecture guide](ARCHITECTURE.md) for a map of the
+codebase. Read [AGENTS.md](AGENTS.md) when using a coding agent and
+[training/README.md](training/README.md) for NNUE data or training work.
 
 ## Getting started
 
 ```bash
-git clone <your fork>
-cd chess0
-npm install        # or: bun install
-npm run dev        # app + multiplayer server at http://localhost:3000
-npm test           # correctness suite
+npm install
+npm run dev
+npm test
 npm run perft:quick
 ```
 
-If all gates pass on a fresh clone, your environment is right.
+Run these commands from your fork's checkout. The development command starts
+the web app and multiplayer server on port 3000.
 
-## Finding something to work on
+## Areas to contribute
 
-- **[ROADMAP.md](ROADMAP.md)** tracks the strength roadmap (texel tuning →
-  NNUE → distillation → bigger nets → optional native core).
-- Good first contributions that don't require engine PhD:
-  - **UI polish** — the workbench is actively developed; check both themes
-  - **Puzzle & lesson content** — `src/engine/puzzles.ts`,
-    `src/engine/lessons.ts` are data-driven and easy to extend
-  - **Opening book data** — expand `src/engine/bookV3.ts` repertoire
-  - **Docs & examples** — corrections are as welcome as features
-  - **Test coverage** — edge cases in SAN, FEN, draw detection, analysis
-- Engine-eval/search changes are welcome too, but they must pass the
-  strength gate (see below) — ideas alone don't move Elo, games do.
+- Interface improvements and accessibility
+- Puzzle, lesson, and opening-book content
+- Engine correctness, evaluation, and search
+- NNUE tooling and training documentation
+- Tests and examples
 
-## The rules of the engine
+## Engine invariants
 
-1. `src/engine/` contains **no DOM, React, or I/O** — it must keep running
-   in a Web Worker and under UCI (`npm run uci`).
-2. **Zero allocation on the hot path** — packed 32-bit moves, typed arrays,
-   preallocated undo stacks.
-3. **Incremental == recomputed** — board, Zobrist hash, eval accumulators,
-   piece counts and NNUE accumulators are maintained incrementally and
-   verified by random-walk tests. If you add cached state, add such a test.
-4. **NNUE parity** — `src/engine/nnue.ts` and `training/nnue_train.py`
-   mirror each other bit-for-bit. Change both or neither, and run
-   `npx tsx scripts/nnue-verify.ts`.
+1. `src/engine/` has no DOM, React, or I/O dependencies; the engine runs in a Web Worker and through UCI (`npm run uci`).
+2. Keep the search hot path allocation-conscious and use the existing packed moves and preallocated state.
+3. Incrementally maintained state must match a from-scratch recomputation; add coverage when introducing cached state.
+4. The NNUE inference and trainer specifications must remain aligned. After changing either implementation, compare the TypeScript reference evals from `npx tsx scripts/nnue-verify.ts` with the Python output; the NNUE smoke workflow automates this comparison when run.
 
-## Gates before every PR
+## Checks before a pull request
 
-| Command | When |
+| Command | When to run |
 | --- | --- |
-| `npx tsc --noEmit` | always |
-| `npm test` | always |
-| `npm run perft` | if you touched `position.ts`, `movegen.ts` or `types.ts` |
-| `npm run bench` | if you touched eval/search — cite the numbers in your PR |
-| `npx tsx scripts/nnue-verify.ts` | if you touched the NNUE pair |
-| manual look in light + dark | if you touched UI |
+| `npx tsc --noEmit` | Every source change |
+| `npm test` | Engine, UI, or script changes |
+| `npm run perft` | Move-generation or position-state changes |
+| `npm run bench` | Evaluation or search changes; include results in the PR |
+| `npx tsx scripts/nnue-verify.ts` | Print TS reference evals after NNUE changes; compare with Python output (the smoke workflow automates the comparison when run) |
+| Visual review in light and dark themes | UI changes |
 
-Paste the relevant gate output into your PR description. Strength claims
-("my eval change is +30 Elo") need a reproducible run:
-`npx tsx scripts/match.ts --help` shows the champion/challenger harness
-(80 games, ≥ 60 % to accept).
+Engine strength claims should include a reproducible match run. The usage
+comment at the top of `scripts/match.ts` lists its command-line options.
 
-## Process
+## Pull request process
 
-1. **Fork & branch** from `main` — `feat/<topic>`, `fix/<topic>`, `docs/<topic>`.
-2. **Small, focused PRs** — one idea per PR; a bug fix shouldn't refactor
-   three files along the way.
-3. **Commit style** matches history: `feat:`, `fix:`, `docs:`, `chore:`,
-   `tune:`, `harden:` prefixes, imperative mood, under ~72 chars.
-4. **Describe the why** — especially for engine changes: what did you try,
-   what did the gate say, what did you reject?
-5. CI runs on your PR; a maintainer reviews. For anything touching the
-   tuning/data pipelines, ping the maintainer first — those workflows have
-   cost and safety implications (see AGENTS.md §CI workflows).
+1. Fork the repository and create a focused branch from `main` (`feat/<topic>`, `fix/<topic>`, or `docs/<topic>`).
+2. Keep each pull request focused on one change.
+3. Use an imperative commit subject with a project prefix such as `feat:`, `fix:`, `docs:`, or `chore:`.
+4. Explain the problem, the change, and the relevant verification results.
+5. Ask the maintainer before dispatching tuning or data workflows, which can use substantial Actions time.
 
-## Style notes
+## Code style
 
-- TypeScript strict mode; match the surrounding code's comment density and
-  naming. Spec blocks at the top of engine files are load-bearing — update
-  them when you change the code they describe.
-- UI styling goes through the **semantic token system** in `src/index.css`
-  (`bg-surface`, `text-ink-2`, `border-line`, …) — no new arbitrary hex
-  colors, and every screen should look deliberate in both themes.
-- No new runtime dependencies without discussion first.
+- Follow the surrounding TypeScript style and keep strict type checking enabled.
+- Keep engine modules independent from the UI and server.
+- Use the semantic color tokens in `src/index.css`; check changes in both light and dark themes.
+- Avoid new runtime dependencies without maintainer discussion.
 
-## Conduct & questions
+## Conduct and documentation
 
-Be decent — the short version of the
-[Code of Conduct](CODE_OF_CONDUCT.md) is: critique code, not people.
-If something in the docs is wrong or stale, that's a bug — open an issue or
-PR against it.
+Follow the [Code of Conduct](CODE_OF_CONDUCT.md). If you find an error in the documentation, a focused correction is welcome.
