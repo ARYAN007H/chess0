@@ -1,24 +1,28 @@
 /**
- * Comprehensive 400+ Lesson Interactive Chess Academy Curriculum (`src/engine/lessons.ts`)
+ * Comprehensive 330-Lesson Interactive Chess Academy Curriculum (`src/engine/lessons.ts`)
  * + Real-Time Coach Move Explanation Generator for Learn Mode.
  *
- * Covers 16 structured courses from Beginner to Master (416 interactive on-board lessons total):
+ * Covers 15 structured courses from Beginner to Master (330 interactive on-board lessons total):
  *   1. Piece Mechanics & Board Vision
  *   2. Opening Golden Principles & Tempo
  *   3. Essential Checkmate Patterns
- *   4. Tactical Weapons I: Forks, Pins & Skewers
- *   5. Tactical Weapons II: Discovered Attacks & Deflection
- *   6. Classical Open Games (1.e4 e5): Italian, Ruy Lopez & Scotch
- *   7. Sicilian Defense Mastery (1.e4 c5): Najdorf, Dragon, Sveshnikov & Alapin
- *   8. Semi-Open Defenses: French, Caro-Kann, Scandinavian & Pirc
- *   9. Queen's Pawn Systems (1.d4): Queen's Gambit, Slav, London & Catalan
- *  10. Hypermodern & Indian Defenses: King's Indian, Nimzo-Indian & Grünfeld
- *  11. Flank Openings & Gambits: English, Réti, Benko & Vienna
- *  12. Positional Middlegame Strategy: Outposts, Open Files & Bishop Pair
- *  13. Pawn Structure Blueprints: IQP, Carlsbad, Pawn Chains & Passed Pawns
- *  14. Art of the King Attack: Greek Gift, Sacrifices & Mating Storms
- *  15. Fundamental Pawn Endgames: Opposition, Key Squares & Rule of the Square
- *  16. Rook Endgames & Immortal Grandmaster Masterpieces
+ *   4. Tactical Weapons: Discovered Attacks & Deflection
+ *   5. Classical Open Games (1.e4 e5): Italian, Ruy Lopez & Scotch
+ *   6. Sicilian Defense Mastery (1.e4 c5): Najdorf, Dragon, Sveshnikov & Alapin
+ *   7. Semi-Open Defenses: French, Caro-Kann, Scandinavian & Pirc
+ *   8. Queen's Pawn Systems (1.d4): Queen's Gambit, Slav, London & Catalan
+ *   9. Hypermodern & Indian Defenses: King's Indian, Nimzo-Indian & Grünfeld
+ *  10. Flank Openings & Gambits: English, Réti, Benko & Vienna
+ *  11. Positional Middlegame Strategy: Outposts, Open Files & Bishop Pair
+ *  12. Pawn Structure Blueprints: IQP, Carlsbad, Pawn Chains & Passed Pawns
+ *  13. Art of the King Attack: Greek Gift, Sacrifices & Mating Storms
+ *  14. Fundamental Pawn Endgames: Opposition, Key Squares & Rule of the Square
+ *  15. Rook Endgames & Immortal Grandmaster Masterpieces
+ *
+ * The former "Forks, Pins & Skewers" course was removed: its themes live in
+ * puzzle batches 04-10, which are still empty stubs, so the course shipped
+ * with zero steps. Course IDs stay stable for persisted progress; display
+ * numbers are contiguous after the removal.
  */
 
 import type { Position } from './position';
@@ -246,21 +250,9 @@ function buildFullAcademyCurriculum(): AcademyModule[] {
       ),
     },
     {
-      id: 'course-04-tactics-forks-pins',
-      category: 'Tactical Vision',
-      title: '4. Tactical Weapons I: Forks, Pins & Skewers',
-      difficulty: 'Intermediate',
-      summary: 'Exploit geometric alignments with Knight Royal Forks, absolute file pins, and long-range skewers.',
-      steps: buildStepsFromThemes(
-        ['Royal Fork', 'Pin & Win', 'Skewer & X-Ray'],
-        28,
-        'Spot the Geometric Double Attack',
-      ),
-    },
-    {
       id: 'course-05-tactics-discovered-deflection',
       category: 'Tactical Vision',
-      title: '5. Tactical Weapons II: Discovered Attacks & Deflection',
+      title: '4. Tactical Weapons: Discovered Attacks & Deflection',
       difficulty: 'Intermediate',
       summary: 'Unleash windmills, discovered checks, and overloading deflection sacrifices.',
       steps: buildStepsFromThemes(
@@ -272,7 +264,7 @@ function buildFullAcademyCurriculum(): AcademyModule[] {
     {
       id: 'course-06-open-games',
       category: 'Opening Theory',
-      title: '6. Classical Open Games (1.e4 e5): Italian, Ruy Lopez & Scotch',
+      title: '5. Classical Open Games (1.e4 e5): Italian, Ruy Lopez & Scotch',
       difficulty: 'Intermediate',
       summary: 'Move-by-move mastery of the Giuoco Piano, Two Knights, Ruy Lopez Berlin/Morphy, and Scotch Game.',
       steps: buildStepsFromOpeningLines(openGamesLines, 28),
@@ -280,7 +272,7 @@ function buildFullAcademyCurriculum(): AcademyModule[] {
     {
       id: 'course-07-sicilian-mastery',
       category: 'Opening Theory',
-      title: '7. Fighting the Sicilian Defense: Najdorf, Dragon & Sveshnikov',
+      title: '6. Fighting the Sicilian Defense: Najdorf, Dragon & Sveshnikov',
       difficulty: 'Intermediate',
       summary: 'Master the sharpest weapon in chess from both White and Black perspectives.',
       steps: buildStepsFromOpeningLines(sicilianLines, 28),
@@ -288,7 +280,7 @@ function buildFullAcademyCurriculum(): AcademyModule[] {
     {
       id: 'course-08-semi-open-defenses',
       category: 'Opening Theory',
-      title: '8. Solid Defenses: French, Caro-Kann, Scandinavian & Pirc',
+      title: '7. Solid Defenses: French, Caro-Kann, Scandinavian & Pirc',
       difficulty: 'Intermediate',
       summary: 'Build an unbreakable repertoire with the Caro-Kann Advance/Classical and French Winawer/Tarrasch.',
       steps: buildStepsFromOpeningLines(semiOpenLines, 26),
@@ -296,7 +288,7 @@ function buildFullAcademyCurriculum(): AcademyModule[] {
     {
       id: 'course-09-queens-pawn',
       category: 'Opening Theory',
-      title: '9. Queen’s Pawn Mastery (1.d4): QGD, Slav, London & Catalan',
+      title: '8. Queen’s Pawn Mastery (1.d4): QGD, Slav, London & Catalan',
       difficulty: 'Intermediate',
       summary: 'Learn the strategic nuances of the Queen’s Gambit Declined, Slav Defense, London System, and Catalan.',
       steps: buildStepsFromOpeningLines(queensPawnLines, 28),
@@ -304,7 +296,7 @@ function buildFullAcademyCurriculum(): AcademyModule[] {
     {
       id: 'course-10-indian-defenses',
       category: 'Opening Theory',
-      title: '10. Hypermodern & Indian Defenses: KID, Nimzo-Indian & Grünfeld',
+      title: '9. Hypermodern & Indian Defenses: KID, Nimzo-Indian & Grünfeld',
       difficulty: 'Advanced',
       summary: 'Control the center from afar and launch dynamic counterattacks with Indian setups.',
       steps: buildStepsFromOpeningLines(indianLines, 26),
@@ -312,7 +304,7 @@ function buildFullAcademyCurriculum(): AcademyModule[] {
     {
       id: 'course-11-flank-openings',
       category: 'Opening Theory',
-      title: '11. Flank Openings & Gambits: English, Réti & Benko',
+      title: '10. Flank Openings & Gambits: English, Réti & Benko',
       difficulty: 'Advanced',
       summary: 'Master flexible transpositions and long-term queenside pressure.',
       steps: [
@@ -323,7 +315,7 @@ function buildFullAcademyCurriculum(): AcademyModule[] {
     {
       id: 'course-12-positional-middlegame',
       category: 'Positional Strategy',
-      title: '12. Positional Middlegame Strategy: Outposts & Open Files',
+      title: '11. Positional Middlegame Strategy: Outposts & Open Files',
       difficulty: 'Advanced',
       summary: 'Plant unassailable knights on central outposts, seize open files, and activate the bishop pair.',
       steps: [
@@ -341,7 +333,7 @@ function buildFullAcademyCurriculum(): AcademyModule[] {
     {
       id: 'course-13-pawn-structures',
       category: 'Positional Strategy',
-      title: '13. Pawn Structure Blueprints: Passed Pawns & Breakthroughs',
+      title: '12. Pawn Structure Blueprints: Passed Pawns & Breakthroughs',
       difficulty: 'Advanced',
       summary: 'Understand Isolated Queen’s Pawns, pawn chains, and creating outside passed pawns.',
       steps: buildStepsFromThemes(
@@ -353,7 +345,7 @@ function buildFullAcademyCurriculum(): AcademyModule[] {
     {
       id: 'course-14-king-attack',
       category: 'King Attack',
-      title: '14. Art of the King Attack: Greek Gift & Sacrificial Storms',
+      title: '13. Art of the King Attack: Greek Gift & Sacrificial Storms',
       difficulty: 'Advanced',
       summary: 'Rip open the castled king’s fortress with classical bishop, knight, and queen sacrifices.',
       steps: buildStepsFromThemes(
@@ -365,7 +357,7 @@ function buildFullAcademyCurriculum(): AcademyModule[] {
     {
       id: 'course-15-pawn-endgames',
       category: 'Endgame Mastery',
-      title: '15. Fundamental Endgames: Opposition, Key Squares & Promotion',
+      title: '14. Fundamental Endgames: Opposition, Key Squares & Promotion',
       difficulty: 'Master',
       summary: 'Master direct and distant opposition, the Rule of the Square, and pawn breakthroughs.',
       steps: [
@@ -391,7 +383,7 @@ function buildFullAcademyCurriculum(): AcademyModule[] {
     {
       id: 'course-16-gm-masterpieces',
       category: 'Endgame Mastery',
-      title: '16. Immortal Grandmaster Masterpieces & Deep Combinations',
+      title: '15. Immortal Grandmaster Masterpieces & Deep Combinations',
       difficulty: 'Master',
       summary: 'Replay the greatest sacrificial finishes of Morphy, Philidor, Légal, Boden, and Kasparov.',
       steps: buildStepsFromThemes(
@@ -405,6 +397,8 @@ function buildFullAcademyCurriculum(): AcademyModule[] {
   return modules;
 }
 
+// IDs are stable so persisted lesson progress survives curriculum edits; the
+// display numbers above are the current contiguous ordering.
 export const ACADEMY_MODULES: AcademyModule[] = buildFullAcademyCurriculum();
 
 export const TOTAL_ACADEMY_LESSONS: number = ACADEMY_MODULES.reduce(
