@@ -1,0 +1,54 @@
+name: Perft
+
+# Move-generation correctness gate.
+#
+#   npm run perft      6 standard CPW positions + 14 edge cases (~6s locally)
+#   npm run perft:deep start position perft(6) = 119,060,324 nodes (~15-60s)
+#
+# The standard suite already covers depth-6 edge cases; the deep gate adds the
+# canonical start-position count that the lower-depth cases cannot exercise at
+# scale. It runs here rather than inside `npm test` so the fast gates stay fast.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/engine/**'
+      - 'scripts/perft.ts'
+      - 'package.json'
+      - '.github/workflows/perft.yml'
+  pull_request:
+    paths:
+      - 'src/engine/**'
+      - 'scripts/perft.ts'
+      - 'package.json'
+      - '.github/workflows/perft.yml'
+  workflow_dispatch:
+  schedule:
+    - cron: '0 5 * * 1' # weekly backstop
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perft-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  perft:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - run: bun install --frozen-lockfile
+
+      - name: Standard and edge-case suite
+        run: npm run perft
+
+      - name: Start position perft(6)
+        run: npm run perft:deep

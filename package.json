@@ -12,6 +12,7 @@
     "test": "tsx scripts/test.ts && tsx --test src/engine/nnue.test.ts && tsx --test src/engine/catalog.test.ts",
     "perft": "tsx scripts/perft.ts",
     "perft:quick": "tsx scripts/perft.ts --quick",
+    "perft:deep": "tsx scripts/perft.ts --deep",
     "bench": "tsx scripts/bench.ts",
     "uci": "tsx scripts/uci.ts"
   },
