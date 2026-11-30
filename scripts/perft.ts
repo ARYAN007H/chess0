@@ -103,6 +103,24 @@ export const EXTENDED_SUITE: PerftCase[] = [
   { name: 'double-check', fen: '8/8/2k5/5q2/5n2/8/5K2/8 b - - 0 1', depth: 4, expected: 23527 },
 ];
 
+/**
+ * Deep gate: the start position at perft(6) = 119,060,324 nodes.
+ *
+ * The standard suite stops at perft(5) (4,865,609) for this position. The
+ * deep gate runs the same rules layer an order of magnitude larger, so a
+ * single wrong leaf that happens to cancel at lower depth still shows up.
+ * It takes ~15-60s depending on the machine, so it is opt-in via `--deep`
+ * and runs on its own CI job instead of on every full-suite invocation.
+ */
+export const DEEP_CASES: PerftCase[] = [
+  {
+    name: 'startpos d6',
+    fen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+    depth: 6,
+    expected: 119060324,
+  },
+];
+
 export function runCase(c: PerftCase, verbose = true): boolean {
   const pos = newStartPosition();
   parseFen(pos, c.fen);
@@ -146,6 +164,21 @@ function main() {
       total += nodes;
     }
     console.log('total', total.toLocaleString());
+    return;
+  }
+
+  if (args[0] === '--deep') {
+    console.log('=== Deep perft gate ===');
+    let allOk = true;
+    const t0 = performance.now();
+    for (const c of DEEP_CASES) allOk = runCase(c) && allOk;
+    const elapsed = ((performance.now() - t0) / 1000).toFixed(1);
+    console.log(
+      allOk
+        ? `\nDEEP SUITE: PASS in ${elapsed}s`
+        : `\nDEEP SUITE: FAIL (${elapsed}s)`,
+    );
+    if (!allOk) process.exit(1);
     return;
   }
 
