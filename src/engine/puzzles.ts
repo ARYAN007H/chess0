@@ -1,5 +1,5 @@
 /**
- * Puzzle catalog — 500 handcrafted tactical puzzles, engine-verified.
+ * Puzzle catalog — 150 handcrafted tactical puzzles, engine-verified.
  *
  * Every puzzle in `src/engine/puzzleData/` is handcrafted with a forced,
  * unique solution, proven by scripts/verify-puzzles.ts. Positions are
@@ -15,10 +15,12 @@
  *     material: decisive search margin),
  *   - every opponent reply in the stored line is the engine's best defense.
  *
- * Batch layout (50 puzzles per file):
+ * Authored batches (50 puzzles per file):
  *   batch-01  Back-Rank Mate / Deflection
  *   batch-02  Mating Net
  *   batch-03  Mating Net / Smothered / Arabian / Greek Gift
+ *
+ * Planned batches (04-10) — files exist but are empty stubs:
  *   batch-04  Greek Gift / Queen Sacrifice / Interference
  *   batch-05  Royal Fork / Fork & Double Attack
  *   batch-06  Fork & Double Attack / Pin & Win / Skewer & X-Ray
