@@ -26,12 +26,15 @@
  */
 
 import type { Position } from './position';
-import { makeMove, newStartPosition, parseFen, toFen, unmakeMove } from './position';
-import { inCheck, legalMoves } from './movegen';
-import { moveCaptured, moveFrom, movePromo, moveTo, moveToUci } from './types';
-import { OPENING_REPERTOIRE, probeBookV3 } from './bookV3';
+import { makeMove, newStartPosition, toFen } from './position';
+import { legalMoves } from './movegen';
+import { moveToUci } from './types';
+import { OPENING_REPERTOIRE } from './bookV3';
 import { PUZZLE_LIBRARY } from './puzzles';
 import type { MultiPvLine } from './search';
+import { describeCoachSuggestion as describeCoachSuggestionImpl } from './coach';
+
+export { describePlayedMoveCoach } from './coach';
 
 export type LessonTrack = 'Beginner' | 'Intermediate' | 'Advanced' | 'Master';
 
@@ -406,93 +409,15 @@ export const TOTAL_ACADEMY_LESSONS: number = ACADEMY_MODULES.reduce(
   0,
 );
 
-const ROOT_COACH_NOTES: Record<string, string> = {
-  e2e4: "King's Pawn Opening — claims d5 & f5 and opens diagonals for your Queen and light-squared Bishop.",
-  d2d4: "Queen's Pawn Opening — stakes a protected central pawn on d4 and frees your dark-squared Bishop.",
-  g1f3: 'Réti / Zukertort — develops the Knight to its best central post on f3 while keeping pawns flexible.',
-  c2c4: 'English Opening — fights for the d5 central square from the flank and prepares a strong fianchetto.',
-};
-
 /**
  * Generates a concise, human-readable coaching explanation for a candidate move
  * in Learn Mode so the player understands WHY the engine recommends it.
  */
-export function describeCoachSuggestion(pos: Position, line: MultiPvLine): string {
-  const m = line.move;
-  if (!m) return 'Solid positional continuation that maintains piece coordination.';
-  const uci = line.uci;
-  if (pos.ply === 0 && ROOT_COACH_NOTES[uci]) {
-    return ROOT_COACH_NOTES[uci];
-  }
-
-  const fromSq = moveFrom(m);
-  const toSq = moveTo(m);
-  const piece = Math.abs(pos.board[fromSq]);
-  const captured = moveCaptured(m);
-  const promo = movePromo(m);
-  const names = ['', 'Pawn', 'Knight', 'Bishop', 'Rook', 'Queen', 'King'];
-
-  if (line.scoreMate !== undefined && line.scoreMate > 0) {
-    return `Forces checkmate in ${line.scoreMate} ${line.scoreMate === 1 ? 'move' : 'moves'}!`;
-  }
-
-  makeMove(pos, m);
-  const givesCheck = inCheck(pos);
-  unmakeMove(pos, m);
-
-  if (promo !== 0) {
-    return givesCheck
-      ? 'Promotes the passed pawn with a forcing check!'
-      : 'Promotes your passed pawn into a decisive new piece.';
-  }
-
-  if (givesCheck && captured !== 0) {
-    return `Captures enemy ${names[captured]?.toLowerCase() || 'material'} with check, winning tempo and seizing the initiative.`;
-  }
-  if (givesCheck) {
-    return 'Delivers a forcing check that drives the enemy King off its defensive square.';
-  }
-  if (captured !== 0) {
-    const attackerVal = [0, 1, 3, 3, 5, 9, 0][piece] ?? 0;
-    const victimVal = [0, 1, 3, 3, 5, 9, 0][captured] ?? 0;
-    if (victimVal > attackerVal) {
-      return `Wins material by capturing the higher-value ${names[captured]?.toLowerCase() || 'piece'}.`;
-    }
-    return `Captures the opponent's ${names[captured]?.toLowerCase() || 'piece'} and fights for key squares.`;
-  }
-
-  if (piece === 6 && Math.abs((toSq & 7) - (fromSq & 7)) === 2) {
-    return 'Castles your King to safety and connects your Rooks for the middlegame.';
-  }
-
-  const book = probeBookV3(pos).find((b) => b.uci === uci);
-
-  const toFile = toSq & 7;
-  const toRank = toSq >> 4;
-  if (piece === 1 && (toFile === 3 || toFile === 4) && (toRank === 3 || toRank === 4)) {
-    return book
-      ? `Mainline Theory (${book.opening}) — claims central space and opens lines for your pieces.`
-      : 'Stakes a direct claim in the center and opens lines for your pieces.';
-  }
-
-  const fromRank = fromSq >> 4;
-  if ((piece === 2 || piece === 3) && (fromRank === 0 || fromRank === 7)) {
-    return book
-      ? `Developing Theory (${book.opening}) — activates your ${names[piece]} toward the center.`
-      : `Develops your ${names[piece]} off the back rank toward active central squares.`;
-  }
-
-  if (piece === 4) {
-    return 'Activates your Rook onto a contested file to pressure the opponent.';
-  }
-
-  if (book && pos.fullmove <= 10) {
-    return `Grandmaster Book (${book.eco} ${book.opening}) · ${book.whiteWinPct}% Win / ${book.drawPct}% Draw.`;
-  }
-
-  const followUp = line.pvSan.slice(1, 4).join(' ');
-  return followUp
-    ? `Improves piece harmony and prepares the continuation: ${followUp}.`
-    : 'Improves piece coordination and controls key central squares.';
+export function describeCoachSuggestion(
+  pos: Position,
+  line: MultiPvLine,
+  runnerUp?: MultiPvLine,
+): string {
+  return describeCoachSuggestionImpl(pos, line, runnerUp);
 }
 

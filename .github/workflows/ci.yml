@@ -1,0 +1,40 @@
+name: CI
+
+# Typecheck, unit gates, and strict puzzle verification.
+# This is the GitHub Actions path for engine/UI/content changes.
+# Local compile is intentionally unused.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bunx tsc --noEmit
+
+      - name: Unit gates
+        run: npm test
+
+      - name: Strict puzzle verification
+        run: bunx tsx scripts/verify-puzzles.ts all

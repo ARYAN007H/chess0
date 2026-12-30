@@ -15,13 +15,13 @@
  *     material: decisive search margin),
  *   - every opponent reply in the stored line is the engine's best defense.
  *
- * Authored batches (50 puzzles per file):
+ * Authored batches:
  *   batch-01  Back-Rank Mate / Deflection
  *   batch-02  Mating Net
  *   batch-03  Mating Net / Smothered / Arabian / Greek Gift
+ *   batch-04  Queen Sacrifice (in progress; remaining themes still landing)
  *
- * Planned batches (04-10) — files exist but are empty stubs:
- *   batch-04  Greek Gift / Queen Sacrifice / Interference
+ * Planned batches (05-10) — files exist but are empty stubs:
  *   batch-05  Royal Fork / Fork & Double Attack
  *   batch-06  Fork & Double Attack / Pin & Win / Skewer & X-Ray
  *   batch-07  Skewer & X-Ray / Discovered Attack / Deflection

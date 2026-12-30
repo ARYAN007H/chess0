@@ -59,7 +59,7 @@ export const LEVEL_LABELS: Record<Level, string> = {
   intermediate: 'Club Player · Depth 4 (1350 Elo)',
   full: 'Chess0 v1 · Classic (1850 Elo)',
   v2: 'Chess0 v2 · Positional (2300 Elo)',
-  v3: 'Chess0 v3 · Grandmaster (3-Line Multi-PV · 2850+)',
+  v3: 'Chess0 v3 · Champion (3-Line Multi-PV · NNUE)',
 };
 
 export const LEVEL_ELO: Record<Level, number> = {
@@ -68,7 +68,7 @@ export const LEVEL_ELO: Record<Level, number> = {
   intermediate: 1350,
   full: 1850,
   v2: 2300,
-  v3: 2850,
+  v3: 2500,
 };
 
 const LEVEL_LIMITS: Record<
@@ -1429,7 +1429,11 @@ export function useChessGame() {
         uci: line.uci,
         san: line.san,
         scoreText,
-        explanation: describeCoachSuggestion(viewedPositionObj, line),
+        explanation: describeCoachSuggestion(
+          viewedPositionObj,
+          line,
+          line.rank === 1 ? engineInfo.multiPv[1] : engineInfo.multiPv[0],
+        ),
         pvSan: line.pvSan,
       };
     });

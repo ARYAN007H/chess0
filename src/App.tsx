@@ -19,6 +19,7 @@ import { ResultModal } from './components/ResultModal';
 import { squareName } from './engine/engine';
 import { moveCaptured } from './engine/types';
 import { CLASSIFICATION_META } from './engine/analysis';
+import { describePlayedMoveCoach } from './engine/lessons';
 import { PUZZLE_LIBRARY } from './engine/puzzles';
 import { TOTAL_ACADEMY_LESSONS } from './engine/lessons';
 import { coachVoice } from './coachTts';
@@ -38,7 +39,7 @@ function shortLevel(level: Level): string {
     case 'v2':
       return 'v2 Positional · 2300 Elo';
     case 'v3':
-      return 'v3 Grandmaster · 2850+';
+      return 'v3 Champion · NNUE';
   }
 }
 
@@ -391,11 +392,14 @@ export default function App() {
       const isMistake = cl === 'inaccuracy' || cl === 'mistake' || cl === 'blunder';
       const isGreat = cl === 'brilliant' || cl === 'great' || cl === 'best';
 
-      let body = meta.description;
-      if (isMistake && lastEntry.analysis.bestAlternativeSan) {
-        body = `${lastEntry.san} was a ${meta.label.toLowerCase()} (better was ${lastEntry.analysis.bestAlternativeSan}).`;
-      } else if (game.currentOpening && lastEntry.ply <= 14) {
-        body = `${game.currentOpening.eco} ${game.currentOpening.name}.`;
+      let body = describePlayedMoveCoach({
+        san: lastEntry.san,
+        classification: cl,
+        bestAlternativeSan: lastEntry.analysis.bestAlternativeSan,
+        explanation: meta.description,
+      });
+      if (!isMistake && game.currentOpening && lastEntry.ply <= 14) {
+        body = `${game.currentOpening.eco} ${game.currentOpening.name}. ${body}`;
       }
       if (topSug && game.isHumanTurn) {
         body += ` Best continuation now is ${topSug.san}: ${topSug.explanation}`;
