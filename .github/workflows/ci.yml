@@ -6,7 +6,6 @@ name: CI
 
 on:
   push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -29,6 +28,9 @@ jobs:
           bun-version: latest
 
       - run: bun install --frozen-lockfile
+
+      - name: Install shipped NNUE net for engine tests
+        run: cp public/nnue-v1.bin data/nnue-v1.bin
 
       - name: Typecheck
         run: bunx tsc --noEmit

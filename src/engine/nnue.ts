@@ -41,27 +41,37 @@
  */
 
 import type { Position } from './position';
-import { MAX_HIST, WHITE } from './types';
-import { nnueWasmActive, nnueWasmEvalL23, nnueWasmInit, nnueWasmLoadNet } from './nnueWasm';
+import { KING, MAX_HIST, WHITE, sqTo64 } from './types';
+import {
+  nnueWasmAccDelta,
+  nnueWasmActive,
+  nnueWasmEvalL23,
+  nnueWasmInit,
+  nnueWasmLoadNet,
+} from './nnueWasm';
 
-const IN = 768;
+const IN_PS = 768;
+const IN_HALFK8 = 6144;
 const QB = 64;
 const SCALE = 400;
 
-// Two file schemes, flagged by the magic's last byte (mirrors the trainer):
-//   "C0NNUE01" = v1 crelu,  QA=1024 — act = clamp(acc, 0, QA)
-//   "C0NNUE02" = v2 screlu, QA=400  — act = clamp(acc, 0, QA)²  (l2 sums stay
-//                i32-safe: 64 × 124 × 400² ≈ 1.27e9 < 2^31)
+// File schemes, flagged by the magic's last byte (mirrors the trainer):
+//   "C0NNUE01" = v1 crelu,  QA=1024, 768 piece-square inputs
+//   "C0NNUE02" = v2 screlu, QA=400,  768 piece-square inputs
+//   "C0NNUE03" = v3 screlu, QA=400,  8-bucket HalfK inputs (6144)
 const MAGIC_V1 = [0x43, 0x30, 0x4e, 0x4e, 0x55, 0x45, 0x30, 0x31]; // "C0NNUE01"
 const MAGIC_V2 = [0x43, 0x30, 0x4e, 0x4e, 0x55, 0x45, 0x30, 0x32]; // "C0NNUE02"
+const MAGIC_V3 = [0x43, 0x30, 0x4e, 0x4e, 0x55, 0x45, 0x30, 0x33]; // "C0NNUE03"
 const QA_BY_ACT = { crelu: 1024, screlu: 400 } as const;
 
 interface NnueNet {
   h1: number;
   h2: number;
+  input: number;
+  halfK: boolean;
   act: 'crelu' | 'screlu';
   qa: number;
-  w1: Int16Array; // 2 * h1 * 768 (view-major)
+  w1: Int16Array; // 2 * input * h1 (view-major, feature-major rows)
   w1w: Int32Array; // w1 pre-widened to i32 — accDelta's hot loop becomes a
   // pure Int32Array += Int32Array elementwise add: strictly less work per
   // element (no multiply, no i16 sign-extending load). Direction-positive
@@ -92,13 +102,15 @@ let l2 = new Float64Array(0);
 
 /** Loads a quantized net from bytes; returns a description or throws. */
 export function loadNnueWeights(bytes: Uint8Array): string {
-  // Magic's last byte picks the scheme ('1' = v1 crelu, '2' = v2 screlu).
-  const isV2 = bytes[7] === 0x32; // '2'
-  const magic = isV2 ? MAGIC_V2 : MAGIC_V1;
+  // Magic's last byte picks the scheme ('1' crelu, '2' screlu, '3' HalfK screlu).
+  const tag = bytes[7];
+  const magic = tag === 0x33 ? MAGIC_V3 : tag === 0x32 ? MAGIC_V2 : MAGIC_V1;
   for (let i = 0; i < 8; i++) {
     if (bytes[i] !== magic[i]) throw new Error('nnue: bad magic');
   }
-  const act: 'crelu' | 'screlu' = isV2 ? 'screlu' : 'crelu';
+  const halfK = tag === 0x33;
+  const act: 'crelu' | 'screlu' = tag === 0x31 ? 'crelu' : 'screlu';
+  const expectIn = halfK ? IN_HALFK8 : IN_PS;
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const inp = dv.getUint32(8, true);
   const h1 = dv.getUint32(12, true);
@@ -106,7 +118,7 @@ export function loadNnueWeights(bytes: Uint8Array): string {
   const qa = dv.getInt16(20, true);
   const qb = dv.getInt16(22, true);
   const scale = dv.getInt16(24, true);
-  if (inp !== IN || qb !== QB || scale !== SCALE || qa !== QA_BY_ACT[act]) {
+  if (inp !== expectIn || qb !== QB || scale !== SCALE || qa !== QA_BY_ACT[act]) {
     throw new Error(`nnue: header mismatch (in=${inp} qa=${qa} qb=${qb} scale=${scale}, act=${act})`);
   }
   if (h1 < 1 || h1 > 8192 || h2 < 1 || h2 > 8192) {
@@ -120,12 +132,12 @@ export function loadNnueWeights(bytes: Uint8Array): string {
   if (act === 'screlu' && 2 * h1 * 125 * qa * qa >= 2 ** 53) {
     throw new Error(`nnue: screlu l2 sums could lose float64 exactness at h1=${h1}`);
   }
-  const expected = 26 + 2 * h1 * IN * 2 + 2 * h1 * 2 + 2 * h1 * h2 + h2;
+  const expected = 26 + 2 * h1 * expectIn * 2 + 2 * h1 * 2 + 2 * h1 * h2 + h2;
   if (bytes.length !== expected) {
     throw new Error(`nnue: file size ${bytes.length} != expected ${expected} for h1=${h1} h2=${h2}`);
   }
   let off = 26;
-  const w1Len = 2 * h1 * IN;
+  const w1Len = 2 * h1 * expectIn;
   const w1 = new Int16Array(w1Len);
   for (let i = 0; i < w1Len; i++, off += 2) w1[i] = dv.getInt16(off, true);
   const b1 = new Int16Array(2 * h1);
@@ -137,7 +149,7 @@ export function loadNnueWeights(bytes: Uint8Array): string {
   for (let i = 0; i < h2; i++, off += 1) w3[i] = dv.getInt8(off);
   const w1w = new Int32Array(w1Len);
   w1w.set(w1);
-  net = { h1, h2, act, qa, w1, w1w, b1, w2, w3 };
+  net = { h1, h2, input: expectIn, halfK, act, qa, w1, w1w, b1, w2, w3 };
   l2 = new Float64Array(h2);
   loadStamp++;
   // WASM SIMD path (layer 2/3): init + write transposed weights. Returns
@@ -147,8 +159,8 @@ export function loadNnueWeights(bytes: Uint8Array): string {
   // module holding a PREVIOUS net's weights, which would silently poison
   // every eval of the new one.
   nnueWasmInit();
-  wasmLive = nnueWasmLoadNet(h1, h2, w2, w3, act, qa);
-  return `nnue: loaded net (768×${h1}×2→${h2}→1 ${act} QA=${qa}, ${(bytes.length / 1024).toFixed(0)}KB)`;
+  wasmLive = nnueWasmLoadNet(h1, h2, w2, w3, act, qa, w1w, expectIn);
+  return `nnue: loaded net (${expectIn}×${h1}×2→${h2}→1 ${act} QA=${qa}${halfK ? ' HalfK8' : ''}, ${(bytes.length / 1024).toFixed(0)}KB)`;
 }
 
 export function nnueLoaded(): boolean {
@@ -159,6 +171,8 @@ export function nnueLoaded(): boolean {
 export interface NnueNetView {
   h1: number;
   h2: number;
+  input: number;
+  halfK: boolean;
   act: 'crelu' | 'screlu';
   qa: number;
   w1: Int16Array;
@@ -228,23 +242,59 @@ export function nnueAccPush(pos: Position): void {
   pos.nnueStack!.copyWithin(src + w, src, src + w);
 }
 
-/** Applies ±w1 rows for one piece to all four accumulators at `slot` of `into`. */
-function accDelta(into: Int32Array, slot: number, n: NnueNet, piece: number, sq: number, sign: number): void {
-  const h1 = n.h1;
-  const s64 = ((sq >> 4) << 3) | (sq & 7);
+/** White- or black-perspective HalfK feature, mirrored by the trainer. */
+function halfKFeature(piece: number, sq: number, perspectiveWhite: boolean, kingSq: number): number {
   const type = (piece < 0 ? -piece : piece) - 1;
-  const isWhite = piece > 0;
-  // Perspective feature ids (mirror the trainer's `_features_from_codes`):
-  // white view keeps white-oriented squares; black view flips vertically.
-  const fW = (isWhite ? type : type + 6) * 64 + s64;
-  const fB = (isWhite ? type + 6 : type) * 64 + (s64 ^ 56);
+  const own = (piece > 0) === perspectiveWhite;
+  let oriented = perspectiveWhite ? sqTo64(sq) : sqTo64(sq) ^ 56;
+  let king = perspectiveWhite ? sqTo64(kingSq) : sqTo64(kingSq) ^ 56;
+  const mirror = (king & 7) >= 4;
+  if (mirror) {
+    oriented ^= 7;
+    king ^= 7;
+  }
+  const bucket = ((king >> 3) >= 4 ? 4 : 0) + (king & 7);
+  return bucket * 768 + (own ? type : type + 6) * 64 + oriented;
+}
+
+function featurePair(n: NnueNet, pos: Position, piece: number, sq: number): { fW: number; fB: number } {
+  if (!n.halfK) {
+    const s64 = sqTo64(sq);
+    const type = (piece < 0 ? -piece : piece) - 1;
+    const isWhite = piece > 0;
+    return {
+      fW: (isWhite ? type : type + 6) * 64 + s64,
+      fB: (isWhite ? type + 6 : type) * 64 + (s64 ^ 56),
+    };
+  }
+  return {
+    fW: halfKFeature(piece, sq, true, pos.kingSq[WHITE]),
+    fB: halfKFeature(piece, sq, false, pos.kingSq[WHITE ^ 1]),
+  };
+}
+
+/** Applies ±w1 rows for one piece to all four accumulators at `slot` of `into`. */
+function accDelta(
+  into: Int32Array,
+  slot: number,
+  n: NnueNet,
+  pos: Position,
+  piece: number,
+  sq: number,
+  sign: number,
+): void {
+  const h1 = n.h1;
+  const { fW, fB } = featurePair(n, pos, piece, sq);
   const w1 = n.w1w; // pre-widened i32: pure i32 += i32 loops vectorize in V8
-  // w1 layout [view][feature][row], view stride 768*h1 — rows are contiguous.
+  const input = n.input;
   const r0W = fW * h1;
   const r0B = fB * h1;
-  const r1W = (IN + fW) * h1;
-  const r1B = (IN + fB) * h1;
+  const r1W = (input + fW) * h1;
+  const r1B = (input + fB) * h1;
   const base = slot * 4 * h1;
+  if (wasmLive && nnueWasmAccDelta(into, base, w1, r0W, r0B, r1W, r1B, h1, sign)) {
+    return;
+  }
   const b0 = base;
   const b1 = base + h1;
   const b2 = base + 2 * h1;
@@ -285,7 +335,7 @@ function refreshSlot(pos: Position, n: NnueNet, into: Int32Array, slot: number):
     if (sq & 0x88) continue;
     const piece = pos.board[sq];
     if (piece === 0) continue;
-    accDelta(into, slot, n, piece, sq, 1);
+    accDelta(into, slot, n, pos, piece, sq, 1);
   }
   if (into === pos.nnueStack) {
     pos.nnueStamp = loadStamp;
@@ -299,13 +349,47 @@ function refreshSlot(pos: Position, n: NnueNet, into: Int32Array, slot: number):
  */
 export function nnueAccAdd(pos: Position, slot: number, piece: number, sq: number): void {
   if (!stackLive(pos)) return;
-  accDelta(pos.nnueStack!, slot, net!, piece, sq, 1);
+  if (net!.halfK && (piece === KING || piece === -KING)) return;
+  accDelta(pos.nnueStack!, slot, net!, pos, piece, sq, 1);
 }
 
 /** Removes a piece's feature rows from the accumulators at `slot`. */
 export function nnueAccRemove(pos: Position, slot: number, piece: number, sq: number): void {
   if (!stackLive(pos)) return;
-  accDelta(pos.nnueStack!, slot, net!, piece, sq, -1);
+  if (net!.halfK && (piece === KING || piece === -KING)) return;
+  accDelta(pos.nnueStack!, slot, net!, pos, piece, sq, -1);
+}
+
+/**
+ * HalfK features depend on the king square, so a king move rebuilds that
+ * side's two accumulators after `kingSq` has been updated.
+ */
+export function nnueKingMoved(pos: Position, slot: number, color: number): void {
+  const n = net;
+  if (n === null || !n.halfK || !stackLive(pos)) return;
+  const h1 = n.h1;
+  const into = pos.nnueStack!;
+  const base = slot * 4 * h1;
+  const white = color === WHITE;
+  const off0 = white ? base : base + h1;
+  const off1 = white ? base + 2 * h1 : base + 3 * h1;
+  for (let i = 0; i < h1; i++) {
+    into[off0 + i] = n.b1[i];
+    into[off1 + i] = n.b1[h1 + i];
+  }
+  for (let sq = 0; sq < 128; sq++) {
+    if (sq & 0x88) continue;
+    const piece = pos.board[sq];
+    if (piece === 0) continue;
+    const { fW, fB } = featurePair(n, pos, piece, sq);
+    const feat = white ? fW : fB;
+    const r0 = feat * h1;
+    const r1 = (n.input + feat) * h1;
+    for (let i = 0; i < h1; i++) {
+      into[off0 + i] += n.w1w[r0 + i];
+      into[off1 + i] += n.w1w[r1 + i];
+    }
+  }
 }
 
 /**

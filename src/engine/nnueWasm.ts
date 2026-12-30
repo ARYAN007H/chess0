@@ -25,10 +25,16 @@ interface WasmExports {
   w3_ptr(): number;
   acc_ptr(): number;
   eval_l23(): number;
+  w1_ptr?: () => number;
+  delta_ptr?: () => number;
+  set_input?: (input: number) => number;
+  acc_delta?: (f0: number, f1: number, f2: number, f3: number, sign: number) => number;
 }
 
 let exports: WasmExports | null = null;
 let accView: Int32Array | null = null;
+let deltaView: Int32Array | null = null;
+let l1Live = false;
 
 /** One-shot sync init (the module is <1KB — sync compile is fine). */
 export function nnueWasmInit(): boolean {
@@ -44,9 +50,16 @@ export function nnueWasmInit(): boolean {
     }
     exports = e;
     accView = new Int32Array(e.memory.buffer, e.acc_ptr(), 2 * MAX_H1);
+    deltaView =
+      typeof e.delta_ptr === 'function'
+        ? new Int32Array(e.memory.buffer, e.delta_ptr(), 4 * MAX_H1)
+        : null;
     return true;
   } catch {
     exports = null;
+    accView = null;
+    deltaView = null;
+    l1Live = false;
     return false;
   }
 }
@@ -72,7 +85,10 @@ export function nnueWasmLoadNet(
   w3: Int8Array,
   act: 'crelu' | 'screlu',
   qa: number,
+  w1w?: Int32Array,
+  input = 768,
 ): boolean {
+  l1Live = false;
   if (!nnueWasmActive() || exports === null) return false;
   if (h1 > MAX_H1 || h2 > MAX_H2 || h1 % 8 !== 0 || h2 % 8 !== 0) return false;
   if (exports.set_dims(h1, h2, act === 'screlu' ? 1 : 0, qa) !== 0) return false;
@@ -86,6 +102,50 @@ export function nnueWasmLoadNet(
     }
   }
   mem.set(w3, exports.w3_ptr());
+  if (
+    w1w &&
+    deltaView &&
+    typeof exports.w1_ptr === 'function' &&
+    typeof exports.set_input === 'function' &&
+    typeof exports.acc_delta === 'function' &&
+    exports.set_input(input) === 0
+  ) {
+    new Int32Array(exports.memory.buffer, exports.w1_ptr(), w1w.length).set(w1w);
+    accView = new Int32Array(exports.memory.buffer, exports.acc_ptr(), 2 * MAX_H1);
+    if (typeof exports.delta_ptr === 'function') {
+      deltaView = new Int32Array(exports.memory.buffer, exports.delta_ptr(), 4 * MAX_H1);
+    }
+    l1Live = true;
+  }
+  return true;
+}
+
+/**
+ * SIMD layer-1 delta. Returns false when the loaded kernel has no L1 path,
+ * so nnue.ts can keep the JS loop.
+ */
+export function nnueWasmAccDelta(
+  into: Int32Array,
+  base: number,
+  _w1: Int32Array,
+  r0W: number,
+  r0B: number,
+  r1W: number,
+  r1B: number,
+  h1: number,
+  sign: number,
+): boolean {
+  if (!l1Live || exports === null || deltaView === null || typeof exports.acc_delta !== 'function') {
+    return false;
+  }
+  deltaView.set(into.subarray(base, base + 4 * h1), 0);
+  const f0 = (r0W / h1) | 0;
+  const f1 = (r0B / h1) | 0;
+  const input = r1W / h1 - f0;
+  const f2 = ((r1W / h1) | 0) - input;
+  const f3 = ((r1B / h1) | 0) - input;
+  if (exports.acc_delta(f0, f1, f2, f3, sign) !== 0) return false;
+  into.set(deltaView.subarray(0, 4 * h1), base);
   return true;
 }
 

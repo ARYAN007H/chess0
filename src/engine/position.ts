@@ -32,7 +32,7 @@ import {
 } from './types';
 import { Z_CASTLE_LO, Z_CASTLE_HI, Z_EP_LO, Z_EP_HI, Z_PIECE_LO, Z_PIECE_HI, Z_STM_LO, Z_STM_HI } from './zobrist';
 import { PST_EG, PST_MG, PHASE_BY_TYPE } from './psto';
-import { nnueAccAdd, nnueAccPush, nnueAccRemove } from './nnue';
+import { nnueAccAdd, nnueAccPush, nnueAccRemove, nnueKingMoved } from './nnue';
 
 export class Position {
   board = new Int8Array(128);
@@ -318,7 +318,10 @@ export function makeMove(pos: Position, move: number): void {
   addPieceEval(pos, newPiece, to);
   nnueAccAdd(pos, h + 1, newPiece, to);
   pos.board[to] = newPiece;
-  if (type === KING) pos.kingSq[us] = to;
+  if (type === KING) {
+    pos.kingSq[us] = to;
+    nnueKingMoved(pos, h + 1, us);
+  }
 
   // Castling: also move the rook.
   if (flags & FLAG_CASTLE) {

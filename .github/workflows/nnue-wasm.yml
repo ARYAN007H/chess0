@@ -1,0 +1,48 @@
+name: NNUE WASM Build
+
+# Rebuilds the SIMD kernel on GitHub Actions and uploads the generated
+# base64 module. Local cargo builds are intentionally unused.
+
+on:
+  push:
+    paths:
+      - 'wasm/nnue-simd/**'
+      - 'scripts/build-nnue-wasm.ts'
+      - '.github/workflows/nnue-wasm.yml'
+  pull_request:
+    paths:
+      - 'wasm/nnue-simd/**'
+      - 'scripts/build-nnue-wasm.ts'
+      - '.github/workflows/nnue-wasm.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - run: bun install --frozen-lockfile
+
+      - name: Build kernel and emit base64 module
+        run: bunx tsx scripts/build-nnue-wasm.ts
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nnue-simd-wasm-${{ github.run_id }}
+          path: |
+            src/engine/nnueSimdWasmB64.ts
+            wasm/nnue-simd/target/wasm32-unknown-unknown/release/nnue_simd.wasm
+          retention-days: 14

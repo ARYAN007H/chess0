@@ -43,11 +43,11 @@ import { probeBookV3 } from './bookV3';
 import type { MultiPvLine, SearchInfo, SearchLimits, SearchResult } from './search';
 
 // ---------------------------------------------------------------------------
-// Transposition Table: 2^21 slots (2,097,152 entries)
+// Transposition Table: 2^22 slots (4,194,304 entries)
 // data = score(16) | depth(7)<<16 | flag(2)<<23 | age(4)<<25
 // ---------------------------------------------------------------------------
 
-const TT_BITS = 21;
+const TT_BITS = 22;
 const TT_SIZE = 1 << TT_BITS;
 const TT_MASK = TT_SIZE - 1;
 const TT_KEY_HI = new Int32Array(TT_SIZE);
@@ -118,6 +118,12 @@ const LMP_COUNTS = [0, 5, 9, 15, 23];
 
 const HISTORY_MAX = 16384;
 
+// Pawn-hash correction history: static eval is nudged by the running
+// difference between search scores and raw eval on the same pawn skeleton.
+const CORR_BITS = 14;
+const CORR_SIZE = 1 << CORR_BITS;
+const corrHist = new Int16Array(2 * CORR_SIZE);
+
 let nodes = 0;
 let seldepth = 0;
 let stopped = false;
@@ -184,6 +190,20 @@ function updateQuietHistories(pos: Position, bestMove: number, ply: number, dept
 // ---------------------------------------------------------------------------
 // Move Ordering
 // ---------------------------------------------------------------------------
+
+function corrIndex(pos: Position): number {
+  return (pos.stm << CORR_BITS) | (pos.pawnHashLo & (CORR_SIZE - 1));
+}
+
+function corrAt(pos: Position): number {
+  return corrHist[corrIndex(pos)];
+}
+
+function updateCorr(pos: Position, delta: number): void {
+  const idx = corrIndex(pos);
+  const next = corrHist[idx] + (delta >> 3);
+  corrHist[idx] = next > 256 ? 256 : next < -256 ? -256 : next;
+}
 
 function isRepetition(pos: Position): boolean {
   const start = Math.max(0, pos.ply - pos.halfmove);
@@ -322,7 +342,7 @@ function qsearch(pos: Position, alpha: number, beta: number, ply: number): numbe
   let bestScore = -INF;
 
   if (!checked) {
-    stand = evalV3(pos);
+    stand = evalV3(pos) + corrAt(pos);
     // Refine stand-pat with TT score if available
     if (ttHit && Math.abs(ttScore) < MATE_BOUND) {
       if (
@@ -468,7 +488,7 @@ function search(
   let improving = false;
 
   if (!checked) {
-    staticEval = evalV3(pos);
+    staticEval = evalV3(pos) + corrAt(pos);
     staticEvalStack[ply] = staticEval;
     improving = ply >= 2 && staticEval > staticEvalStack[ply - 2];
     evalScore = staticEval;
@@ -591,6 +611,16 @@ function search(
         }
         // Futility Pruning
         if (depth <= 5 && evalScore + FUTILITY_MARGIN[depth] <= alpha && Math.abs(alpha) < MATE_BOUND) {
+          prunedAny = true;
+          continue;
+        }
+        // History pruning: late quiets with a strongly negative history rarely raise alpha.
+        if (!isPv && depth <= 3 && scores[i] < -2048 * depth) {
+          prunedAny = true;
+          continue;
+        }
+        // Quiet SEE pruning: a quiet that hangs material is skipped at shallow depth.
+        if (depth <= 6 && see(pos, move) < -18 * depth) {
           prunedAny = true;
           continue;
         }
@@ -730,6 +760,10 @@ function search(
     ttStore(idx, pos.hashHi, bestMove, storeScore, depth, flag);
   }
 
+  if (!checked && excludedMove === 0 && Math.abs(bestScore) < MATE_BOUND && Math.abs(staticEval) < MATE_BOUND) {
+    updateCorr(pos, bestScore - staticEval);
+  }
+
   return bestScore;
 }
 
@@ -841,6 +875,7 @@ export function searchPositionV3(
 
   ttAge = (ttAge + 1) & 15;
   killers.fill(0);
+  for (let i = 0; i < corrHist.length; i++) corrHist[i] = (corrHist[i] / 2) | 0;
   for (let i = 0; i < history.length; i++) history[i] >>= 1;
   for (let i = 0; i < contHistory.length; i++) contHistory[i] >>= 1;
   for (let i = 0; i < capHistory.length; i++) capHistory[i] >>= 1;
@@ -1072,5 +1107,6 @@ export function clearTTV3(): void {
   TT_KEY_HI.fill(0);
   TT_MOVE.fill(0);
   TT_DATA.fill(0);
+  corrHist.fill(0);
   ttAge = 0;
 }
