@@ -4,6 +4,9 @@ name: NNUE Candidate Gate
 # Candidate binaries live on the nnue-candidates prerelease, not in git.
 
 on:
+  push:
+    paths:
+      - '.github/workflows/nnue-gate.yml'
   workflow_dispatch:
     inputs:
       pairs:
