@@ -660,7 +660,11 @@ def shuffle_stage(srcs: list[str], out_dir: str, block_rows: int = 1 << 22, seed
         if not os.path.isfile(man_path):
             raise ValueError(f"{d}: no manifest.json (is this a --decode-only chunk dir?)")
         with open(man_path) as f:
-            sizes.append(int(json.load(f)["positions"]))
+            man = json.load(f)
+        chunk_features = man.get("features", "ps")
+        if chunk_features != FEATURES:
+            raise ValueError(f"{d}: manifest features {chunk_features} != trainer features {FEATURES}")
+        sizes.append(int(man["positions"]))
     # validate on-disk sizes BEFORE opening outputs (same contract as
     # load_predecoded) — a short raw would otherwise die inside np.memmap with
     # the outputs already truncated, a long raw would be silently truncated
@@ -718,6 +722,9 @@ def load_predecoded(dirs):
         if not os.path.isfile(man_path):
             raise ValueError(f"{d}: no manifest.json (is this a --decode-only chunk dir?)")
         man = json.load(open(man_path))
+        chunk_features = man.get("features", "ps")
+        if chunk_features != FEATURES:
+            raise ValueError(f"{d}: manifest features {chunk_features} != trainer features {FEATURES}")
         n = int(man["positions"])
         expect = {"fa": (np.int16, (n, 32)), "fb": (np.int16, (n, 32)),
                   "m": (np.uint8, (n, 32)), "l": (np.float32, (n,))}
@@ -904,8 +911,6 @@ def main():
     set_activation(args.activation)
     if args.features == "halfk8" and args.activation != "screlu":
         raise SystemExit("halfk8 nets use screlu / C0NNUE03")
-    if args.features == "halfk8" and (args.predecoded or args.shuffle_stage):
-        raise SystemExit("halfk8 cannot reuse 768-wide predecoded/shuffle caches; decode from source")
     torch.manual_seed(args.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     magic = MAGIC_HALFK.decode() if FEATURES == "halfk8" else MAGIC[ACT].decode()
@@ -956,6 +961,7 @@ def main():
         json.dump({
             "positions": n, "min_depth": args.min_depth,
             "shard": args.shard, "shards": args.shards,
+            "features": FEATURES, "input": IN,
             "files": ["fa.raw", "fb.raw", "m.raw", "l.raw"],
         }, open(os.path.join(sdir, "manifest.json"), "w"))
         print(f"decode-only: manifest written to {sdir} ({n} positions)")
