@@ -6,8 +6,8 @@ import { genMoves, inCheckOf, moveIsLegal } from '../src/engine/movegen';
 interface WasmExports {
   wasm_init: () => void;
   wasm_verify_cpw: () => number;
-  wasm_perft_startpos: (depth: number, bulk: number) => bigint;
-  wasm_perft_kiwipete: (depth: number, bulk: number) => bigint;
+  wasm_perft_startpos: (depth: number, mode: number) => bigint;
+  wasm_perft_kiwipete: (depth: number, mode: number) => bigint;
 }
 
 const tsBufs = Array.from({ length: 16 }, () => new Int32Array(256));
@@ -38,16 +38,18 @@ async function benchWasm(label: string, path: string): Promise<void> {
   if (ok !== 1) throw new Error(`${label}: CPW perft suite FAILED inside WASM`);
 
   // Warmup
-  ex.wasm_perft_startpos(4, 1);
+  ex.wasm_perft_startpos(4, 0);
 
-  for (const [name, fn, depth, expected, bulk] of [
-    ['startpos-d6-bulk', ex.wasm_perft_startpos, 6, 119_060_324n, 1],
-    ['startpos-d6-nobulk', ex.wasm_perft_startpos, 6, 119_060_324n, 0],
-    ['kiwipete-d5-bulk', ex.wasm_perft_kiwipete, 5, 193_690_690n, 1],
-    ['kiwipete-d5-nobulk', ex.wasm_perft_kiwipete, 5, 193_690_690n, 0],
+  for (const [name, fn, depth, expected, mode] of [
+    ['startpos-d6-bulk', ex.wasm_perft_startpos, 6, 119_060_324n, 0],
+    ['startpos-d6-copy', ex.wasm_perft_startpos, 6, 119_060_324n, 1],
+    ['startpos-d6-undo', ex.wasm_perft_startpos, 6, 119_060_324n, 2],
+    ['kiwipete-d5-bulk', ex.wasm_perft_kiwipete, 5, 193_690_690n, 0],
+    ['kiwipete-d5-copy', ex.wasm_perft_kiwipete, 5, 193_690_690n, 1],
+    ['kiwipete-d5-undo', ex.wasm_perft_kiwipete, 5, 193_690_690n, 2],
   ] as const) {
     const t0 = performance.now();
-    const nodes = fn(depth, bulk);
+    const nodes = fn(depth, mode);
     const dt = (performance.now() - t0) / 1000;
     if (nodes !== expected) {
       throw new Error(`${label} ${name} mismatch: ${nodes} != ${expected}`);
@@ -55,7 +57,7 @@ async function benchWasm(label: string, path: string): Promise<void> {
     const mnps = Number(nodes) / dt / 1e6;
     const ns = (dt * 1e9) / Number(nodes);
     console.log(
-      `${label.padEnd(18)} ${name.padEnd(20)} nodes=${String(nodes).padStart(12)}  time=${dt.toFixed(3).padStart(7)}s  ${mnps.toFixed(2).padStart(7)} M/s  ${ns.toFixed(2).padStart(6)} ns/node`,
+      `${label.padEnd(16)} ${name.padEnd(18)} nodes=${String(nodes).padStart(11)}  time=${dt.toFixed(3).padStart(6)}s  ${mnps.toFixed(2).padStart(7)} M/s  ${ns.toFixed(2).padStart(6)} ns/n`,
     );
   }
 }
@@ -86,7 +88,7 @@ async function main() {
     const mnps = nodes / dt / 1e6;
     const ns = (dt * 1e9) / nodes;
     console.log(
-      `${name.padEnd(18)} nodes=${String(nodes).padStart(12)}  time=${dt.toFixed(3).padStart(7)}s  ${mnps.toFixed(2).padStart(7)} M/s  ${ns.toFixed(2).padStart(6)} ns/node`,
+      `${name.padEnd(16)} nodes=${String(nodes).padStart(11)}  time=${dt.toFixed(3).padStart(6)}s  ${mnps.toFixed(2).padStart(7)} M/s  ${ns.toFixed(2).padStart(6)} ns/n`,
     );
   }
 }

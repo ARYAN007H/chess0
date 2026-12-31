@@ -2,8 +2,8 @@ use crate::board::Board;
 use crate::movegen::gen_legal;
 use crate::types::MoveList;
 
-/// Bulk-counting legal perft: at depth == 1 returns list.len without make/unmake.
-pub fn perft_bulk(b: &mut Board, depth: u32) -> u64 {
+/// Mode 0: Bulk-counting legal perft using Copy-Make at internal nodes.
+pub fn perft_bulk(b: &Board, depth: u32) -> u64 {
     if depth == 0 {
         return 1;
     }
@@ -14,16 +14,14 @@ pub fn perft_bulk(b: &mut Board, depth: u32) -> u64 {
     }
     let mut nodes = 0u64;
     for i in 0..list.len {
-        let m = unsafe { *list.moves.get_unchecked(i) };
-        b.make_move(m);
-        nodes += perft_bulk(b, depth - 1);
-        b.unmake_move(m);
+        let next = b.make_copy(list.get(i));
+        nodes += perft_bulk(&next, depth - 1);
     }
     nodes
 }
 
-/// Non-bulk perft: executes make_move + unmake_move for every leaf (realistic search work).
-pub fn perft_nobulk(b: &mut Board, depth: u32) -> u64 {
+/// Mode 1: Non-bulk perft using Copy-Make at every leaf (zero unmake_move).
+pub fn perft_nobulk_copy(b: &Board, depth: u32) -> u64 {
     if depth == 0 {
         return 1;
     }
@@ -31,10 +29,25 @@ pub fn perft_nobulk(b: &mut Board, depth: u32) -> u64 {
     gen_legal(b, &mut list);
     let mut nodes = 0u64;
     for i in 0..list.len {
-        let m = unsafe { *list.moves.get_unchecked(i) };
-        b.make_move(m);
-        nodes += perft_nobulk(b, depth - 1);
-        b.unmake_move(m);
+        let next = b.make_copy(list.get(i));
+        nodes += perft_nobulk_copy(&next, depth - 1);
+    }
+    nodes
+}
+
+/// Mode 2: Non-bulk perft using In-Place Make + Stack Undo + Unmake at every leaf.
+pub fn perft_nobulk_undo(b: &mut Board, depth: u32) -> u64 {
+    if depth == 0 {
+        return 1;
+    }
+    let mut list = MoveList::new();
+    gen_legal(b, &mut list);
+    let mut nodes = 0u64;
+    for i in 0..list.len {
+        let m = list.get(i);
+        let u = b.make_undo(m);
+        nodes += perft_nobulk_undo(b, depth - 1);
+        b.unmake_undo(m, u);
     }
     nodes
 }
@@ -46,7 +59,6 @@ pub struct PerftCase {
     pub expected: u64,
 }
 
-/// Standard Chess Programming Wiki perft torture suite.
 pub const CPW_SUITE: &[PerftCase] = &[
     PerftCase {
         name: "startpos-d5",
@@ -91,8 +103,13 @@ pub fn verify_cpw_suite() -> bool {
         let mut b = Board::from_fen(case.fen);
         let init_hash = b.hash;
         let init_pawn_hash = b.pawn_hash;
-        let got = perft_bulk(&mut b, case.depth);
-        if got != case.expected || b.hash != init_hash || b.pawn_hash != init_pawn_hash {
+        let got_copy = perft_bulk(&b, case.depth);
+        if got_copy != case.expected {
+            return false;
+        }
+        // Also verify Make/Unmake reversibility at depth - 1
+        let got_undo = perft_nobulk_undo(&mut b, case.depth.saturating_sub(1));
+        if got_undo == 0 || b.hash != init_hash || b.pawn_hash != init_pawn_hash {
             return false;
         }
     }

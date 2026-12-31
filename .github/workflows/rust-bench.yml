@@ -28,16 +28,23 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
 
+      - name: Install binaryen (wasm-opt) and llvm (llvm-mca)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq binaryen llvm
+
       - run: bun install --frozen-lockfile
 
       - name: CPU & Environment Info
         run: |
           echo "=== CPU ==="
-          lscpu | grep -E "Model name|CPU\(s\)|MHz|Flags" || true
+          lscpu | grep -E "Model name|CPU\(s\)|MHz" || true
           rustc --version
           bun --version
+          wasm-opt --version
+          llvm-mca --version | head -n 2
 
-      - name: Build Native (baseline & target-cpu=native) + 3 WASM Tiers
+      - name: Build Native + no_std Stripped & wasm-opt WASM Tiers
         working-directory: rust/chess0-rs
         run: |
           mkdir -p /tmp/chess0-bins
@@ -46,31 +53,46 @@ jobs:
           cargo build --release --bin chess0-cli
           cp target/release/chess0-cli /tmp/chess0-bins/chess0-native-base
 
-          # 2. Native x86_64 target-cpu=native (BMI1/BMI2/POPCNT)
+          # 2. Native x86_64 target-cpu=native
           RUSTFLAGS="-C target-cpu=native" cargo build --release --bin chess0-cli
           cp target/release/chess0-cli /tmp/chess0-bins/chess0-native-cpu
 
-          # 3. WASM Scalar (no SIMD)
-          RUSTFLAGS="" cargo build --release --target wasm32-unknown-unknown --lib
-          cp target/wasm32-unknown-unknown/release/chess0_rs.wasm /tmp/chess0-bins/chess0-scalar.wasm
+          # 3. Emit native .s assembly for llvm-mca roofline analysis
+          RUSTFLAGS="-C target-cpu=native" cargo rustc --release --lib -- --emit=asm
+          cp target/release/deps/chess0_rs-*.s /tmp/chess0-bins/chess0_rs.s
 
-          # 4. WASM SIMD128
-          RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-unknown-unknown --lib
-          cp target/wasm32-unknown-unknown/release/chess0_rs.wasm /tmp/chess0-bins/chess0-simd128.wasm
+          # 4. WASM Scalar (no_std, stripped, wasm-opt -O4)
+          RUSTFLAGS="-C strip=symbols" cargo build --release --target wasm32-unknown-unknown --lib
+          cp target/wasm32-unknown-unknown/release/chess0_rs.wasm /tmp/chess0-bins/chess0-scalar-raw.wasm
+          wasm-opt -O4 \
+            --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int \
+            --strip-debug --strip-producers \
+            /tmp/chess0-bins/chess0-scalar-raw.wasm -o /tmp/chess0-bins/chess0-scalar.wasm
 
-          # 5. WASM Relaxed SIMD
-          RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd" cargo build --release --target wasm32-unknown-unknown --lib
-          cp target/wasm32-unknown-unknown/release/chess0_rs.wasm /tmp/chess0-bins/chess0-relaxed.wasm
+          # 5. WASM SIMD128 (no_std, stripped, wasm-opt -O4)
+          RUSTFLAGS="-C strip=symbols -C target-feature=+simd128" cargo build --release --target wasm32-unknown-unknown --lib
+          cp target/wasm32-unknown-unknown/release/chess0_rs.wasm /tmp/chess0-bins/chess0-simd128-raw.wasm
+          wasm-opt -O4 \
+            --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --enable-simd \
+            --strip-debug --strip-producers \
+            /tmp/chess0-bins/chess0-simd128-raw.wasm -o /tmp/chess0-bins/chess0-simd128.wasm
+
+          # 6. WASM Relaxed SIMD (no_std, stripped, wasm-opt -O4)
+          RUSTFLAGS="-C strip=symbols -C target-feature=+simd128,+relaxed-simd" cargo build --release --target wasm32-unknown-unknown --lib
+          cp target/wasm32-unknown-unknown/release/chess0_rs.wasm /tmp/chess0-bins/chess0-relaxed-raw.wasm
+          wasm-opt -O4 \
+            --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --enable-simd --enable-relaxed-simd \
+            --strip-debug --strip-producers \
+            /tmp/chess0-bins/chess0-relaxed-raw.wasm -o /tmp/chess0-bins/chess0-relaxed.wasm
 
           echo "=== Binary Sizes (raw & gzip) ==="
-          ls -lh /tmp/chess0-bins/
           for f in /tmp/chess0-bins/*.wasm; do
             gz=$(gzip -c "$f" | wc -c)
             raw=$(wc -c < "$f")
             echo "$(basename "$f"): raw=${raw} B, gzip=${gz} B"
           done
 
-      - name: Native Perft Suite & Heavy Benchmarks
+      - name: Native Perft Suite & Heavy Benchmarks (with rdtsc cycles/node)
         run: |
           echo "=== Native x86_64 (baseline) ==="
           /tmp/chess0-bins/chess0-native-base bench
@@ -85,21 +107,37 @@ jobs:
             wasm-simd128=/tmp/chess0-bins/chess0-simd128.wasm \
             wasm-relaxed=/tmp/chess0-bins/chess0-relaxed.wasm
 
-      - name: Hardware Counter & Instruction Audit (Roofline Proof Data)
+      - name: llvm-mca Microarchitecture Roofline Proof (Native Assembly)
         run: |
-          echo "=== Native Disassembly Stats (make_move, unmake_move, gen_legal) ==="
-          for fn in make_move unmake_move gen_legal perft_nobulk; do
-            sym=$(nm --defined-only /tmp/chess0-bins/chess0-native-cpu | grep "$fn" | head -n 1 | awk '{print $3}')
-            if [ -n "$sym" ]; then
-              cnt=$(objdump -d --disassemble="$sym" /tmp/chess0-bins/chess0-native-cpu | grep -E '^\s+[0-9a-f]+:' | wc -l)
-              echo "$fn ($sym): $cnt x86_64 instructions"
-            fi
-          done
+          python3 - <<'PY'
+          import re, subprocess, sys
 
-          echo "=== perf stat (if PMU enabled on runner) ==="
-          if command -v perf >/dev/null 2>&1; then
-            perf stat -e cycles,instructions,branches,branch-misses,L1-dcache-loads,L1-dcache-load-misses \
-              /tmp/chess0-bins/chess0-native-cpu perft6-nobulk 2>&1 || true
-          else
-            echo "perf not installed on runner"
-          fi
+          asm = open('/tmp/chess0-bins/chess0_rs.s').read()
+          for fn in ['probe_make_copy', 'probe_make_unmake', 'probe_gen_legal_white']:
+              m = re.search(rf'^{fn}:\n(.*?)(?=^\.Lfunc_end|^\.size\s+{fn})', asm, re.M | re.S)
+              if not m:
+                  print(f'=== {fn}: NOT FOUND ===')
+                  continue
+              lines = []
+              for ln in m.group(1).splitlines():
+                  s = ln.strip()
+                  if not s or s.startswith('.') or s.startswith('#') or s.endswith(':'):
+                      continue
+                  lines.append(ln)
+              body = '\n'.join(lines) + '\n'
+              print(f'=== llvm-mca: {fn} ({len(lines)} x86_64 instructions) ===')
+              p = subprocess.run(
+                  ['llvm-mca', '-mcpu=native', '--iterations=100', '--bottleneck-analysis'],
+                  input=body, text=True, capture_output=True
+              )
+              if p.returncode != 0:
+                  p = subprocess.run(
+                      ['llvm-mca', '-mcpu=sapphirerapids', '--iterations=100'],
+                      input=body, text=True, capture_output=True
+                  )
+              out_lines = (p.stdout or p.stderr).splitlines()
+              # Print summary + resource pressure (compact)
+              for l in out_lines[:42]:
+                  print(l)
+              print()
+          PY

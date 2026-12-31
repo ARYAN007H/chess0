@@ -1,3 +1,5 @@
+use core::mem::MaybeUninit;
+
 pub const WHITE: usize = 0;
 pub const BLACK: usize = 1;
 
@@ -77,30 +79,31 @@ impl Move {
         (((self.0 >> 12) & 3) + 1) as u8
     }
 
-    pub fn to_uci(self) -> String {
+    pub fn to_uci_bytes(self) -> ([u8; 5], usize) {
         let f = self.from();
         let t = self.to();
-        let mut s = String::with_capacity(5);
-        s.push((b'a' + (f & 7) as u8) as char);
-        s.push((b'1' + (f >> 3) as u8) as char);
-        s.push((b'a' + (t & 7) as u8) as char);
-        s.push((b'1' + (t >> 3) as u8) as char);
+        let mut buf = [0u8; 5];
+        buf[0] = b'a' + (f & 7) as u8;
+        buf[1] = b'1' + (f >> 3) as u8;
+        buf[2] = b'a' + (t & 7) as u8;
+        buf[3] = b'1' + (t >> 3) as u8;
         if self.is_promo() {
-            let c = match self.promo_piece() {
-                KNIGHT => 'n',
-                BISHOP => 'b',
-                ROOK => 'r',
-                QUEEN => 'q',
-                _ => 'q',
+            buf[4] = match self.promo_piece() {
+                KNIGHT => b'n',
+                BISHOP => b'b',
+                ROOK => b'r',
+                _ => b'q',
             };
-            s.push(c);
+            (buf, 5)
+        } else {
+            (buf, 4)
         }
-        s
     }
 }
 
+/// Zero-init-cost stack move list using MaybeUninit (eliminates 512-byte memset per node).
 pub struct MoveList {
-    pub moves: [Move; 256],
+    pub moves: [MaybeUninit<Move>; 256],
     pub len: usize,
 }
 
@@ -108,7 +111,7 @@ impl MoveList {
     #[inline(always)]
     pub const fn new() -> Self {
         Self {
-            moves: [Move::NULL; 256],
+            moves: [MaybeUninit::uninit(); 256],
             len: 0,
         }
     }
@@ -116,14 +119,14 @@ impl MoveList {
     #[inline(always)]
     pub fn push(&mut self, m: Move) {
         unsafe {
-            *self.moves.get_unchecked_mut(self.len) = m;
+            self.moves.get_unchecked_mut(self.len).write(m);
         }
         self.len += 1;
     }
 
     #[inline(always)]
-    pub fn as_slice(&self) -> &[Move] {
-        unsafe { self.moves.get_unchecked(..self.len) }
+    pub fn get(&self, idx: usize) -> Move {
+        unsafe { self.moves.get_unchecked(idx).assume_init() }
     }
 }
 
