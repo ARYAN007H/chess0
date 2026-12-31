@@ -1,43 +1,43 @@
 # Chess0
 
-Chess0 is a TypeScript chess engine with a React workbench for playing, analysis, and training.
+Chess0 is a from-scratch chess engine and training workbench. The engine is TypeScript, the site is a React app, and the current playing network is a quantized NNUE loaded in a Web Worker.
 
-[Play Chess0](https://aryan007h.github.io/chess0/) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md)
+[Play Chess0](https://aryan007h.github.io/chess0/) · [Architecture](ARCHITECTURE.md) · [Training](training/README.md) · [Contributing](CONTRIBUTING.md)
 
 ![Chess0 playing itself](docs/hero.gif)
 
 ## What it includes
 
-- Play against the engine, play locally with another person, or watch engine-versus-engine games.
+- Play against the engine, play locally, or watch engine-versus-engine games.
 - Analyze games with Multi-PV search, move classifications, Game Review, and an opening explorer.
-- Practice with puzzles and interactive lessons.
-- Play online with friends using room links or room codes.
-- Run a from-scratch chess engine with three search generations, an opening book, and an optional NNUE evaluation.
+- Practice with puzzles and interactive lessons, with coach explanations for candidate moves.
+- Play online with room links or room codes.
+- Train, quantize, and match NNUE networks without putting evaluation code in the UI thread.
 
-## Engine overview
+## Current engine
 
 | Area | Implementation |
 | --- | --- |
-| Board | 0x88 mailbox representation |
-| Move generation | Packed moves with incremental position state |
-| Search | Three iterative-deepening alpha-beta search generations |
-| Evaluation | PeSTO-based evaluations, with an NNUE override available for v3 |
-| Parallel search | Web Workers using lazy SMP |
+| Board | 0x88 mailbox |
+| Search | Three iterative-deepening alpha-beta generations; v3 is the playing engine |
+| Evaluation | Handwritten PeSTO-family evals, with a v3 NNUE override |
+| Network | `public/nnue-v1.bin`, `C0NNUE02`, `768×64×2 → 32 → 1`, SCReLU |
+| Parallel search | Web Workers, lazy SMP, no SharedArrayBuffer |
 
-The engine code in `src/engine/` does not depend on the browser UI. The site worker loads `public/nnue-v1.bin` and uses it for v3 evaluation. If the network request or load fails, the worker continues with the handwritten evaluation.
+The previous site network was `768×32×2 → 32 → 1`. In a 40-game match at 250 ms, the 64-wide network trained on 280 million Lichess positions scored **+80 ±111 Elo** against that champion. The confidence interval is still wide, and this is a relative result, not a new external rating. An earlier Stockfish ladder placed the 32-wide champion near 2500 Elo.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the engine, worker, UI, server, training, and tuning details.
+A 128-wide network from the same 280 million positions has been trained and is not the site network until it wins a match gate.
 
 ## Get started
 
-Requirements: Node.js and npm.
+Requirements: Node.js 18+ or Bun.
 
 ```bash
 npm install
 npm run dev
 ```
 
-The development server starts the app and multiplayer server. To run the main checks or build the site:
+The development server starts the app and multiplayer server. Main checks:
 
 ```bash
 npm test
@@ -45,53 +45,44 @@ npm run perft:quick
 npm run build
 ```
 
-Other useful commands:
-
 | Command | Purpose |
 | --- | --- |
-| `npm run perft` | Run the full move-generation perft suite |
-| `npm run bench` | Benchmark the search variants |
-| `npm run uci` | Start the engine through the UCI protocol |
+| `npm run perft` | Full move-generation perft suite |
+| `npm run bench` | Search benchmark |
+| `npm run uci` | UCI protocol |
+
+GitHub Actions runs typecheck, unit tests, puzzle verification, and perft. Pages deploys from `main`.
 
 ## NNUE training
 
-The repository includes scripts and GitHub Actions workflows for generating training data, training a quantized network, and checking TypeScript/Python inference parity. The browser worker loads the network from `public/nnue-v1.bin`; when it cannot load the file, the engine uses its handwritten evaluation.
+- `scripts/gen-nnue-data.ts` writes self-play NDD1 positions.
+- `training/nnue_train.py` trains from NDD1, CSV, or Parquet and exports a quantized net.
+- `--features ps` trains the 768 piece-square inputs. `--features halfk8` trains 8-bucket HalfK inputs.
+- `scripts/nnue-verify.ts` prints TypeScript reference evaluations for parity checks.
+- `scripts/match.ts` plays the strength gate.
+- `scripts/sync-champion-net.ts` copies an accepted net to `public/nnue-v1.bin`.
 
-- `scripts/gen-nnue-data.ts` generates NDD1 self-play positions and search-score labels.
-- `.github/workflows/nnue-data.yml` runs the data generator in shards and uploads a merged artifact.
-- `training/sf_label.py` can relabel NDD1 positions with Stockfish scores.
-- `training/nnue_train.py` trains and exports quantized weights from NDD1, CSV, or Parquet input.
-- `scripts/nnue-verify.ts` prints TypeScript reference evaluations; the NNUE smoke workflow compares them with the trainer's output.
-- `scripts/sync-champion-net.ts` copies an accepted network into the site's public asset path.
-
-See [training/README.md](training/README.md) for formats, commands, and validation steps.
-
-## Deployment
-
-`npm run build` creates the production site in `dist/`. The
-`.github/workflows/deploy.yml` workflow publishes the site to GitHub Pages
-from `main`.
+See [training/README.md](training/README.md).
 
 ## Repository map
 
 ```text
-src/engine/          Chess rules, search, evaluation, and engine tests
+src/engine/          Rules, search, evaluation, puzzles, lessons, coach
 src/                 React workbench
-scripts/             Perft, tests, benchmarks, UCI, tuning, and NNUE tools
-training/            NNUE trainer and data-labeling tools
-public/              Static site assets, including the NNUE network
-server.ts            Development server and WebSocket multiplayer rooms
-.github/workflows/   Deployment, tuning, and NNUE workflows
+scripts/             Tests, perft, matches, NNUE tools
+training/            Trainer and labeling tools
+public/nnue-v1.bin   Site network
+.github/workflows/   CI, Pages, perft, NNUE, and match gates
 ```
 
 ## Documentation
 
-- [Architecture](ARCHITECTURE.md) — how the engine, UI, server, and training tools fit together.
-- [Contributing](CONTRIBUTING.md) — setup, development rules, and pull request gates.
-- [NNUE training](training/README.md) — data formats, training, and parity checks.
-- [Agent guidance](AGENTS.md) — repository-specific instructions for coding agents.
-- [Code of Conduct](CODE_OF_CONDUCT.md) — community expectations.
+- [Architecture](ARCHITECTURE.md)
+- [Contributing](CONTRIBUTING.md)
+- [NNUE training](training/README.md)
+- [Agent guidance](AGENTS.md)
+- [Code of Conduct](CODE_OF_CONDUCT.md)
 
-## License and attribution
+## License
 
-Chess0 is licensed under the [MIT License](LICENSE). The PeSTO evaluation tables are attributed to the Chess Programming Wiki under CC BY-SA. Training data may come from generated self-play or external evaluation datasets; check the source dataset's terms before reuse.
+Chess0 is [MIT](LICENSE). PeSTO tables are attributed to the Chess Programming Wiki under CC BY-SA. Check the terms of any external training dataset before reuse.

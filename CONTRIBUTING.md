@@ -43,6 +43,7 @@ the web app and multiplayer server on port 3000.
 | `npm test` | Engine, UI, or script changes |
 | `npm run perft` | Move-generation or position-state changes |
 | `npm run bench` | Evaluation or search changes; include results in the PR |
+| GitHub Actions `CI` | Required on every pull request: typecheck, unit tests, puzzle verification |
 | `npx tsx scripts/nnue-verify.ts` | Print TS reference evals after NNUE changes; compare with Python output (the smoke workflow automates the comparison when run) |
 | Visual review in light and dark themes | UI changes |
 

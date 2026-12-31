@@ -17,8 +17,8 @@
  *   - Layer 3: H2 → 1 int8 weights; cp = y × SCALE / (QB×QA) with SCALE=400.
  *
  * Weight file layout (`data/nnue-v1.bin`, little-endian):
- *   magic "C0NNUE01|02" (8B) | u32 IN | u32 H1 | u32 H2 | i16 QA | i16 QB |
- *   i16 SCALE | w1 i16[2×768×H1] (view→feature→row, feature-major for cache) |
+ *   magic "C0NNUE01|02|03" (8B) | u32 IN | u32 H1 | u32 H2 | i16 QA | i16 QB |
+ *   i16 SCALE | w1 i16[2×IN×H1] (view→feature→row, feature-major for cache) |
  *   b1 i16[2×H1] | w2 i8[2×H1×H2] (in-major) | w3 i8[H2]
  *   QA is scheme-locked to the magic (crelu→1024, screlu→400) and validated.
  *
