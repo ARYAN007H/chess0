@@ -4,7 +4,7 @@
  *   npx tsx scripts/sync-champion-net.ts [sourceNet]
  *
  * Run after every gate a new net wins (the 80-game v3base match). The file
- * is committed, so GitHub Pages builds ship the net without any CI secrets.
+ * is committed, so Cloudflare Pages builds ship the net without any CI secrets.
  */
 
 import { copyFileSync, existsSync, readFileSync, statSync } from 'node:fs';

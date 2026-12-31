@@ -1,4 +1,4 @@
-name: Build Cloudflare Pages Bundle (Root Base + Rust WASM SIMD128)
+name: Build Cloudflare Pages Bundle (openchess0.pages.dev + Rust WASM SIMD128)
 
 on:
   push:

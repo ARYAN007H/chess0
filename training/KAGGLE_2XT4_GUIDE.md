@@ -1,51 +1,50 @@
-# Chess0 Phase 3 — Kaggle 2×T4 `C0NNUE04` Training Playbook
+# Chess0 — Kaggle 2×T4 `C0NNUE04` Training Playbook
 
-This guide maximizes Elo per GPU-hour on a Kaggle **GPU T4 ×2** notebook using `training/train_c0nnue04.py` and the native Rust `chess0-cli datagen` binary.
+This guide covers training `C0NNUE04` (`HalfK32` + 8 material output buckets + Dual Virtual Factorizer) on Kaggle **GPU T4 ×2** (`"machine_shape": "NvidiaTeslaT4"`) using `training/train_c0nnue04.py` and the compiled Rust `libchess0_feeder.so` streaming feeder.
 
-## 1. Architecture Choices & Size Budget
+## 1. Architecture Profiles & Cloudflare Pages Budget
 
-| Profile | Command Flags | Raw `.bin` Size | Gzip Size | Best Use |
-| --- | --- | ---: | ---: | --- |
-| **Browser Fast (PS 256)** | `--features ps --h1 256 --buckets 8` | `393 KB` | `~210 KB` | Ultra-fast GitHub Pages load, **3M+ NPS** WASM SIMD128 |
-| **Browser Strong (HalfK8 256)** | `--features halfk8 --h1 256 --buckets 8` | `3.15 MB` | `~1.7 MB` | Sweet spot: strong king-safety eval + **2.5–3.0M NPS** WASM |
-| **Research Heavy (HalfK8 512)** | `--features halfk8 --h1 512 --buckets 8` | `6.30 MB` | `~3.4 MB` | Maximum Elo for native/paper benchmarks |
+Cloudflare Pages (`openchess0.pages.dev`) serves static assets up to **`25 MiB`** with unlimited bandwidth, and `rust/chess0-rs` allocates a `26 MiB` `.bss` NNUE buffer (cached locally in browser IndexedDB).
 
-## 2. Two-Stage Training Recipe (Best Elo within 20h T4×2)
+| Profile | Flags | Params | Raw `.bin` | Gzip | CI Native AVX2 / WASM SIMD128 |
+| --- | --- | ---: | ---: | ---: | --- |
+| **Default Browser (`HalfK32-256`)** | `--features halfk32 --h1 256 --buckets 8 --factorizer` | `6.30M` | `12.0 MiB` | `~5.5 MB` | **`3.12 M/s`** / **`2.32 M/s`** |
+| **Max Strength (`HalfK32-416`)** | `--features halfk32 --h1 416 --buckets 8 --factorizer` | `10.23M` | `19.5 MiB` | `~9.2 MB` | **`2.75 M/s`** / **`1.97 M/s`** |
+| **Ultra-Light (`HalfK8-256`)** | `--features halfk8 --h1 256 --buckets 8 --factorizer` | `1.58M` | `3.0 MiB` | `~1.7 MB` | `3.2M+` / `2.4M+` |
 
-### Stage A — Pretrain on Lichess Evaluations (10M–30M positions, ~2–4 hours on 2×T4)
-Using your existing `--predecoded` Kaggle datasets (or Lichess Parquet directly):
+## 2. Launching the 10.23M 9B Kernel (`training/kaggle/chess0-c0nnue04-10m-9b`)
+
+1. Ensure `kernel-metadata.json` includes `"enable_gpu": true`, `"enable_internet": true`, and `"machine_shape": "NvidiaTeslaT4"`.
+2. Push via Kaggle CLI:
+   ```bash
+   kaggle kernels push -p training/kaggle/chess0-c0nnue04-10m-9b
+   kaggle kernels status imhumon/chess0-c0nnue04-10m-9b
+   ```
+3. The kernel clones `main` (or the target branch), installs minimal Rust, builds `libchess0_feeder.so` in ~32s, and streams `test80-2024` `.binpack.zst` shards from Hugging Face with atomic `.part` downloads, multi-pass WSD cosine decay (`1.5e-3 → 2e-5`), float-only Weight EMA (`0.999`), overflow-proof `W1_CLIP = 3.9`, and `--max-hours 10.5` session safety.
+
+## 3. Faster 2×T4 Runs with `torchrun` DDP (Recommended for `6.30M` & Future Runs)
+
+`train_c0nnue04.py` natively supports `DistributedDataParallel` via `torchrun`, eliminating `nn.DataParallel`'s per-step PCIe factorizer broadcast overhead (~311k pos/s → ~750k–1.2M+ pos/s on 2×T4):
+
 ```bash
-python3 training/train_c0nnue04.py \
-  --predecoded /kaggle/input/your-shard-0,/kaggle/input/your-shard-1 \
-  --features halfk8 --h1 256 --buckets 8 \
-  --epochs 30 --batch 32768 --lr 1e-3 --lr-min 2e-5 \
-  --checkpoint /kaggle/working/c0nnue04_pretrain.pt \
-  --out /kaggle/working/c0nnue04_pretrain.bin \
-  --parity-check
+torchrun --nproc_per_node=2 training/train_c0nnue04.py \
+  --hf-manifest test80-9b \
+  --feeder-lib training/binpack-feeder/target/release/libchess0_feeder.so \
+  --scratch-dir /kaggle/tmp/hf_shards \
+  --features halfk32 --h1 256 --buckets 8 --factorizer \
+  --batch 16384 --lr 1.5e-3 --lr-min 2e-5 \
+  --schedule wsd --warmup-steps 2000 --decay-frac 0.20 \
+  --loss-power 2.6 --wdl-lambda 0.75 --weight-decay 0.01 --ema-decay 0.999 \
+  --total-positions 9000000000 --superbatch-size 100000000 \
+  --max-hours 10.5 --reservoir 1048576 --feeder-threads 4 \
+  --checkpoint /kaggle/working/c0nnue04-halfk32-256-6m.pt \
+  --out /kaggle/working/nnue-v4-halfk32-256-6m.bin --parity-check
 ```
-*Note: With `nn.EmbeddingBag` + FP16 AMP + `DataParallel` on 2×T4, batch `32768` runs at **1.5M–3M+ pos/s** (~10–20s per epoch for 20M positions).*
 
-### Stage B — Rust Self-Play Datagen + WDL-Blended Fine-Tune (Highest Elo Jump)
-1. Generate 2M–5M clean quiet positions with Rust `chess0-cli datagen` (zero Python/TS overhead):
-   ```bash
-   ./chess0-cli datagen \
-     --games 50000 --nodes 5000 --threads 4 \
-     --nnue c0nnue04_pretrain.bin \
-     --out /kaggle/working/selfplay-5m.bin
-   ```
-2. Fine-tune from Stage A checkpoint with WDL blending (`--wdl-lambda 0.70` = 70% search eval + 30% game outcome):
-   ```bash
-   python3 training/train_c0nnue04.py \
-     --data /kaggle/working/selfplay-5m.bin \
-     --resume /kaggle/working/c0nnue04_pretrain.pt \
-     --features halfk8 --h1 256 --buckets 8 \
-     --epochs 15 --batch 16384 --lr 2e-4 --lr-min 5e-6 \
-     --wdl-lambda 0.70 \
-     --checkpoint /kaggle/working/c0nnue04_ft.pt \
-     --out /kaggle/working/nnue-v4-halfk8-256.bin \
-     --parity-check
-   ```
+Rank 0 downloads each shard once (`dist.barrier()` synchronizes ranks), each GPU runs a distinct feeder seed and half-batch, and checkpoints save `model`, `ema`, `opt`, `scaler`, `step`, `positions_seen`, `shard_idx`, and `pass_idx` for seamless multi-session `--resume`.
 
-## 3. Verifying & Shipping Your Trained Net
-1. Download `nnue-v4-halfk8-256.bin` (or `nnue-v4-ps-256.bin`).
-2. Run a `fastchess` SPRT via GitHub Actions comparing the new `C0NNUE04` net against `public/nnue-v1.bin` before promoting it to `public/`.
+## 4. Promoting a Trained Net
+
+1. Download `nnue-v4-halfk32-*.bin` from Kaggle output.
+2. Verify 0-cp parity with `chess0-cli nnue-parity <net.bin>`.
+3. Run a `fastchess` SPRT + Stockfish calibration gauntlet via GitHub Actions before replacing `public/nnue-v1.bin` and deploying to `openchess0.pages.dev`.

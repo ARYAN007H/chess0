@@ -1,88 +1,91 @@
 # Chess0
 
-Chess0 is a from-scratch chess engine and training workbench. The engine is TypeScript, the site is a React app, and the current playing network is a quantized NNUE loaded in a Web Worker.
+Chess0 is a from-scratch chess engine, NNUE training pipeline, and local-first browser workbench. The primary playing engine (`rust/chess0-rs`) is `#![no_std]` Rust compiled to both native AVX2/Lazy-SMP binaries and WebAssembly (`simd128` + scalar fallback), running inside Web Workers with `SharedArrayBuffer` instant-abort and quantized NNUE evaluation.
 
-[Play Chess0](https://aryan007h.github.io/chess0/) · [Architecture](ARCHITECTURE.md) · [Training](training/README.md) · [Contributing](CONTRIBUTING.md)
+[Play Chess0](https://openchess0.pages.dev/) · [Architecture](ARCHITECTURE.md) · [Training](training/README.md) · [Kaggle 2×T4 Guide](training/KAGGLE_2XT4_GUIDE.md) · [Contributing](CONTRIBUTING.md)
 
 ![Chess0 playing itself](docs/hero.gif)
 
-## What it includes
+## Highlights
 
-- Play against the engine, play locally, or watch engine-versus-engine games.
-- Analyze games with Multi-PV search, move classifications, Game Review, and an opening explorer.
-- Practice with puzzles and interactive lessons, with coach explanations for candidate moves.
-- Play online with room links or room codes.
-- Train, quantize, and match NNUE networks without putting evaluation code in the UI thread.
+- **Rust WASM SIMD128 + Native AVX2 engine (`rust/chess0-rs`)**: Bitboard move generation, lockless 4-way 64-bit XOR-keyed `AtomicU64` transposition table (32 MiB `.bss`), lazy incremental `i16` SIMD NNUE with 64-slot Finny Tables, and Phase 4 search (5-table + continuation correction history, capture-history LMR/malus, pawn-threat ordering/LMR, singular/double/negative extensions, ProbCut, IIR).
+- **Multi-threaded search**: Native UCI Lazy SMP (`Threads` 1–64, async `stop`, `go infinite`, `MoveOverhead`) and browser multi-worker pool with `SharedArrayBuffer` `<1 ms` abort powered by native `COOP`/`COEP` headers on Cloudflare Pages.
+- **Instant caching**: IndexedDB persistence for NNUE binaries (`26 MiB` capacity), plus CORS-safe Lichess Cloud Eval and 7-man Syzygy Tablebase probing with automatic offline fallback to local Rust WASM.
+- **Precision Studio workbench (`src/`)**: Play vs Bot (Coach Assisted & Competitive Elo), online invite-link or local PvP, tactical puzzles, interactive lessons, 3-line Multi-PV analysis, Game Review, and Opening Explorer in Obsidian Studio (dark) and Archival Paper (light) themes.
+- **High-throughput NNUE training (`training/`)**: Rust `sfbinpack` `.zst` streaming feeder (`libchess0_feeder.so`), Dual Virtual Factorizer (`HalfK32 + HalfK8 + PS`), AdamW + WSD cosine schedule, 2.6-power WDL loss, Weight EMA, and `torchrun` DDP support.
 
-## Current engine
+## Current engine & measured benchmarks
 
 | Area | Implementation |
 | --- | --- |
-| Board | 0x88 mailbox |
-| Search | Three iterative-deepening alpha-beta generations; v3 is the playing engine |
-| Evaluation | Handwritten PeSTO-family evals, with a v3 NNUE override |
-| Network | `public/nnue-v1.bin`, `C0NNUE02`, `768×64×2 → 32 → 1`, SCReLU |
-| Parallel search | Web Workers, lazy SMP, no SharedArrayBuffer |
+| Primary engine | `rust/chess0-rs` (`#![no_std]` core + native `chess0-cli` + `chess0-simd128.wasm` / `chess0-scalar.wasm`) |
+| Reference engine | `src/engine/` pure TypeScript (UI legality/SAN facade, v1/v2 modes, fallback) |
+| Transposition table | 32 MiB lockless 4-way 64-bit XOR-keyed atomic table (`SHARED_TT`, 0 bytes in `.wasm`) |
+| Active site network | `public/nnue-v1.bin` (`C0NNUE02`, `768×64×2 → 32 → 1`, 102.6K params, 201 KB) |
+| Next-gen format | `C0NNUE04` (`HalfK32` `24576→416×2→8` 10.23M & `24576→256×2→8` 6.30M, 0-cp bit-exact Python/AVX2/Finny/WASM parity) |
+| Live host | Cloudflare Pages project `openchess0` at [openchess0.pages.dev](https://openchess0.pages.dev/) (`COOP: same-origin`, `COEP: require-corp`) |
 
-The previous site network was `768×32×2 → 32 → 1`. In a 40-game match at 250 ms, the 64-wide network trained on 280 million Lichess positions scored **+80 ±111 Elo** against that champion. The confidence interval is still wide, and this is a relative result, not a new external rating. An earlier Stockfish ladder placed the 32-wide champion near 2500 Elo.
+### Measured strength & speed (GitHub Actions runners)
 
-A 128-wide network from the same 280 million positions has been trained and is not the site network until it wins a match gate.
+- **Stockfish 17.1 `UCI_Elo` calibration** (`5+0.05`, 1t, 32 MB hash, `8moves_v3`, legacy `102.6K` `public/nnue-v1.bin`):
+  - vs `SF-2600`: **35–2–3** (`91.25%`, `+407 ± 214`)
+  - vs `SF-2800`: **25–4–11** (`76.25%`, `+203 ± 102`)
+  - vs `SF-3000`: **17–13–10** (`55.00%`, `+35 ± 88`)
+  - vs `SF-3190`: **8–21–11** (`33.75%`, `-117 ± 102`)
+  - Inverse-variance anchored baseline: **~3035 ± 54 Stockfish `UCI_Elo`**.
+- **Phase 4 search upgrades vs `main`** (600 games at `5+0.05` on identical `public/nnue-v1.bin`): **139–116–345** (`51.92%`, **+13.3 Elo**).
+- **CI single-thread speed** (lockless atomic TT + Finny Tables):
+  - Native AVX2 `d=12`: `2.63 M/s` (`102.6K`), `3.12 M/s` (`HalfK32-256`, 6.30M), `2.75 M/s` (`HalfK32-416`, 10.23M).
+  - Browser WASM SIMD128 `d=10`: `2.32 M/s` (`HalfK32-256`), `1.97 M/s` (`HalfK32-416`); binary size `86 KB` gzip (`289 KB` raw).
 
 ## Get started
 
-Requirements: Node.js 18+ or Bun.
+Requirements: Node.js 18+ or Bun (plus Rust stable + `wasm32-unknown-unknown` + `binaryen` if rebuilding WASM locally).
 
 ```bash
-npm install
-npm run dev
+bun install
+bun run dev
 ```
 
-The development server starts the app and multiplayer server. Main checks:
+Main checks:
 
 ```bash
-npm test
-npm run perft:quick
-npm run build
+bun run test
+bun run perft:quick
+bun run build
 ```
 
 | Command | Purpose |
 | --- | --- |
-| `npm run perft` | Full move-generation perft suite |
-| `npm run bench` | Search benchmark |
-| `npm run uci` | UCI protocol |
+| `bun run perft` | Full TypeScript move-generation perft suite |
+| `bun run bench` | Search benchmark |
+| `cargo run --release --manifest-path rust/chess0-rs/Cargo.toml -- uci` | Native Rust UCI engine (`Threads`, `MoveOverhead`, `Hash`, `EvalFile`) |
+| `cargo run --release --manifest-path rust/chess0-rs/Cargo.toml -- bench` | Native Rust search benchmark |
+| `wrangler pages deploy dist --project-name=openchess0 --branch=main` | Deploy built Cloudflare Pages bundle (`--base=/`) |
 
-GitHub Actions runs typecheck, unit tests, puzzle verification, and perft. Pages deploys from `main`.
-
-## NNUE training
-
-- `scripts/gen-nnue-data.ts` writes self-play NDD1 positions.
-- `training/nnue_train.py` trains from NDD1, CSV, or Parquet and exports a quantized net.
-- `--features ps` trains the 768 piece-square inputs. `--features halfk8` trains 8-bucket HalfK inputs.
-- `scripts/nnue-verify.ts` prints TypeScript reference evaluations for parity checks.
-- `scripts/match.ts` plays the strength gate.
-- `scripts/sync-champion-net.ts` copies an accepted net to `public/nnue-v1.bin`.
-
-See [training/README.md](training/README.md).
+GitHub Actions verifies typecheck, unit tests, puzzle suite, Rust `C0NNUE04` 0-cp parity, and builds the Cloudflare Pages artifact (`cloudflare-build.yml`). Production is hosted at [openchess0.pages.dev](https://openchess0.pages.dev/).
 
 ## Repository map
 
 ```text
-src/engine/          Rules, search, evaluation, puzzles, lessons, coach
-src/                 React workbench
-scripts/             Tests, perft, matches, NNUE tools
-training/            Trainer and labeling tools
-public/nnue-v1.bin   Site network
-.github/workflows/   CI, Pages, perft, NNUE, and match gates
+rust/chess0-rs/           #![no_std] Rust engine, AVX2/WASM SIMD128 NNUE, Finny Tables, Lazy SMP UCI & datagen
+src/engine/               TypeScript engine facade, WASM/worker bridge, IndexedDB/Cloud/Syzygy cache, puzzles & lessons
+src/                      React Precision Studio workbench (Obsidian / Paper themes)
+public/                   Site NNUE weights, static assets, and Cloudflare Pages `_headers` (COOP/COEP)
+scripts/                  Tests, perft, matches, benchmarks, and NNUE helpers
+training/                 C0NNUE04 trainer (`train_c0nnue04.py`), Rust `binpack-feeder`, Kaggle 2×T4 kernels
+.github/workflows/        CI, Cloudflare Pages bundle, Phase 3 parity/NPS proof, SPRT & Stockfish calibration
 ```
 
 ## Documentation
 
 - [Architecture](ARCHITECTURE.md)
-- [Contributing](CONTRIBUTING.md)
 - [NNUE training](training/README.md)
+- [Kaggle 2×T4 training guide](training/KAGGLE_2XT4_GUIDE.md)
+- [Contributing](CONTRIBUTING.md)
 - [Agent guidance](AGENTS.md)
 - [Code of Conduct](CODE_OF_CONDUCT.md)
 
 ## License
 
-Chess0 is [MIT](LICENSE). PeSTO tables are attributed to the Chess Programming Wiki under CC BY-SA. Check the terms of any external training dataset before reuse.
+Chess0 is [MIT](LICENSE). PeSTO tables are attributed to the Chess Programming Wiki under CC BY-SA. Check the license of any external training dataset before reuse.

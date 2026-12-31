@@ -3,7 +3,7 @@
  *
  * Synchronizes live 2-player chess matches over:
  *   1. Server-authoritative WebSockets (`/ws` on port 3000)
- *   2. PeerJS WebRTC DataChannel (for serverless / GitHub Pages cross-device play)
+ *   2. PeerJS WebRTC DataChannel (for serverless / Cloudflare Pages cross-device play)
  *   3. BroadcastChannel (for instant multi-tab synchronization)
  *
  * All state updates are strictly idempotent (keyed by roomId, move ply, and chat id).

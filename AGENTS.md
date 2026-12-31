@@ -1,12 +1,13 @@
 # AGENTS.md — repository guidance
 
-This repository combines a TypeScript chess engine, a React workbench, NNUE training tools, and GitHub Actions workflows. Read this file before making changes.
+This repository combines a `#![no_std]` Rust chess engine (`rust/chess0-rs`, compiled to native AVX2 and WebAssembly SIMD128/Scalar), a TypeScript facade + React workbench (`src/`), `C0NNUE04` NNUE training tools (`training/`), and GitHub Actions workflows. Read this file before making changes.
 
 ## Project references
 
 - [Architecture](ARCHITECTURE.md)
 - [Contribution guide](CONTRIBUTING.md)
 - [NNUE training guide](training/README.md)
+- [Kaggle 2×T4 training guide](training/KAGGLE_2XT4_GUIDE.md)
 
 ## Before making changes
 
@@ -18,41 +19,39 @@ This repository combines a TypeScript chess engine, a React workbench, NNUE trai
 
 | Change | Required checks |
 | --- | --- |
-| Any source change | `npx tsc --noEmit` |
-| Engine, UI, or scripts | `npm test` |
-| Move-generation semantics in `position.ts`, `movegen.ts`, or `types.ts` | `npm run perft:quick`; run full `npm run perft` before a PR |
-| Evaluation or search strength claim | `npm run bench`; report the measured result |
-| `src/engine/nnue.ts` or `training/nnue_train.py` | Keep mirrored specs aligned and compare `nnue-verify.ts` output with Python reference evals; the smoke workflow automates this check when run |
-| Styling | Check light and dark themes |
+| Any TypeScript / UI change | `npx tsc --noEmit` and `npm test` (`ci.yml`) |
+| Rust engine (`rust/chess0-rs/`) | `RUSTFLAGS="-D warnings"` native + `wasm32-unknown-unknown` builds, `phase3-c0nnue04-verify.yml` 0-cp parity |
+| Rust `binpack-feeder` (`training/binpack-feeder/`) | `RUSTFLAGS="-D warnings" cargo build --release` |
+| Move-generation semantics | `npm run perft:quick` / `perft.yml` (TS) or `chess0-cli perft` (Rust) |
+| Evaluation or search strength claim | Paired `fastchess` SPRT (`phase4-search-sprt.yml`) or calibration (`sf-elo-calibration.yml`) |
+| NNUE architecture or quantization (`rust/chess0-rs/src/nnue.rs`, `training/train_c0nnue04.py`, `training/binpack-feeder/src/lib.rs`) | Must maintain 0-cp parity across Python, Native AVX2, 24-ply Finny Table Refresh, WASM SIMD128, and WASM Scalar |
+| Styling | Check both Obsidian Studio (dark) and Archival Paper (light) themes; keep zero Chess.com color tokens |
 
-The engine invariants are documented in [ARCHITECTURE.md](ARCHITECTURE.md): no DOM in `src/engine/`, no avoidable allocation on the hot path, and incremental state must match recomputed state after make/unmake walks.
+## Hosting & deployment rules
+
+- **Production host:** Cloudflare Pages project **`openchess0`** → **https://openchess0.pages.dev/** (do **not** deploy to `chess0` / `chess0-1l1.pages.dev`).
+- `public/_headers` MUST preserve `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` so `SharedArrayBuffer` instant-abort remains active on first load.
+- Any external resource added to `index.html` or `src/` must use CORS (`crossorigin` attribute or `mode: 'cors'`) so `COEP: require-corp` does not block it.
+- Cloudflare Pages builds run on GitHub Actions (`cloudflare-build.yml`, `--base=/`, uploading `cloudflare-dist`) and deploy with `wrangler pages deploy <dir> --project-name=openchess0 --branch=main`.
 
 ## Git discipline
 
-- Branch from `main`; use names such as `feat/<area>-<topic>` or `docs/<area>-<topic>`.
-- Use commit prefixes from the project history: `feat:`, `fix:`, `docs:`, `chore:`, `tune:`, or `harden:`.
-- Do not force-push `main` or commit directly to `main` unless the maintainer explicitly asks.
-- Stage only files you created or changed. Inspect `git diff` before staging if ownership is unclear.
-- Do not commit generated training binaries, `node_modules`, or scratch/worktree directories.
+- Branch from `main`; use prefixes `feat:`, `fix:`, `docs:`, `chore:`, `tune:`, or `harden:`.
+- Do not add `Co-authored-by:` trailers unless explicitly requested by the maintainer.
+- Do not force-push `main` or commit generated binaries, `.wrangler/`, `node_modules`, or `target/`.
 
-## Coordination and workflow costs
+## Workflows & compute costs
 
-- Check the current branch and working tree before concurrent work. Coordinate with the maintainer before changing work owned by another session.
-- Merges, releases, deployments, and manual workflow dispatches require maintainer direction.
-- Data generation and tuning workflows consume GitHub Actions time and may produce large artifacts. Do not dispatch them without maintainer direction.
-
-| Workflow | Purpose | Caution |
+| Workflow | Trigger | Purpose |
 | --- | --- | --- |
-| `deploy.yml` | Build and publish the GitHub Pages site from `main` | Runs automatically on pushes to `main` |
-| `ci.yml` | Typecheck, unit tests, and strict puzzle verification | Runs on pushes and pull requests |
-| `perft.yml` | Move-generation gate, including start-position perft(6) | Runs on engine changes |
-| `nnue-wasm.yml` | Rebuild the NNUE WASM SIMD kernel | Runs when the kernel sources change |
-| `nnue-gate.yml` | Match candidate networks against the site champion | Uses Actions time |
-| `tune.yml` | Run evaluation tuning and match gates | Uses Actions time; maintainer-directed |
-| `nnue-data.yml` | Generate and merge self-play NNUE data | Uses Actions time and creates artifacts |
-| `nnue-sf-labels.yml` | Relabel NNUE positions with Stockfish | Can be a long-running CPU workflow |
-| `nnue-smoke.yml` | Validate a small NNUE training run and parity | Smoke-sized validation workflow |
+| `ci.yml` | Push / PR | Typecheck, unit tests, strict puzzle verification |
+| `cloudflare-build.yml` | Push (`main`, `feat/phase3-*`) / Dispatch | Builds `chess0-simd128.wasm` + `chess0-scalar.wasm` (`-D warnings`) and Vite `--base=/` bundle for `openchess0.pages.dev` |
+| `phase3-c0nnue04-verify.yml` | Push (`feat/phase3-*`) / Dispatch | Builds native AVX2, WASM SIMD128/Scalar, `libchess0_feeder.so`, runs Rust datagen smoke, proves 0-cp parity & NPS |
+| `phase4-search-sprt.yml` | Dispatch only | Portable `fastchess` SPRT (`feat` vs `main`) on identical NNUE |
+| `sf-elo-calibration.yml` | Dispatch only | Portable `fastchess` calibration gauntlet against Stockfish `UCI_Elo` levels |
+| `deploy.yml` | Dispatch / `main` | Legacy GitHub Pages fallback (`--base=/chess0/`) |
+| `perft.yml`, `nnue-*.yml`, `tune.yml` | Specific paths / Dispatch | Perft, legacy TS NNUE gates, and Texel tuning |
 
 ## UI styling
 
-Use the semantic tokens in `src/index.css` (`bg-surface`, `bg-sunken`, `text-ink-2`, `border-line`, `text-accent-text`, `.btn-primary`, `.field`, `.seg`, and related classes). Add or update tokens instead of introducing arbitrary colors, and check both themes.
+Use the semantic tokens in `src/index.css` (`bg-surface`, `bg-sunken`, `text-ink-2`, `border-line`, `text-accent-text`, `.btn-primary`, `.field`, `.seg`). Keep flat Precision Studio aesthetics (no gradients, no glassmorphism, no Chess.com green/charcoal palette) and verify both themes.
