@@ -263,7 +263,7 @@ export function describeCoachSuggestion(pos: Position, line: MultiPvLine, runner
   }
 
   if (book && pos.fullmove <= 10) {
-    return `Grandmaster book (${book.eco} ${book.opening}) · ${book.whiteWinPct}% White wins / ${book.drawPct}% draws.`;
+    return `Opening book (${book.eco} ${book.opening}) · ${book.whiteWinPct}% White wins / ${book.drawPct}% draws.`;
   }
 
   if (lead) return `${lead}${suffix}`;

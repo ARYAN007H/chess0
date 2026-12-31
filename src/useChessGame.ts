@@ -1,6 +1,6 @@
 /**
  * useChessGame: comprehensive game, multiplayer, puzzle, academy & analysis
- * orchestration for the Chess0 v3 Grandmaster Workbench.
+ * orchestration for the Chess0 Workbench.
  *
  * Manages:
  *   - Play vs Bot with 2 distinct modes:
@@ -54,12 +54,12 @@ export type Theme = 'light' | 'dark';
 export type BoardTheme = 'walnut' | 'slate' | 'emerald' | 'arctic';
 
 export const LEVEL_LABELS: Record<Level, string> = {
-  random: 'Random Mover (400 Elo)',
-  beginner: 'Beginner · Depth 2 (850 Elo)',
-  intermediate: 'Club Player · Depth 4 (1350 Elo)',
-  full: 'Chess0 v1 · Classic (1850 Elo)',
-  v2: 'Chess0 v2 · Positional (2300 Elo)',
-  v3: 'Chess0 v3 · Champion (3-Line Multi-PV · NNUE)',
+  random: 'Random (Legal Moves)',
+  beginner: 'Beginner · Depth 2',
+  intermediate: 'Club · Depth 4',
+  full: 'Classic · TS v1',
+  v2: 'Positional · TS v2',
+  v3: 'Chess0 · Rust WASM + NNUE',
 };
 
 export const LEVEL_ELO: Record<Level, number> = {
@@ -165,9 +165,9 @@ export function useChessGame() {
   // Multiplayer Room State
   const [playerName, setPlayerName] = useState<string>(() => {
     try {
-      return localStorage.getItem('chess0-player-name') || 'Grandmaster';
+      return localStorage.getItem('chess0-player-name') || 'Player';
     } catch {
-      return 'Grandmaster';
+      return 'Player';
     }
   });
   const [roomState, setRoomState] = useState<MultiplayerRoomSnapshot | null>(null);
@@ -287,6 +287,10 @@ export function useChessGame() {
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) {
+      meta.setAttribute('content', theme === 'dark' ? '#262420' : '#f3f1ec');
+    }
     try {
       localStorage.setItem('chess0-theme', theme);
     } catch {}
@@ -783,7 +787,7 @@ export function useChessGame() {
           : preferredSide;
       const code = generateRoomCode();
       const pid = getOrCreatePlayerId();
-      const nameToUse = (customName ?? playerName).trim() || 'Grandmaster';
+      const nameToUse = (customName ?? playerName).trim() || 'Player';
       setPlayerName(nameToUse);
 
       newGame({ mode: 'pvp', pvpSubMode: 'online', side: chosenSide });

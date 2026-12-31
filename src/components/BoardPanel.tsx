@@ -33,51 +33,44 @@ export const BOARD_PALETTES: Record<
   { label: string; light: string; dark: string; frame: string }
 > = {
   emerald: {
-    label: 'Championship Green',
+    label: 'Green',
     light: '#ebecd0',
     dark: '#739552',
     frame: 'ring-black/25 dark:ring-black/40',
   },
   walnut: {
-    label: 'Tournament Walnut',
+    label: 'Walnut',
     light: '#edd6b0',
     dark: '#b88762',
     frame: 'ring-stone-900/20 dark:ring-black/40',
   },
   slate: {
-    label: 'Nordic Slate',
+    label: 'Slate',
     light: '#dee3e6',
     dark: '#788a94',
     frame: 'ring-slate-900/20 dark:ring-black/40',
   },
   arctic: {
-    label: 'Obsidian Ice',
+    label: 'Ice',
     light: '#d8e4ec',
     dark: '#4b6578',
     frame: 'ring-sky-950/20 dark:ring-black/40',
   },
 };
 
-/** Radial dot for quiet legal moves; ring for captures. */
-const DOT_STYLE: React.CSSProperties = {
-  background: 'radial-gradient(circle, rgba(0, 0, 0, 0.22) 21%, transparent 23%)',
-};
-const RING_STYLE: React.CSSProperties = {
-  background: 'radial-gradient(circle, transparent 59%, rgba(0, 0, 0, 0.24) 62%)',
-};
 const SELECTED_STYLE: React.CSSProperties = {
-  background: 'rgba(255, 255, 51, 0.5)',
+  background: 'rgba(255, 255, 51, 0.45)',
 };
 const LAST_MOVE_STYLE: React.CSSProperties = {
-  background: 'rgba(245, 246, 130, 0.48)',
+  background: 'rgba(245, 246, 130, 0.42)',
 };
 const HINT_SQUARE_STYLE: React.CSSProperties = {
-  background: 'rgba(129, 182, 76, 0.62)',
+  background: 'rgba(129, 182, 76, 0.55)',
   boxShadow: 'inset 0 0 0 3px rgba(255, 255, 255, 0.85)',
 };
 const CHECK_STYLE: React.CSSProperties = {
-  background:
-    'radial-gradient(circle, rgba(239, 68, 68, 0.9) 16%, rgba(239, 68, 68, 0.42) 52%, transparent 74%)',
+  background: 'rgba(239, 68, 68, 0.55)',
+  boxShadow: 'inset 0 0 0 3px rgba(239, 68, 68, 0.9)',
 };
 
 const MULTIPV_COLORS = [
@@ -120,18 +113,23 @@ export function BoardPanel(props: BoardPanelProps) {
     if (props.selected !== null) {
       styles[props.selected] = { ...styles[props.selected], ...SELECTED_STYLE };
     }
-    for (const sq of props.legalTargets) {
-      styles[sq] = { ...styles[sq], ...(props.captureTargets.has(sq) ? RING_STYLE : DOT_STYLE) };
-    }
     return styles;
-  }, [
-    props.lastMove,
-    props.hintSquare,
-    props.checkSquare,
-    props.selected,
-    props.legalTargets,
-    props.captureTargets,
-  ]);
+  }, [props.lastMove, props.hintSquare, props.checkSquare, props.selected]);
+
+  const legalOverlays = useMemo(() => {
+    const items: Array<{
+      square: string;
+      capture: boolean;
+      coords: { leftPct: number; topPct: number };
+    }> = [];
+    for (const square of props.legalTargets) {
+      const coords = squareOverlayCoords(square, props.orientation);
+      if (coords) {
+        items.push({ square, capture: props.captureTargets.has(square), coords });
+      }
+    }
+    return items;
+  }, [props.legalTargets, props.captureTargets, props.orientation]);
 
   const arrows = useMemo(() => {
     const arr: [string, string, string][] = [];
@@ -208,8 +206,32 @@ export function BoardPanel(props: BoardPanelProps) {
         customLightSquareStyle={{ backgroundColor: palette.light }}
         customDarkSquareStyle={{ backgroundColor: palette.dark }}
         customBoardStyle={{ borderRadius: 0 }}
-        animationDuration={180}
+        animationDuration={125}
       />
+
+      {/* Flat legal-move markers: centered dot for quiet moves, ring for captures */}
+      {legalOverlays.length > 0 && (
+        <div className="pointer-events-none absolute inset-0 z-10">
+          {legalOverlays.map(({ square, capture, coords }) => (
+            <div
+              key={square}
+              className="absolute flex items-center justify-center"
+              style={{
+                left: `${coords.leftPct}%`,
+                top: `${coords.topPct}%`,
+                width: '12.5%',
+                height: '12.5%',
+              }}
+            >
+              {capture ? (
+                <span className="absolute inset-[6%] rounded-full border-[0.3rem] border-black/25" />
+              ) : (
+                <span className="h-[28%] w-[28%] rounded-full bg-black/25" />
+              )}
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Move classification badge anchored on the destination square of the last move */}
       {badgeOverlay !== null && (

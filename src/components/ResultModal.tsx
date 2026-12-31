@@ -51,7 +51,7 @@ export function ResultModal({
 }: ResultModalProps) {
   const { title, detail, icon } = resultText(gameEnd, customBanner);
   return (
-    <div className="animate-fade absolute inset-0 z-30 flex items-center justify-center bg-black/55 backdrop-blur-[2px]">
+    <div className="animate-fade absolute inset-0 z-30 flex items-center justify-center bg-black/60">
       <div className="animate-pop w-76 rounded-2xl border border-line bg-surface p-6 text-center shadow-board">
         <div className="mb-1 text-5xl leading-none text-accent">{icon}</div>
         <h2 className="text-xl font-black tracking-tight text-ink">{title}</h2>
@@ -59,7 +59,7 @@ export function ResultModal({
 
         {eloDelta !== undefined && eloDelta !== null && compElo !== undefined && (
           <div className="mt-3 rounded-lg border border-line bg-sunken px-3 py-1.5 font-mono text-xs text-ink">
-            Competitive Rating: <strong>{compElo}</strong>{' '}
+            Local Rating: <strong>{compElo}</strong>{' '}
             <span
               className={`font-bold ${
                 eloDelta >= 0 ? 'text-accent-text' : 'text-rose-500'

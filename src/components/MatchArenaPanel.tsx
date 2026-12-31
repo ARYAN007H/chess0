@@ -8,7 +8,7 @@ import type {
   PvpSubMode,
   Side,
 } from '../useChessGame';
-import { LEVEL_ELO, LEVEL_LABELS } from '../useChessGame';
+import { LEVEL_LABELS } from '../useChessGame';
 import type { MultiplayerRoomSnapshot } from '../multiplayer';
 import { EngineInfo } from './EngineInfo';
 
@@ -54,7 +54,6 @@ export function MatchArenaPanel(props: MatchArenaPanelProps) {
 
   const botSide: Side = props.playerSide === 'white' ? 'black' : 'white';
   const currentBotLevel = props.levels[botSide];
-  const currentBotElo = LEVEL_ELO[currentBotLevel];
 
   const inviteUrl =
     props.roomState && typeof window !== 'undefined'
@@ -130,7 +129,7 @@ export function MatchArenaPanel(props: MatchArenaPanelProps) {
                   </span>
                 </div>
                 <div className="mt-0.5 text-2xs opacity-80">
-                  No hints · Official Elo rated
+                  No hints · Local rating
                 </div>
               </button>
             </div>
@@ -383,7 +382,7 @@ export function MatchArenaPanel(props: MatchArenaPanelProps) {
           <h3 className="text-2xs font-extrabold tracking-wider text-amber-700 uppercase dark:text-amber-300">
             {props.mode === 'pvp'
               ? '🔒 Live Multiplayer Fair-Play Lock'
-              : '🔒 Competitive Rated Match · Fair-Play Lock'}
+              : '🔒 Competitive Match · Hints Locked'}
           </h3>
           <p className="mt-1 text-xs leading-relaxed text-ink-2">
             Coach suggestions, 3-line arrows, evaluation bar, and takebacks are locked during active competitive play. Full Game Review unlocks when the match ends!
@@ -392,7 +391,8 @@ export function MatchArenaPanel(props: MatchArenaPanelProps) {
           {props.mode === 'hve' && (
             <div className="mt-3 flex items-center justify-between border-t border-amber-500/20 pt-2.5 text-xs">
               <div className="font-mono tabular-nums text-ink">
-                Your Elo: <strong>{props.compElo}</strong> · Bot: <strong>{currentBotElo}</strong>
+                Rating: <strong>{props.compElo}</strong> · Level:{' '}
+                <strong>{LEVEL_LABELS[currentBotLevel]}</strong>
                 {props.lastEloDelta !== null && (
                   <span
                     className={`ml-2 font-bold ${

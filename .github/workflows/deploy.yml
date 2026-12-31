@@ -19,11 +19,44 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install binaryen (wasm-opt)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq binaryen
+
+      - name: Build Rust WASM Engine (SIMD128 + Scalar fallback)
+        working-directory: rust/chess0-rs
+        run: |
+          RUSTFLAGS="-C strip=symbols -C target-feature=+simd128" \
+            cargo build --release --target wasm32-unknown-unknown --lib
+          wasm-opt -O4 \
+            --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --enable-simd \
+            --strip-debug --strip-producers \
+            target/wasm32-unknown-unknown/release/chess0_rs.wasm \
+            -o ../../public/chess0-simd128.wasm
+
+          RUSTFLAGS="-C strip=symbols" \
+            cargo build --release --target wasm32-unknown-unknown --lib
+          wasm-opt -O4 \
+            --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int \
+            --strip-debug --strip-producers \
+            target/wasm32-unknown-unknown/release/chess0_rs.wasm \
+            -o ../../public/chess0-scalar.wasm
+
+          ls -lh ../../public/chess0-*.wasm
+
       - run: bun install --frozen-lockfile
       - run: bun run build --base=/chess0/
+
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist

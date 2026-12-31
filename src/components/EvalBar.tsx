@@ -33,10 +33,13 @@ export function EvalBar({ evalPov, orientation, locked, heightPx }: EvalBarProps
     >
       <div className={`flex h-full w-full flex-col ${whiteAtBottom ? 'flex-col-reverse' : ''}`}>
         <div
-          className="w-full bg-[#ffffff] transition-[height] duration-300 ease-out"
-          style={{ height: `${share}%` }}
+          className="w-full bg-[#ffffff] transition-[height] duration-500"
+          style={{ height: `${share}%`, transitionTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)' }}
         />
-        <div className="w-full flex-1 bg-[#403d39] transition-all duration-300 ease-out" />
+        <div
+          className="w-full flex-1 bg-[#403d39] transition-[height] duration-500"
+          style={{ transitionTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)' }}
+        />
       </div>
 
       {/* Center equality tick */}

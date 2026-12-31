@@ -1,5 +1,52 @@
+import { useEffect, useState } from 'react';
 import type { CoachSuggestion, EnginePanelInfo, Side } from '../useChessGame';
 import type { MultiPvLine } from '../engine/search';
+import type { EngineBackend } from '../engine/rustWasm';
+
+const BACKEND_LABELS: Record<EngineBackend, string> = {
+  'rust-wasm-simd': 'Chess0 · Rust WASM SIMD',
+  'rust-wasm-scalar': 'Chess0 · Rust WASM',
+  typescript: 'Chess0 · TypeScript',
+};
+
+interface EngineRuntime {
+  backend: EngineBackend;
+  nnue: boolean;
+}
+
+function readEngineRuntime(): EngineRuntime {
+  if (typeof window === 'undefined') return { backend: 'typescript', nnue: false };
+  const hooks = window as unknown as {
+    __chess0Nnue?: boolean;
+    __chess0Backend?: EngineBackend;
+  };
+  return {
+    backend: hooks.__chess0Backend ?? 'typescript',
+    nnue: Boolean(hooks.__chess0Nnue),
+  };
+}
+
+function useEngineRuntime(): EngineRuntime {
+  const [runtime, setRuntime] = useState<EngineRuntime>(readEngineRuntime);
+  useEffect(() => {
+    const onBackend = (event: Event) => {
+      const detail = (event as CustomEvent<{ active?: boolean; backend?: EngineBackend }>)
+        .detail;
+      if (detail) {
+        setRuntime({
+          backend: detail.backend ?? 'typescript',
+          nnue: Boolean(detail.active),
+        });
+      } else {
+        setRuntime(readEngineRuntime());
+      }
+    };
+    window.addEventListener('chess0:backend', onBackend);
+    setRuntime(readEngineRuntime());
+    return () => window.removeEventListener('chess0:backend', onBackend);
+  }, []);
+  return runtime;
+}
 
 interface EngineInfoProps {
   info: EnginePanelInfo;
@@ -57,6 +104,7 @@ export function EngineInfo({
   onPlayUciMove,
   onAnalyzeDeeper,
 }: EngineInfoProps) {
+  const runtime = useEngineRuntime();
   const lines: MultiPvLine[] =
     info.multiPv.length > 0
       ? info.multiPv
@@ -83,7 +131,7 @@ export function EngineInfo({
         <div>
           <div className="flex items-center gap-2">
             <h3 className="text-2xs font-extrabold tracking-wider text-ink uppercase">
-              {isLearnMode ? 'Coach Move Suggestions (3 Lines)' : 'Chess0 v3 · 3-Line Multi-PV'}
+              {isLearnMode ? 'Candidate Lines (3-PV)' : 'Engine · 3-Line Multi-PV'}
             </h3>
             {(thinkingSide !== null || info.thinking) && (
               <span className="animate-thinking font-mono text-2xs font-bold text-accent-text">
@@ -97,6 +145,20 @@ export function EngineInfo({
             {info.nodes > 0 ? `${fmtCount(info.nodes)} nodes` : 'ready'}
             {info.nps > 0 ? ` · ${fmtCount(info.nps)} n/s` : ''}
           </p>
+          <div className="mt-1 flex flex-wrap items-center gap-1.5">
+            <span className="rounded border border-line bg-sunken px-1.5 py-0.5 font-mono text-2xs font-bold text-ink-2">
+              {BACKEND_LABELS[runtime.backend]}
+            </span>
+            <span
+              className={`rounded border px-1.5 py-0.5 font-mono text-2xs font-bold ${
+                runtime.nnue
+                  ? 'border-accent/40 bg-accent/15 text-accent-text'
+                  : 'border-line bg-sunken text-ink-3'
+              }`}
+            >
+              NNUE {runtime.nnue ? 'On' : 'Off'}
+            </span>
+          </div>
         </div>
 
         <div className="flex items-center gap-1.5">

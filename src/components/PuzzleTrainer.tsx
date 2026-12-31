@@ -143,7 +143,7 @@ export function PuzzleTrainer({
                   {activePuzzle.sideToSolve} to Move
                 </div>
                 <div className="text-2xs font-medium text-ink-3">
-                  Puzzle #{activePuzzle.id} · Rated {activePuzzle.rating} Elo
+                  Puzzle #{activePuzzle.id} · Rating {activePuzzle.rating}
                 </div>
               </div>
             </div>
@@ -270,7 +270,7 @@ export function PuzzleTrainer({
                 ✗ Incorrect Move (-12)
               </div>
               <p className="text-xs text-ink-2">
-                There is a stronger tactical strike in this position. Try again or ask Coach Viktor for a hint!
+                There is a stronger tactical strike in this position. Try again or ask Coach for a hint!
               </p>
               <div className="grid grid-cols-2 gap-2">
                 <button
@@ -348,7 +348,7 @@ export function PuzzleTrainer({
             </select>
 
             <select
-              aria-label="Filter puzzles by Elo rating bracket"
+              aria-label="Filter puzzles by rating bracket"
               value={ratingBracket}
               onChange={(e) => setRatingBracket(e.target.value as RatingBracket)}
               className="field"

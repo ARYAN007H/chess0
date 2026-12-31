@@ -1,0 +1,456 @@
+/**
+ * Browser wrapper around the Rust chess engine compiled to WebAssembly.
+ *
+ * The Rust module keeps its own persistent board and repetition hash history.
+ * We mirror the TypeScript worker's position by syncing the base FEN plus the
+ * played UCI move list before each search. Search output is streamed from the
+ * module's `js_on_info` import and decoded into the same SearchInfo /
+ * SearchResult / MultiPvLine shapes the TypeScript engine uses, so the rest of
+ * the app does not care which backend is active.
+ */
+
+import { moveToUci } from './types';
+import { clonePosition, makeMove } from './position';
+import type { Position } from './position';
+import { inCheckOf, legalMoves } from './movegen';
+import { moveToSan } from './san';
+import type { MultiPvLine, SearchInfo, SearchLimits, SearchResult } from './search';
+
+export type EngineBackend = 'rust-wasm-simd' | 'rust-wasm-scalar' | 'typescript';
+
+/**
+ * Minimal valid wasm module containing a `v128.const` instruction. Validating
+ * it detects real SIMD128 support (wasm-feature-detect style) without trying
+ * to compile or instantiate the full engine first.
+ */
+export const SIMD_PROBE_BYTES = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  // type section: () -> i32
+  0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+  // function section: one function of type 0
+  0x03, 0x02, 0x01, 0x00,
+  // export section: "f" -> func 0
+  0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00,
+  // code section: v128.const followed by drop, return i32.const 1
+  0x0a, 0x1b, 0x01, 0x19, 0x00, 0x41, 0x0b, 0xfd, 0x0c,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x1a, 0x41, 0x01, 0x0b,
+]);
+
+export function supportsWasmSimd128(): boolean {
+  if (typeof WebAssembly === 'undefined' || typeof WebAssembly.validate !== 'function') {
+    return false;
+  }
+  try {
+    return WebAssembly.validate(SIMD_PROBE_BYTES);
+  } catch {
+    return false;
+  }
+}
+
+const MAX_IO_BYTES = 4096;
+const MAX_NNUE_BYTES = 4 * 1024 * 1024;
+const MAX_PV_PLY = 96;
+// Rust search.rs uses MATE = 29000 and MATE_BOUND = 28000.
+const RUST_MATE = 29000;
+const RUST_MATE_BOUND = 28000;
+const PROMO_CHARS = ['n', 'b', 'r', 'q'] as const;
+
+interface WasmExports {
+  memory: WebAssembly.Memory;
+  wasm_init: () => void;
+  wasm_reset_engine: () => void;
+  wasm_nnue_buf_ptr: () => number;
+  wasm_io_buf_ptr: () => number;
+  wasm_load_nnue: (len: number) => number;
+  wasm_clear_nnue: () => void;
+  wasm_is_nnue_loaded: () => number;
+  wasm_set_fen: (len: number) => number;
+  wasm_apply_uci: (len: number) => number;
+  wasm_search: (maxDepth: number, movetimeMs: number, multiPv: number) => bigint | number;
+  wasm_pv_ptr: () => number;
+  wasm_multipv_count: () => number;
+  wasm_multipv_score: (idx: number) => number;
+  wasm_multipv_pv_len: (idx: number) => number;
+  wasm_multipv_pv_ptr: (idx: number) => number;
+  wasm_last_depth: () => number;
+  wasm_last_seldepth: () => number;
+  wasm_last_time_ms: () => number;
+  wasm_last_score: () => number;
+  wasm_last_move: () => number;
+}
+
+function squareName64(sq: number): string {
+  return 'abcdefgh'[sq & 7] + String(1 + (sq >> 3));
+}
+
+/** Decode Rust's 16-bit Move (from:6, to:6, flags:4) into UCI coordinates. */
+function moveBitsToUci(bits: number): string {
+  const from = bits & 0x3f;
+  const to = (bits >> 6) & 0x3f;
+  let uci = squareName64(from) + squareName64(to);
+  if ((bits & (8 << 12)) !== 0) {
+    uci += PROMO_CHARS[(bits >> 12) & 3];
+  }
+  return uci;
+}
+
+function decodeScore(score: number): { scoreCp?: number; scoreMate?: number } {
+  if (score > RUST_MATE_BOUND) {
+    return { scoreMate: Math.ceil((RUST_MATE - score + 1) / 2) };
+  }
+  if (score < -RUST_MATE_BOUND) {
+    return { scoreMate: -Math.ceil((RUST_MATE + score + 1) / 2) };
+  }
+  return { scoreCp: score };
+}
+
+function combineNodes(lo: number, hi: number): number {
+  return (hi >>> 0) * 0x1_0000_0000 + (lo >>> 0);
+}
+
+function findLegalMoveByUci(pos: Position, uci: string): number {
+  const moves = legalMoves(pos);
+  for (let i = 0; i < moves.length; i++) {
+    if (moveToUci(moves[i]) === uci) return moves[i];
+  }
+  return 0;
+}
+
+function formatPv(
+  root: Position,
+  pvUci: string[],
+): { pvUci: string[]; pvSan: string[]; rootMove: number } {
+  const work = clonePosition(root);
+  const outUci: string[] = [];
+  const outSan: string[] = [];
+  let rootMove = 0;
+  for (const uci of pvUci) {
+    const move = findLegalMoveByUci(work, uci);
+    if (move === 0) break;
+    if (outSan.length === 0) rootMove = move;
+    outSan.push(moveToSan(work, move));
+    outUci.push(uci);
+    makeMove(work, move);
+  }
+  return { pvUci: outUci, pvSan: outSan, rootMove };
+}
+
+function makeMultiPvLine(
+  rank: number,
+  rawScore: number,
+  root: Position,
+  pvUci: string[],
+): MultiPvLine | null {
+  if (pvUci.length === 0) return null;
+  const formatted = formatPv(root, pvUci);
+  if (formatted.pvUci.length === 0) return null;
+  const line: MultiPvLine = {
+    rank,
+    move: formatted.rootMove,
+    uci: formatted.pvUci[0],
+    san: formatted.pvSan[0] ?? '',
+    pvUci: formatted.pvUci,
+    pvSan: formatted.pvSan,
+    selected: rank === 1,
+    ...decodeScore(rawScore),
+  };
+  return line;
+}
+
+export class RustWasmEngine {
+  private readonly ex: WasmExports;
+  readonly backend: EngineBackend;
+  private readonly encoder = new TextEncoder();
+  private activeRoot: Position | null = null;
+  private activeOnInfo: ((info: SearchInfo) => void) | null = null;
+  private streamLines: MultiPvLine[] = [];
+  private lastSyncKey: string | null = null;
+
+  private constructor(ex: WasmExports, backend: EngineBackend) {
+    this.ex = ex;
+    this.backend = backend;
+  }
+
+  /** Load SIMD128 wasm when supported, otherwise fall back to scalar wasm. */
+  static async load(baseUrl = '/'): Promise<RustWasmEngine | null> {
+    const prefix = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
+    const candidates: Array<{ file: string; backend: EngineBackend }> = [];
+    if (supportsWasmSimd128()) {
+      candidates.push({ file: 'chess0-simd128.wasm', backend: 'rust-wasm-simd' });
+    }
+    candidates.push({ file: 'chess0-scalar.wasm', backend: 'rust-wasm-scalar' });
+
+    let lastErr: unknown = null;
+    for (const candidate of candidates) {
+      try {
+        const res = await fetch(`${prefix}${candidate.file}`);
+        if (!res.ok) throw new Error(`http ${res.status}`);
+        const bytes = await res.arrayBuffer();
+        let ref: RustWasmEngine | null = null;
+        const imports = {
+          env: {
+            js_now_ms: () => performance.now(),
+            js_on_info: (
+              depth: number,
+              seldepth: number,
+              score: number,
+              nodesLo: number,
+              nodesHi: number,
+              timeMs: number,
+              pvLen: number,
+              rank: number,
+            ) => {
+              ref?.handleInfo(
+                depth,
+                seldepth,
+                score,
+                nodesLo,
+                nodesHi,
+                timeMs,
+                pvLen,
+                rank,
+              );
+            },
+          },
+        };
+        const { instance } = await WebAssembly.instantiate(bytes, imports);
+        const ex = instance.exports as unknown as WasmExports;
+        if (!ex.memory) throw new Error('missing wasm memory export');
+        ref = new RustWasmEngine(ex, candidate.backend);
+        ref.ex.wasm_init();
+        return ref;
+      } catch (err) {
+        lastErr = err;
+        console.warn(
+          `[chess0] Rust WASM ${candidate.file} unavailable:`,
+          err instanceof Error ? err.message : err,
+        );
+      }
+    }
+    console.warn(
+      '[chess0] Rust WASM unavailable — falling back to TypeScript engine:',
+      lastErr instanceof Error ? lastErr.message : lastErr,
+    );
+    return null;
+  }
+
+  private writeIo(text: string): number {
+    const bytes = this.encoder.encode(text);
+    if (bytes.length === 0 || bytes.length > MAX_IO_BYTES) {
+      throw new Error(`Rust WASM I/O payload out of range: ${bytes.length}`);
+    }
+    const ptr = this.ex.wasm_io_buf_ptr();
+    new Uint8Array(this.ex.memory.buffer, ptr, bytes.length).set(bytes);
+    return bytes.length;
+  }
+
+  loadNnue(bytes: Uint8Array): boolean {
+    if (bytes.length === 0 || bytes.length > MAX_NNUE_BYTES) return false;
+    const ptr = this.ex.wasm_nnue_buf_ptr();
+    new Uint8Array(this.ex.memory.buffer, ptr, bytes.length).set(bytes);
+    return this.ex.wasm_load_nnue(bytes.length) === 0;
+  }
+
+  clearNnue(): void {
+    this.ex.wasm_clear_nnue();
+  }
+
+  isNnueLoaded(): boolean {
+    return this.ex.wasm_is_nnue_loaded() !== 0;
+  }
+
+  resetSearchState(): void {
+    this.ex.wasm_reset_engine();
+  }
+
+  setFen(fen: string): boolean {
+    const len = this.writeIo(fen);
+    const ok = this.ex.wasm_set_fen(len) === 0;
+    this.lastSyncKey = null;
+    return ok;
+  }
+
+  applyUci(uci: string): boolean {
+    const len = this.writeIo(uci);
+    const ok = this.ex.wasm_apply_uci(len) === 1;
+    if (ok) this.lastSyncKey = null;
+    return ok;
+  }
+
+  /**
+   * Mirror the worker's game state into the persistent Rust board. Replaying
+   * the full move list from baseFen preserves repetition history across moves.
+   */
+  sync(baseFen: string, historyUcis: string[]): void {
+    const key = `${baseFen}\u0000${historyUcis.join(' ')}`;
+    if (key === this.lastSyncKey) return;
+    if (!this.setFen(baseFen)) {
+      throw new Error('Rust WASM rejected base FEN');
+    }
+    for (const uci of historyUcis) {
+      if (!this.applyUci(uci)) {
+        throw new Error(`Rust WASM rejected history move: ${uci}`);
+      }
+    }
+    this.lastSyncKey = key;
+  }
+
+  private readPvUci(ptr: number, len: number): string[] {
+    const n = Math.max(0, Math.min(len, MAX_PV_PLY));
+    if (n === 0 || ptr === 0) return [];
+    const dv = new DataView(this.ex.memory.buffer);
+    const out: string[] = [];
+    for (let i = 0; i < n; i++) {
+      const bits = dv.getUint16(ptr + i * 2, true);
+      if (bits === 0) break;
+      out.push(moveBitsToUci(bits));
+    }
+    return out;
+  }
+
+  private handleInfo(
+    depth: number,
+    seldepth: number,
+    score: number,
+    nodesLo: number,
+    nodesHi: number,
+    timeMsRaw: number,
+    pvLen: number,
+    rank: number,
+  ): void {
+    const cb = this.activeOnInfo;
+    const root = this.activeRoot;
+    if (!cb || !root) return;
+    const pvUci = this.readPvUci(this.ex.wasm_pv_ptr(), pvLen);
+    const line = makeMultiPvLine(rank + 1, score, root, pvUci);
+    if (!line) return;
+
+    if (rank === 0) {
+      this.streamLines = [line];
+    } else {
+      const next = this.streamLines.filter((l) => l.rank !== line.rank);
+      next.push(line);
+      next.sort((a, b) => a.rank - b.rank);
+      this.streamLines = next;
+    }
+    const lines = this.streamLines;
+    const primary = lines[0];
+    if (!primary) return;
+    const nodes = combineNodes(nodesLo, nodesHi);
+    const timeMs = Math.max(1, timeMsRaw >>> 0);
+    const info: SearchInfo = {
+      depth,
+      seldepth,
+      nodes,
+      timeMs,
+      nps: Math.round(nodes / (timeMs / 1000)),
+      stm: root.stm,
+      pvUci: primary.pvUci,
+      pvSan: primary.pvSan,
+      ...(primary.scoreMate !== undefined
+        ? { scoreMate: primary.scoreMate }
+        : { scoreCp: primary.scoreCp ?? 0 }),
+      multiPv: lines.map((l) => ({ ...l })),
+    };
+    cb(info);
+  }
+
+  /**
+   * Synchronous search (call after `sync`). Mirrors the TypeScript engine's
+   * SearchResult shape, including SAN-converted Multi-PV lines.
+   */
+  search(
+    rootPos: Position,
+    limits: SearchLimits,
+    onInfo?: (info: SearchInfo) => void,
+  ): SearchResult {
+    const root = clonePosition(rootPos);
+    if (legalMoves(root).length === 0) {
+      const mated = inCheckOf(root, root.stm);
+      return {
+        bestMove: 0,
+        bestMoveUci: '',
+        depth: 0,
+        seldepth: 0,
+        nodes: 0,
+        timeMs: 0,
+        nps: 0,
+        stm: root.stm,
+        pvUci: [],
+        pvSan: [],
+        ...(mated ? { scoreMate: 0 } : { scoreCp: 0 }),
+      };
+    }
+
+    const maxDepth =
+      limits.depth !== undefined
+        ? Math.max(1, Math.min(Math.floor(limits.depth), 120))
+        : 0;
+    const movetime =
+      limits.movetime !== undefined ? Math.max(0, Math.floor(limits.movetime)) : 0;
+    const multiPv = Math.max(1, Math.min(Math.floor(limits.multiPv ?? 3), 4));
+
+    this.activeRoot = root;
+    this.activeOnInfo = onInfo ?? null;
+    this.streamLines = [];
+
+    let rawNodes: bigint | number = 0;
+    try {
+      rawNodes = this.ex.wasm_search(maxDepth, movetime >>> 0, multiPv);
+    } finally {
+      this.activeOnInfo = null;
+    }
+    const nodes = typeof rawNodes === 'bigint' ? Number(rawNodes) : rawNodes;
+
+    const depth = this.ex.wasm_last_depth();
+    const seldepth = this.ex.wasm_last_seldepth();
+    const timeMs = Math.max(1, this.ex.wasm_last_time_ms() >>> 0);
+    const nps = Math.round(nodes / (timeMs / 1000));
+    const bestBits = this.ex.wasm_last_move() & 0xffff;
+    let bestMoveUci = bestBits !== 0 ? moveBitsToUci(bestBits) : '';
+
+    const count = Math.min(this.ex.wasm_multipv_count() >>> 0, 4);
+    const lines: MultiPvLine[] = [];
+    for (let idx = 0; idx < count; idx++) {
+      const pvLen = this.ex.wasm_multipv_pv_len(idx) >>> 0;
+      if (pvLen === 0) continue;
+      const pvUci = this.readPvUci(this.ex.wasm_multipv_pv_ptr(idx), pvLen);
+      const line = makeMultiPvLine(lines.length + 1, this.ex.wasm_multipv_score(idx), root, pvUci);
+      if (line) lines.push(line);
+    }
+    if (lines.length === 0 && bestMoveUci) {
+      const line = makeMultiPvLine(1, this.ex.wasm_last_score(), root, [bestMoveUci]);
+      if (line) lines.push(line);
+    }
+    if (!bestMoveUci && lines.length > 0) {
+      bestMoveUci = lines[0].uci;
+    }
+
+    const primary = lines[0];
+    const bestMove = bestMoveUci
+      ? findLegalMoveByUci(root, bestMoveUci) || (primary?.move ?? 0)
+      : (primary?.move ?? 0);
+    const scoreFields = primary
+      ? primary.scoreMate !== undefined
+        ? { scoreMate: primary.scoreMate }
+        : { scoreCp: primary.scoreCp ?? 0 }
+      : decodeScore(this.ex.wasm_last_score());
+
+    return {
+      bestMove,
+      bestMoveUci,
+      depth,
+      seldepth,
+      nodes,
+      timeMs,
+      nps,
+      stm: root.stm,
+      pvUci: primary?.pvUci ?? [],
+      pvSan: primary?.pvSan ?? [],
+      ...scoreFields,
+      ...(lines.length > 0 ? { multiPv: lines } : {}),
+    };
+  }
+}

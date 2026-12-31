@@ -588,3 +588,8 @@ export function newStartPosition(): Position {
   parseFen(pos, START_FEN);
   return pos;
 }
+
+/** Copy a Position (used by engine wrappers that need an independent board). */
+export function clonePosition(pos: Position): Position {
+  return pos.clone();
+}
