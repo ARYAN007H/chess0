@@ -9,9 +9,10 @@ use std::ffi::{c_char, CStr};
 use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 use zstd::stream::read::Decoder;
 
 const BATCH: usize = 4096;
@@ -138,7 +139,8 @@ fn feature_index(
 
 fn encode_sf_entry(entry: &TrainingDataEntry, cfg: EncCfg) -> Option<Sample> {
     let score = entry.score;
-    if score.abs() >= 32001 || score.abs() > 2500 {
+    let s32 = entry.score as i32;
+    if s32.abs() > 2500 {
         return None;
     }
     if entry.ply < 16 {
@@ -152,7 +154,7 @@ fn encode_sf_entry(entry: &TrainingDataEntry, cfg: EncCfg) -> Option<Sample> {
     if mt == MoveType::EnPassant || mt == MoveType::Promotion {
         return None;
     }
-    if entry.pos.piece_at(entry.mv.to()) != Piece::none() {
+    if mt != MoveType::Castle && entry.pos.piece_at(entry.mv.to()) != Piece::none() {
         return None;
     }
     let pcs = entry.pos.occupied().count() as usize;
@@ -221,7 +223,7 @@ fn encode_ndd1_record(rec: &[u8], cfg: EncCfg) -> Option<Sample> {
         return None;
     }
     let cp = i16::from_le_bytes([rec[33], rec[34]]);
-    if cp.abs() > 2500 {
+    if (cp as i32).abs() > 2500 {
         return None;
     }
     let persp_white = stm == 0;
@@ -409,17 +411,26 @@ fn worker_loop(
 impl Feeder {
     fn recv_sample(&mut self) -> Option<Sample> {
         loop {
+            if self.stop.load(Ordering::Relaxed) {
+                return None;
+            }
             if let Some(sample) = self.pending.pop() {
                 return Some(sample);
             }
             if self.incoming_done {
                 return None;
             }
-            match self.sample_rx.lock().unwrap().recv() {
+            match self
+                .sample_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_millis(50))
+            {
                 Ok(batch) => {
                     self.pending = batch;
                 }
-                Err(_) => {
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
                     self.incoming_done = true;
                     return None;
                 }
@@ -513,7 +524,9 @@ pub extern "C" fn feeder_create(
     {
         let stop_r = Arc::clone(&stop);
         handles.push(thread::spawn(move || {
-            let _ = reader_loop(paths, raw_tx, stop_r);
+            if let Err(e) = reader_loop(paths, raw_tx, stop_r) {
+                eprintln!("binpack-feeder I/O error: {e}");
+            }
         }));
     }
     for t in 0..n_threads {
@@ -569,6 +582,9 @@ pub extern "C" fn feeder_next_batch(
     let n = batch_size as usize;
     let mut got = 0usize;
     while got < n {
+        if feeder.stop.load(Ordering::Relaxed) {
+            break;
+        }
         let sample = match feeder.next_sample() {
             Some(s) => s,
             None => break,
@@ -599,6 +615,15 @@ pub extern "C" fn feeder_stats(feeder: *mut Feeder, out_raw: *mut u64, out_kept:
             *out_kept = feeder.kept.load(Ordering::Relaxed);
         }
     }
+}
+
+#[no_mangle]
+pub extern "C" fn feeder_stop(feeder: *mut Feeder) {
+    if feeder.is_null() {
+        return;
+    }
+    let f = unsafe { &*feeder };
+    f.stop.store(true, Ordering::Relaxed);
 }
 
 #[no_mangle]

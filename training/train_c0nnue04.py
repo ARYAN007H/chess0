@@ -50,8 +50,9 @@ QB = 64
 SCALE = 400
 # Hard clamp bounds so quantized weights never overflow i16 during SIMD dot_screlu_v4:
 # max |acc_q * w2_q| = 255 * 127 = 32,385 <= 32,767 (i16::MAX)
-W1_CLIP = 7.5
-B1_CLIP = 7.5
+# 32 pieces * 3.9 * QA(255) = 31,824 < 32,767, so the i16 accumulator cannot wrap.
+W1_CLIP = 3.9
+B1_CLIP = 3.9
 W2_CLIP = 127.0 / QB  # 1.984375
 
 FEATURE_INP = {
@@ -498,23 +499,28 @@ class C0NNUE04(nn.Module):
 class WeightEMA:
     def __init__(self, model: nn.Module, decay: float):
         self.decay = decay
-        self.shadow = {k: v.detach().clone() for k, v in model.state_dict().items()}
+        self.shadow = {k: v.detach().clone() for k, v in model.state_dict().items() if v.is_floating_point()}
 
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
         if self.decay <= 0.0:
             return
         for k, v in model.state_dict().items():
-            self.shadow[k].mul_(self.decay).add_(v.detach(), alpha=1.0 - self.decay)
+            if k in self.shadow:
+                self.shadow[k].mul_(self.decay).add_(v.detach(), alpha=1.0 - self.decay)
 
     def copy_to(self, model: nn.Module) -> None:
-        model.load_state_dict(self.shadow, strict=True)
+        current = model.state_dict()
+        current.update(self.shadow)
+        model.load_state_dict(current, strict=True)
 
     def state_dict(self):
         return {k: v.detach().cpu().clone() for k, v in self.shadow.items()}
 
     def load_state_dict(self, state, device) -> None:
-        self.shadow = {k: v.detach().to(device).clone() for k, v in state.items()}
+        for k, v in state.items():
+            if k in self.shadow:
+                self.shadow[k] = v.detach().to(device=self.shadow[k].device, dtype=self.shadow[k].dtype).clone()
 
 
 # ---------------------------------------------------------------------------
@@ -696,6 +702,8 @@ def wsd_lr(step: int, total: int, warmup: int, decay_frac: float, lr: float, lr_
         return lr
     if step < warmup:
         return lr * float(step + 1) / float(max(1, warmup))
+    if decay_frac <= 0.0:
+        return lr
     decay_steps = max(1, int(total * decay_frac))
     decay_start = max(warmup, total - decay_steps)
     if step < decay_start:
@@ -774,6 +782,7 @@ class FeederLib:
             ctypes.POINTER(ctypes.c_uint64),
             ctypes.POINTER(ctypes.c_uint64),
         ]
+        lib.feeder_stop.argtypes = [ctypes.c_void_p]
         lib.feeder_destroy.argtypes = [ctypes.c_void_p]
         self.lib = lib
 
@@ -802,6 +811,10 @@ class FeederLib:
         kept = ctypes.c_uint64(0)
         self.lib.feeder_stats(ptr, ctypes.byref(raw), ctypes.byref(kept))
         return int(raw.value), int(kept.value)
+
+    def stop(self, ptr) -> None:
+        if ptr:
+            self.lib.feeder_stop(ptr)
 
     def destroy(self, ptr) -> None:
         if ptr:
@@ -854,12 +867,33 @@ class FeederBatchPrefetcher:
 
     def close(self):
         self.stop.set()
-        self.thread.join(timeout=5)
+        self.feeder.stop(self.ptr)
+        self.thread.join()
 
 
 def download_shard(url: str, dest: str) -> None:
     os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
-    subprocess.check_call(["curl", "-L", "--retry", "5", "-C", "-", "-o", dest, url])
+    part = dest + ".part"
+    subprocess.check_call(
+        [
+            "curl",
+            "-fSL",
+            "--retry",
+            "5",
+            "--retry-delay",
+            "5",
+            "--connect-timeout",
+            "30",
+            "-C",
+            "-",
+            "-o",
+            part,
+            url,
+        ]
+    )
+    if (not os.path.isfile(part)) or os.path.getsize(part) <= 1024:
+        raise SystemExit(f"download failed or too small: {part}")
+    os.replace(part, dest)
 
 
 # ---------------------------------------------------------------------------
@@ -956,16 +990,22 @@ def main():
 
     start_step = 0
     positions_seen = 0
+    start_shard_idx = 0
+    start_pass_idx = 0
     resume_opt = None
     resume_ema = None
+    resume_scaler = None
     if args.resume:
         ckpt = torch.load(args.resume, map_location=dev)
         if isinstance(ckpt, dict) and "model" in ckpt:
             base_model.load_state_dict(ckpt["model"])
             resume_opt = ckpt.get("opt")
             resume_ema = ckpt.get("ema")
+            resume_scaler = ckpt.get("scaler")
             start_step = int(ckpt.get("step", 0))
             positions_seen = int(ckpt.get("positions_seen", 0))
+            start_shard_idx = int(ckpt.get("shard_idx", 0))
+            start_pass_idx = int(ckpt.get("pass_idx", 0))
         else:
             base_model.load_state_dict(ckpt)
         print(f"resumed checkpoint: {args.resume}")
@@ -980,9 +1020,12 @@ def main():
     if resume_opt is not None:
         opt.load_state_dict(resume_opt)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    if resume_scaler is not None:
+        scaler.load_state_dict(resume_scaler)
     ema = WeightEMA(base_model, args.ema_decay) if args.ema_decay > 0.0 else None
     if ema is not None and resume_ema is not None:
         ema.load_state_dict(resume_ema, dev)
+    stream_cursor = {"shard_idx": start_shard_idx, "pass_idx": start_pass_idx}
 
     def compute_loss(pred: torch.Tensor, yb: torch.Tensor, wb: Optional[torch.Tensor]) -> torch.Tensor:
         p_wdl = torch.sigmoid(pred * (SCALE / args.wdl_scale))
@@ -1035,6 +1078,9 @@ def main():
             "opt": opt.state_dict(),
             "step": step,
             "positions_seen": seen,
+            "shard_idx": int(stream_cursor["shard_idx"]),
+            "pass_idx": int(stream_cursor["pass_idx"]),
+            "scaler": scaler.state_dict(),
         }
         if args.checkpoint:
             atomic_torch_save(payload, args.checkpoint)
@@ -1102,23 +1148,43 @@ def main():
         ok = True
         if local_paths:
             ok = run_paths(local_paths)
-        if ok:
-            for url in hf_urls:
+        if ok and hf_urls:
+            pass_idx = start_pass_idx
+            first_pass = True
+            while ok and (target <= 0 or positions_seen < target):
                 if time.perf_counter() >= deadline:
+                    ok = False
+                    break
+                begin = start_shard_idx if first_pass else 0
+                first_pass = False
+                stream_cursor["pass_idx"] = pass_idx
+                for shard_idx in range(begin, len(hf_urls)):
+                    stream_cursor["shard_idx"] = shard_idx
+                    if time.perf_counter() >= deadline:
+                        ok = False
+                        break
+                    if target and positions_seen >= target:
+                        break
+                    url = hf_urls[shard_idx]
+                    name = url.rstrip("/").split("/")[-1]
+                    dest = os.path.join(args.scratch_dir, name)
+                    print(f"download pass={pass_idx} shard={shard_idx} {url} -> {dest}")
+                    download_shard(url, dest)
+                    ok = run_paths([dest])
+                    try:
+                        os.remove(dest)
+                    except OSError:
+                        pass
+                    if not ok:
+                        break
+                if not ok:
                     break
                 if target and positions_seen >= target:
                     break
-                name = url.rstrip("/").split("/")[-1]
-                dest = os.path.join(args.scratch_dir, name)
-                print(f"download {url} -> {dest}")
-                download_shard(url, dest)
-                ok = run_paths([dest])
-                try:
-                    os.remove(dest)
-                except OSError:
-                    pass
-                if not ok:
-                    break
+                pass_idx += 1
+                start_shard_idx = 0
+                stream_cursor["shard_idx"] = 0
+                stream_cursor["pass_idx"] = pass_idx
 
         save_checkpoint(step, positions_seen)
         export_weights()

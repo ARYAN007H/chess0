@@ -48,7 +48,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.local/bin/fastchess
-          key: fastchess-linux-v1
+          key: fastchess-linux-x86-64-v2
 
       - name: Build fastchess (if not cached)
         if: steps.cache-fastchess.outputs.cache-hit != 'true'
@@ -57,7 +57,7 @@ jobs:
         run: |
           mkdir -p ~/.local/bin
           gh repo clone Disservin/fastchess /tmp/fastchess -- --depth 1
-          make -C /tmp/fastchess -j$(nproc)
+          make -C /tmp/fastchess build=release -j$(nproc)
           cp /tmp/fastchess/fastchess ~/.local/bin/fastchess
           chmod +x ~/.local/bin/fastchess
 
