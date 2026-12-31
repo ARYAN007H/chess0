@@ -1,29 +1,57 @@
 /**
- * UCI protocol adapter (stretch goal): plug Chess0 into real chess GUIs.
+ * UCI protocol adapter: plug Chess0 into fastchess / cutechess / chess GUIs.
  *
- *   npm run uci
- *   echo -e "uci\nposition startpos\ngo depth 10\nquit" | npm run uci
- *
- * Note: `go` runs synchronously, so `stop` is honored between searches.
- * Time-managed searches (wtime/btime) keep their budgets bounded so GUIs
- * stay responsive.
+ *   bun run scripts/uci.ts [--nnue public/nnue-v1.bin | --no-nnue]
  */
 
-import { Engine } from '../src/engine/engine';
+import { existsSync, readFileSync } from 'node:fs';
 import * as readline from 'node:readline';
+import { Engine } from '../src/engine/engine';
+import { clearEvalCaches, setEvalOverride } from '../src/engine/evalV3';
+import { clearNnue, evalNnueWhitePov, loadNnueWeights } from '../src/engine/nnue';
 
+const argv = process.argv.slice(2);
+const noNnueFlag = argv.includes('--no-nnue');
+const nnueFlagIdx = argv.indexOf('--nnue');
+let evalFile = nnueFlagIdx >= 0 && argv[nnueFlagIdx + 1] ? argv[nnueFlagIdx + 1] : 'public/nnue-v1.bin';
+let useNnue = !noNnueFlag;
+
+function applyNnueConfig(): void {
+  clearEvalCaches();
+  if (!useNnue) {
+    setEvalOverride(null);
+    clearNnue();
+    return;
+  }
+  if (evalFile && existsSync(evalFile)) {
+    loadNnueWeights(readFileSync(evalFile));
+    setEvalOverride(evalNnueWhitePov);
+  } else {
+    setEvalOverride(null);
+    clearNnue();
+  }
+}
+
+applyNnueConfig();
 const engine = new Engine();
 
 const rl = readline.createInterface({ input: process.stdin, terminal: false });
 
-function infoLine(depth: number, seldepth: number, nodes: number, timeMs: number, scoreStr: string, pvUci: string[]): string {
+function infoLine(
+  depth: number,
+  seldepth: number,
+  nodes: number,
+  timeMs: number,
+  scoreStr: string,
+  pvUci: string[],
+): string {
   const nps = Math.round(nodes / (Math.max(1, timeMs) / 1000));
   return `info depth ${depth} seldepth ${seldepth} multipv 1 score ${scoreStr} nodes ${nodes} nps ${nps} time ${Math.round(timeMs)} pv ${pvUci.join(' ')}`;
 }
 
 function scoreUci(info: { scoreCp?: number; scoreMate?: number }): string {
   if (info.scoreMate !== undefined) return `mate ${info.scoreMate}`;
-  return `cp ${info.scoreCp}`;
+  return `cp ${info.scoreCp ?? 0}`;
 }
 
 interface GoParams {
@@ -38,12 +66,15 @@ interface GoParams {
 }
 
 function planTime(p: GoParams): number | undefined {
-  if (p.movetime !== undefined) return p.movetime;
+  if (p.movetime !== undefined) return Math.max(10, p.movetime);
   const myTime = engine.stm === 0 ? p.wtime : p.btime;
   const myInc = engine.stm === 0 ? p.winc : p.binc;
   if (myTime === undefined) return undefined;
-  const base = myTime / 40 + (myInc ?? 0) * 0.9;
-  return Math.max(20, Math.min(base, myTime / 3));
+  const overhead = 25;
+  const safeMax = Math.max(10, myTime - overhead);
+  const movesDiv = p.movestogo && p.movestogo > 0 ? Math.min(p.movestogo + 2, 40) : 35;
+  const base = myTime / movesDiv + (myInc ?? 0) * 0.75;
+  return Math.max(10, Math.min(Math.round(base), Math.round(myTime * 0.4), safeMax));
 }
 
 rl.on('line', (line) => {
@@ -55,15 +86,35 @@ rl.on('line', (line) => {
     case 'uci':
       console.log('id name Chess0 v3');
       console.log('id author Chess0 project');
-      console.log('option name Hash type spin default 128 min 16 max 1024');
+      console.log('option name Hash type spin default 48 min 48 max 48');
+      console.log(`option name UseNNUE type check default ${useNnue ? 'true' : 'false'}`);
+      console.log(`option name EvalFile type string default ${evalFile}`);
       console.log('uciok');
       break;
+
+    case 'setoption': {
+      const nameIdx = args.indexOf('name');
+      const valIdx = args.indexOf('value');
+      if (nameIdx >= 0 && valIdx > nameIdx) {
+        const optName = args.slice(nameIdx + 1, valIdx).join(' ').toLowerCase();
+        const optVal = args.slice(valIdx + 1).join(' ');
+        if (optName === 'usennue') {
+          useNnue = optVal.toLowerCase() === 'true';
+          applyNnueConfig();
+        } else if (optName === 'evalfile') {
+          evalFile = optVal;
+          applyNnueConfig();
+        }
+      }
+      break;
+    }
 
     case 'isready':
       console.log('readyok');
       break;
 
     case 'ucinewgame':
+      clearEvalCaches();
       engine.reset();
       break;
 
@@ -118,7 +169,6 @@ rl.on('line', (line) => {
     }
 
     case 'stop':
-      // Search runs synchronously; stop takes effect between searches.
       break;
 
     case 'quit':
@@ -126,7 +176,6 @@ rl.on('line', (line) => {
       break;
 
     default:
-      // Unknown commands are ignored per the UCI spec.
       break;
   }
 });

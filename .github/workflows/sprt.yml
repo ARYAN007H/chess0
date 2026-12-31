@@ -1,0 +1,142 @@
+name: SPRT & Benchmark (Branch vs Base)
+
+on:
+  push:
+    branches:
+      - 'feat/stage1-search-fixes-sprt'
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: 'Base git ref to compare against'
+        default: 'main'
+      tc:
+        description: 'fastchess time control (e.g. 5+0.05 or 10+0.1)'
+        default: '5+0.05'
+      rounds:
+        description: 'Max paired rounds (games = rounds * 2)'
+        default: '200'
+      elo0:
+        description: 'SPRT H0 Elo'
+        default: '0'
+      elo1:
+        description: 'SPRT H1 Elo'
+        default: '15'
+      eval_mode:
+        description: 'Eval mode: nnue or hand'
+        default: 'nnue'
+
+permissions:
+  contents: read
+
+jobs:
+  sprt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout head
+        uses: actions/checkout@v4
+        with:
+          path: head
+
+      - name: Checkout base
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base_ref || 'main' }}
+          path: base
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies (head & base)
+        run: |
+          (cd head && bun install --frozen-lockfile && cp public/nnue-v1.bin data/nnue-v1.bin)
+          (cd base && bun install --frozen-lockfile && cp public/nnue-v1.bin data/nnue-v1.bin)
+          # Use identical UCI wrapper on base so only engine/search/eval differs
+          cp head/scripts/uci.ts base/scripts/uci.ts
+
+      - name: Cache fastchess binary
+        id: cache-fastchess
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/bin/fastchess
+          key: fastchess-linux-v1
+
+      - name: Build fastchess (if not cached)
+        if: steps.cache-fastchess.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p ~/.local/bin
+          gh repo clone Disservin/fastchess /tmp/fastchess -- --depth 1
+          make -C /tmp/fastchess -j$(nproc)
+          cp /tmp/fastchess/fastchess ~/.local/bin/fastchess
+          chmod +x ~/.local/bin/fastchess
+
+      - name: Checkout Stockfish 8moves_v3 opening book
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/book
+          gh repo clone official-stockfish/books /tmp/books -- --depth 1
+          unzip -o /tmp/books/8moves_v3.pgn.zip -d /tmp/book
+          ls -lh /tmp/book
+
+      - name: Benchmark NPS & Eval Speed (base vs head)
+        run: |
+          echo "## Benchmark: Base vs Head" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Base (\`${{ inputs.base_ref || 'main' }}\`)" >> "$GITHUB_STEP_SUMMARY"
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          (cd base && bun run scripts/bench.ts && bun run scripts/nnue-speed.ts public/nnue-v1.bin) | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+          echo "### Head (\`${{ github.ref_name }}\`)" >> "$GITHUB_STEP_SUMMARY"
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          (cd head && bun run scripts/bench.ts && bun run scripts/nnue-speed.ts public/nnue-v1.bin) | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run Pentanomial SPRT (fastchess)
+        run: |
+          EVAL_MODE="${{ inputs.eval_mode || 'nnue' }}"
+          TC="${{ inputs.tc || '5+0.05' }}"
+          ROUNDS="${{ inputs.rounds || '200' }}"
+          ELO0="${{ inputs.elo0 || '0' }}"
+          ELO1="${{ inputs.elo1 || '15' }}"
+          BUN_BIN="$(which bun)"
+
+          if [ "$EVAL_MODE" = "hand" ]; then
+            UCI_FLAGS="--no-nnue"
+          else
+            UCI_FLAGS="--nnue public/nnue-v1.bin"
+          fi
+
+          cat > /tmp/run-head.sh <<EOF
+          #!/usr/bin/env bash
+          cd "$PWD/head"
+          exec "$BUN_BIN" run scripts/uci.ts $UCI_FLAGS
+          EOF
+          cat > /tmp/run-base.sh <<EOF
+          #!/usr/bin/env bash
+          cd "$PWD/base"
+          exec "$BUN_BIN" run scripts/uci.ts $UCI_FLAGS
+          EOF
+          chmod +x /tmp/run-head.sh /tmp/run-base.sh
+
+          echo "## Pentanomial SPRT (TC=$TC, eval=$EVAL_MODE, H0=$ELO0, H1=$ELO1)" >> "$GITHUB_STEP_SUMMARY"
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          ~/.local/bin/fastchess \
+            -engine cmd=/tmp/run-head.sh name=Head \
+            -engine cmd=/tmp/run-base.sh name=Base \
+            -each tc="$TC" timemargin=200 \
+            -openings file=/tmp/book/8moves_v3.pgn format=pgn order=random \
+            -rounds "$ROUNDS" -repeat \
+            -concurrency 4 \
+            -recover \
+            -draw movenumber=40 movecount=8 score=10 \
+            -resign movecount=4 score=700 \
+            -sprt elo0="$ELO0" elo1="$ELO1" alpha=0.05 beta=0.05 \
+            -ratinginterval 20 \
+            2>&1 | tee /tmp/sprt.log
+          tail -n 40 /tmp/sprt.log >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
