@@ -1,0 +1,151 @@
+name: Rust Engine M2.2 — Full Search, NNUE Parity, WASM Tax & SPRT vs TS
+
+on:
+  push:
+    branches:
+      - 'feat/rust-engine-m2'
+  workflow_dispatch:
+    inputs:
+      tc:
+        description: 'fastchess time control'
+        default: '5+0.05'
+      rounds:
+        description: 'Max paired rounds'
+        default: '150'
+
+permissions:
+  contents: read
+
+jobs:
+  bench-and-sprt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install binaryen (wasm-opt)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq binaryen
+
+      - run: |
+          bun install --frozen-lockfile
+          cp public/nnue-v1.bin data/nnue-v1.bin
+
+      - name: CPU Info
+        run: |
+          lscpu | grep -E "Model name|CPU\(s\)|MHz" || true
+          rustc --version
+          bun --version
+
+      - name: Build Native + 3 Stripped/wasm-opt WASM Tiers
+        working-directory: rust/chess0-rs
+        run: |
+          mkdir -p /tmp/chess0-bins
+
+          RUSTFLAGS="-C target-cpu=native" cargo build --release --bin chess0-cli
+          cp target/release/chess0-cli /tmp/chess0-bins/chess0-rs
+
+          RUSTFLAGS="-C strip=symbols" cargo build --release --target wasm32-unknown-unknown --lib
+          wasm-opt -O4 \
+            --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int \
+            --strip-debug --strip-producers \
+            target/wasm32-unknown-unknown/release/chess0_rs.wasm -o /tmp/chess0-bins/chess0-scalar.wasm
+
+          RUSTFLAGS="-C strip=symbols -C target-feature=+simd128" cargo build --release --target wasm32-unknown-unknown --lib
+          wasm-opt -O4 \
+            --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --enable-simd \
+            --strip-debug --strip-producers \
+            target/wasm32-unknown-unknown/release/chess0_rs.wasm -o /tmp/chess0-bins/chess0-simd128.wasm
+
+          RUSTFLAGS="-C strip=symbols -C target-feature=+simd128,+relaxed-simd" cargo build --release --target wasm32-unknown-unknown --lib
+          wasm-opt -O4 \
+            --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --enable-simd --enable-relaxed-simd \
+            --strip-debug --strip-producers \
+            target/wasm32-unknown-unknown/release/chess0_rs.wasm -o /tmp/chess0-bins/chess0-relaxed.wasm
+
+          echo "=== M2.2 WASM Full Engine Sizes ==="
+          for f in /tmp/chess0-bins/*.wasm; do
+            echo "$(basename "$f"): raw=$(wc -c < "$f") B, gzip=$(gzip -c "$f" | wc -c) B"
+          done
+
+      - name: Perft + Native Search Benchmark (NNUE & PeSTO)
+        run: |
+          /tmp/chess0-bins/chess0-rs perft
+          /tmp/chess0-bins/chess0-rs bench 11 --nnue public/nnue-v1.bin
+          /tmp/chess0-bins/chess0-rs bench 11 --no-nnue
+
+      - name: Bit-Exact NNUE Parity + Browser Tax Table (Native vs WASM vs TS)
+        run: |
+          bun run scripts/bench-rust-m2.ts \
+            /tmp/chess0-bins/chess0-rs \
+            public/nnue-v1.bin \
+            11 \
+            wasm-scalar=/tmp/chess0-bins/chess0-scalar.wasm \
+            wasm-simd128=/tmp/chess0-bins/chess0-simd128.wasm \
+            wasm-relaxed=/tmp/chess0-bins/chess0-relaxed.wasm
+
+      - name: Cache fastchess
+        id: cache-fastchess
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/bin/fastchess
+          key: fastchess-linux-v1
+
+      - name: Build fastchess (if not cached)
+        if: steps.cache-fastchess.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p ~/.local/bin
+          gh repo clone Disservin/fastchess /tmp/fastchess -- --depth 1
+          make -C /tmp/fastchess -j$(nproc)
+          cp /tmp/fastchess/fastchess ~/.local/bin/fastchess
+          chmod +x ~/.local/bin/fastchess
+
+      - name: Checkout Stockfish 8moves_v3 opening book
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/book
+          gh repo clone official-stockfish/books /tmp/books -- --depth 1
+          unzip -o /tmp/books/8moves_v3.pgn.zip -d /tmp/book
+
+      - name: Pentanomial SPRT — Rust chess0-rs vs TypeScript v3 (SAME public/nnue-v1.bin!)
+        run: |
+          TC="${{ inputs.tc || '5+0.05' }}"
+          ROUNDS="${{ inputs.rounds || '150' }}"
+          BUN_BIN="$(which bun)"
+
+          cat > /tmp/run-rust.sh <<EOF
+          #!/usr/bin/env bash
+          cd "$PWD"
+          exec /tmp/chess0-bins/chess0-rs --nnue public/nnue-v1.bin
+          EOF
+          cat > /tmp/run-ts.sh <<EOF
+          #!/usr/bin/env bash
+          cd "$PWD"
+          exec "$BUN_BIN" run scripts/uci.ts --nnue public/nnue-v1.bin
+          EOF
+          chmod +x /tmp/run-rust.sh /tmp/run-ts.sh
+
+          ~/.local/bin/fastchess \
+            -engine cmd=/tmp/run-rust.sh name=Chess0-Rust \
+            -engine cmd=/tmp/run-ts.sh name=Chess0-TS \
+            -each tc="$TC" timemargin=200 \
+            -openings file=/tmp/book/8moves_v3.pgn format=pgn order=random \
+            -rounds "$ROUNDS" -repeat \
+            -concurrency 4 \
+            -recover \
+            -draw movenumber=40 movecount=8 score=10 \
+            -resign movecount=4 score=700 \
+            -sprt elo0=0 elo1=50 alpha=0.05 beta=0.05 \
+            -ratinginterval 20
