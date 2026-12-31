@@ -73,7 +73,7 @@ export function LearnCenter({
           onClick={() => setViewTab('courses')}
           className={`seg-btn py-1.5 ${viewTab === 'courses' ? 'seg-btn-active' : ''}`}
         >
-          16 Courses ({TOTAL_ACADEMY_LESSONS})
+          {ACADEMY_MODULES.length} Courses ({TOTAL_ACADEMY_LESSONS})
         </button>
       </div>
 

@@ -17,7 +17,7 @@ interface PuzzleTrainerProps {
   onRevealHint: (forceArrow?: boolean) => void;
 }
 
-type RatingBracket = 'all' | 'beginner' | 'intermediate' | 'advanced' | 'master';
+type RatingBracket = 'all' | 'beginner' | 'intermediate' | 'advanced';
 type PuzzleViewTab = 'solve' | 'catalog';
 
 export function PuzzleTrainer({
@@ -50,9 +50,8 @@ export function PuzzleTrainer({
       if (ratingBracket === 'beginner' && p.rating >= 1100) return false;
       if (ratingBracket === 'intermediate' && (p.rating < 1100 || p.rating >= 1500))
         return false;
-      if (ratingBracket === 'advanced' && (p.rating < 1500 || p.rating >= 1850))
+      if (ratingBracket === 'advanced' && p.rating < 1500)
         return false;
-      if (ratingBracket === 'master' && p.rating < 1850) return false;
       if (
         q &&
         !p.title.toLowerCase().includes(q) &&
@@ -353,11 +352,10 @@ export function PuzzleTrainer({
               onChange={(e) => setRatingBracket(e.target.value as RatingBracket)}
               className="field"
             >
-              <option value="all">All Ratings (600 – 2650)</option>
+              <option value="all">All Ratings (650 – 1700)</option>
               <option value="beginner">Beginner (&lt; 1100)</option>
               <option value="intermediate">Intermediate (1100 – 1499)</option>
-              <option value="advanced">Advanced (1500 – 1849)</option>
-              <option value="master">Master (1850+)</option>
+              <option value="advanced">Advanced (1500+)</option>
             </select>
           </div>
 

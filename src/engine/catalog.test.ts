@@ -1,19 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { PUZZLE_LIBRARY } from './puzzles';
+import { ALL_PUZZLE_THEMES, PUZZLE_LIBRARY } from './puzzles';
 import { ACADEMY_MODULES, TOTAL_ACADEMY_LESSONS, describeCoachSuggestion } from './lessons';
 import { Engine } from './engine';
 import { chessNotationToSpeech } from '../coachTts';
 import { materialStatus } from '../components/PlayerCard';
 
-test('PUZZLE_LIBRARY contains only verified legal tactical puzzles', () => {
-  // 150 handcrafted puzzles from batches 01-03, plus batch 04 as it lands.
-  assert.ok(
-    PUZZLE_LIBRARY.length >= 150,
-    `Expected >= 150 puzzles, got ${PUZZLE_LIBRARY.length}`,
-  );
+test('PUZZLE_LIBRARY contains curated, distinct, verified legal tactical puzzles', () => {
+  assert.ok(PUZZLE_LIBRARY.length >= 20, `Expected >= 20 curated puzzles, got ${PUZZLE_LIBRARY.length}`);
+
+  const seenIds = new Set<string>();
+  const seenFens = new Set<string>();
+  const activeThemes = new Set<string>();
 
   for (const puz of PUZZLE_LIBRARY) {
+    assert.ok(!seenIds.has(puz.id), `Duplicate puzzle id ${puz.id}`);
+    seenIds.add(puz.id);
+    assert.ok(!seenFens.has(puz.initialFen), `Duplicate puzzle FEN in ${puz.id}`);
+    seenFens.add(puz.initialFen);
+    activeThemes.add(puz.theme);
+
     const eng = new Engine();
     eng.reset(puz.initialFen);
     if (puz.setupMoveUci) {
@@ -30,25 +36,20 @@ test('PUZZLE_LIBRARY contains only verified legal tactical puzzles', () => {
       eng.applyMove(m);
     }
   }
+
+  for (const theme of ALL_PUZZLE_THEMES) {
+    assert.ok(activeThemes.has(theme), `Theme "${theme}" in ALL_PUZZLE_THEMES has zero puzzles`);
+  }
 });
 
-test('ACADEMY_MODULES exposes non-empty, verified legal interactive lessons', () => {
-  // 330 lessons across 15 courses today. The floors guard against accidental
-  // mass deletion, not against the aspirational 400-lesson target: the missing
-  // forks/pins/skewer content depends on puzzle batches 04-10, which are still
-  // empty stubs.
-  assert.ok(
-    ACADEMY_MODULES.length >= 15,
-    `Expected >= 15 modules, got ${ACADEMY_MODULES.length}`,
-  );
-  assert.ok(
-    TOTAL_ACADEMY_LESSONS >= 300,
-    `Expected >= 300 lessons, got ${TOTAL_ACADEMY_LESSONS}`,
-  );
+test('ACADEMY_MODULES exposes handcrafted, verified legal interactive lessons with zero empty courses', () => {
+  assert.ok(ACADEMY_MODULES.length >= 5, `Expected >= 5 courses, got ${ACADEMY_MODULES.length}`);
+  assert.ok(TOTAL_ACADEMY_LESSONS >= 20, `Expected >= 20 lessons, got ${TOTAL_ACADEMY_LESSONS}`);
 
   for (const mod of ACADEMY_MODULES) {
-    assert.ok(mod.steps.length > 0, `Module ${mod.id} has no steps`);
+    assert.ok(mod.steps.length >= 4, `Module ${mod.id} has too few steps (${mod.steps.length})`);
     for (const step of mod.steps) {
+      assert.ok(step.correctUci.length > 0, `Academy ${mod.id} (${step.title}) has no correctUci`);
       for (const uci of step.correctUci) {
         const eng = new Engine();
         eng.reset(step.fen);
@@ -86,7 +87,6 @@ test('describeCoachSuggestion explains classical opening moves and tactical moti
 
 test('materialStatus computes clean net material imbalance instead of missing starting pieces', () => {
   const eng = new Engine();
-  // Puzzle #1 Back-Rank Corridor Strike: White has R + 3P + K, Black has 3P + K
   eng.reset('6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1');
   const mat = materialStatus(eng.pieceCounts());
   assert.deepEqual(mat.whiteCaptured, [4]);

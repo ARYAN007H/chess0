@@ -1,36 +1,13 @@
 /**
- * Comprehensive 330-Lesson Interactive Chess Academy Curriculum (`src/engine/lessons.ts`)
- * + Real-Time Coach Move Explanation Generator for Learn Mode.
+ * Curated Interactive Chess Academy (`src/engine/lessons.ts`)
+ * + Coach Move Explanation re-exports.
  *
- * Covers 15 structured courses from Beginner to Master (330 interactive on-board lessons total):
- *   1. Piece Mechanics & Board Vision
- *   2. Opening Golden Principles & Tempo
- *   3. Essential Checkmate Patterns
- *   4. Tactical Weapons: Discovered Attacks & Deflection
- *   5. Classical Open Games (1.e4 e5): Italian, Ruy Lopez & Scotch
- *   6. Sicilian Defense Mastery (1.e4 c5): Najdorf, Dragon, Sveshnikov & Alapin
- *   7. Semi-Open Defenses: French, Caro-Kann, Scandinavian & Pirc
- *   8. Queen's Pawn Systems (1.d4): Queen's Gambit, Slav, London & Catalan
- *   9. Hypermodern & Indian Defenses: King's Indian, Nimzo-Indian & Grünfeld
- *  10. Flank Openings & Gambits: English, Réti, Benko & Vienna
- *  11. Positional Middlegame Strategy: Outposts, Open Files & Bishop Pair
- *  12. Pawn Structure Blueprints: IQP, Carlsbad, Pawn Chains & Passed Pawns
- *  13. Art of the King Attack: Greek Gift, Sacrifices & Mating Storms
- *  14. Fundamental Pawn Endgames: Opposition, Key Squares & Rule of the Square
- *  15. Rook Endgames & Immortal Grandmaster Masterpieces
- *
- * The former "Forks, Pins & Skewers" course was removed: its themes live in
- * puzzle batches 04-10, which are still empty stubs, so the course shipped
- * with zero steps. Course IDs stay stable for persisted progress; display
- * numbers are contiguous after the removal.
+ * 5 focused, 100% handcrafted courses (23 lessons) covering opening principles,
+ * checkmate geometry, core tactical motifs, positional strategy, and essential
+ * endgames — zero auto-generated filler and zero answer spoilers in prompts.
  */
 
 import type { Position } from './position';
-import { makeMove, newStartPosition, toFen } from './position';
-import { legalMoves } from './movegen';
-import { moveToUci } from './types';
-import { OPENING_REPERTOIRE } from './bookV3';
-import { PUZZLE_LIBRARY } from './puzzles';
 import type { MultiPvLine } from './search';
 import { describeCoachSuggestion as describeCoachSuggestionImpl } from './coach';
 
@@ -64,355 +41,243 @@ export interface AcademyModule {
   steps: LessonStep[];
 }
 
-/**
- * Helper that replays a UCI move sequence from the starting position and turns
- * each ply into an interactive on-board lesson step with guaranteed legal FEN and move.
- */
-function buildStepsFromOpeningLines(
-  lines: { name: string; eco: string; moves: string; note: string }[],
-  maxSteps: number,
-): LessonStep[] {
-  const steps: LessonStep[] = [];
-  for (const line of lines) {
-    const pos = newStartPosition();
-    const ucis = line.moves.trim().split(/\s+/).filter(Boolean);
-    for (let i = 0; i < ucis.length && steps.length < maxSteps; i++) {
-      const targetUci = ucis[i];
-      const fenBefore = toFen(pos);
-      const legals = legalMoves(pos);
-      let matchedMove = 0;
-      for (let k = 0; k < legals.length; k++) {
-        if (moveToUci(legals[k]) === targetUci) {
-          matchedMove = legals[k];
-          break;
-        }
-      }
-      if (!matchedMove) break;
-
-      const moveNum = Math.floor(i / 2) + 1;
-      const sideLabel = i % 2 === 0 ? 'White' : 'Black';
-      const fromSq = targetUci.slice(0, 2);
-      const toSq = targetUci.slice(2, 4);
-
-      steps.push({
-        title: `${ steps.length + 1 }. ${line.eco} ${line.name} (Move ${moveNum} · ${sideLabel})`,
-        fen: fenBefore,
-        prompt: `Play the theoretical ${line.name} continuation (${fromSq} → ${toSq}) for ${sideLabel}. ${line.note}`,
-        correctUci: [targetUci],
-        coachTip: `In the ${line.name} (${line.eco}), move the piece on ${fromSq} to ${toSq} to fight for central squares and piece coordination.`,
-        successNote: `Correct! ${targetUci} is the established main line in the ${line.name}.`,
-      });
-
-      makeMove(pos, matchedMove);
-    }
-    if (steps.length >= maxSteps) break;
-  }
-  return steps;
-}
-
-/**
- * Helper that converts curated tactical puzzles of given themes into guided instructional lessons.
- */
-function buildStepsFromThemes(
-  themes: string[],
-  count: number,
-  customNote: string,
-): LessonStep[] {
-  const matching = PUZZLE_LIBRARY.filter((p) => themes.includes(p.theme));
-  const out: LessonStep[] = [];
-  for (let i = 0; i < matching.length && out.length < count; i++) {
-    const p = matching[i];
-    const uci = p.solutionUci[0];
-    if (!uci) continue;
-    out.push({
-      title: `${out.length + 1}. ${p.theme}: ${p.title.replace(/^#\d+\s*·\s*/, '')}`,
-      fen: p.initialFen,
-      prompt: `${customNote} (${p.sideToSolve === 'white' ? 'White' : 'Black'} to move): ${p.hint}`,
-      correctUci: [uci],
-      coachTip: `${p.hint} Look at move ${uci.slice(0, 2)} → ${uci.slice(2, 4)}.`,
-      successNote: p.explanation,
-    });
-  }
-  return out;
-}
-
-function buildFullAcademyCurriculum(): AcademyModule[] {
-  // Hand-crafted foundational & positional steps + generated repertoire & tactical drills
-  const foundationsSteps: LessonStep[] = [
-    {
-      title: '1. Controlling the Center with 1.e4',
-      fen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
-      prompt: 'Advance your king’s pawn two squares to e4 to stake a claim in the center and open lines for your Queen and Bishop.',
-      correctUci: ['e2e4', 'd2d4'],
-      coachTip: 'Central pawns on e4 and d4 control key squares in enemy territory.',
-      successNote: 'Great start! Occupying the center gives your pieces immediate breathing room.',
-    },
-    {
-      title: '2. Developing the Kingside Knight (Nf3)',
-      fen: 'rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2',
-      prompt: 'Develop your g1 Knight toward the center to attack Black’s e5 pawn.',
-      correctUci: ['g1f3'],
-      coachTip: 'Knights belong on f3 and c3 where they control 8 squares instead of 3 on the rim.',
-      successNote: 'Spot on! 2. Nf3 develops with tempo by threatening e5.',
-    },
-    {
-      title: '3. Defending the Central Pawn (Nc6)',
-      fen: 'rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2',
-      prompt: 'As Black, develop your queenside Knight to c6 to protect the e5 pawn while fighting for d4.',
-      correctUci: ['b8c6'],
-      coachTip: 'Developing a piece to defend a pawn is superior to pushing another flank pawn.',
-      successNote: 'Well played! 2...Nc6 defends e5 naturally and develops a minor piece.',
-    },
-    {
-      title: '4. Targeting f7 with the Italian Bishop (Bc4)',
-      fen: 'r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3',
-      prompt: 'Develop your light-squared Bishop to c4, eyeing Black’s weakest square (f7) and clearing the back rank for castling.',
-      correctUci: ['f1c4', 'f1b5'],
-      coachTip: 'The f7 square is defended only by the Black King at the start of the game.',
-      successNote: 'Excellent! 3. Bc4 establishes the classic Italian Game setup.',
-    },
-    {
-      title: '5. Safeguarding the King via Castling (O-O)',
-      fen: 'r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4',
-      prompt: 'Castle kingside (e1 → g1) to tuck your King behind a protective pawn shield and bring your Rook into the game.',
-      correctUci: ['e1g1'],
-      coachTip: 'Castle early before opening the center so your King is never caught in the crossfire.',
-      successNote: 'Perfect! Your King is safe on g1 and the f1 Rook is ready for central action.',
-    },
-    {
-      title: '6. Refuting Premature Queen Attacks (Scholar’s Mate Defense)',
-      fen: 'r1bqkbnr/pppp1ppp/2n5/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR b KQkq - 3 3',
-      prompt: 'White threatens Qxf7#! Blunt the diagonal immediately with ...g6 or ...Qe7 without blundering e5.',
-      correctUci: ['g7g6', 'd8e7'],
-      coachTip: 'Never play ...Nf6 here because Qxf7# is checkmate! Block with ...g6 first.',
-      successNote: 'Smart defense! You neutralized the mate threat and will gain tempo chasing the Queen with ...Nf6 next.',
-    },
-    ...buildStepsFromThemes(['Back-Rank Mate', 'Pin & Win'], 20, 'Foundational Board Vision'),
-  ];
-
-  const openGamesLines = OPENING_REPERTOIRE.filter((l) => l.eco.startsWith('C')).map((l) => ({
-    ...l,
-    note: 'Develop harmoniously in the Open Game.',
-  }));
-  const sicilianLines = OPENING_REPERTOIRE.filter(
-    (l) => l.eco.startsWith('B2') || l.eco.startsWith('B3') || l.eco.startsWith('B5') || l.eco.startsWith('B7') || l.eco.startsWith('B9'),
-  ).map((l) => ({
-    ...l,
-    note: 'Fight for asymmetrical counterplay in the Sicilian Defense.',
-  }));
-  const semiOpenLines = OPENING_REPERTOIRE.filter(
-    (l) => l.eco.startsWith('B0') || l.eco.startsWith('B1') || l.eco.startsWith('C0') || l.eco.startsWith('C1'),
-  ).map((l) => ({
-    ...l,
-    note: 'Maintain a resilient central pawn chain.',
-  }));
-  const queensPawnLines = OPENING_REPERTOIRE.filter(
-    (l) => l.eco.startsWith('D') || l.eco === 'E04',
-  ).map((l) => ({
-    ...l,
-    note: 'Control d4 and c4 with classical Queen’s Pawn geometry.',
-  }));
-  const indianLines = OPENING_REPERTOIRE.filter(
-    (l) => l.eco.startsWith('E') || l.eco.startsWith('A5'),
-  ).map((l) => ({
-    ...l,
-    note: 'Use hypermodern piece pressure against the center.',
-  }));
-  const flankLines = OPENING_REPERTOIRE.filter((l) => l.eco.startsWith('A')).map((l) => ({
-    ...l,
-    note: 'Attack the center from the flanks.',
-  }));
-
-  const modules: AcademyModule[] = [
-    {
-      id: 'course-01-foundations',
-      category: 'Foundations',
-      title: '1. Chess Foundations & Board Vision',
-      difficulty: 'Beginner',
-      summary: 'Master center control, piece development, castling, and fundamental board vision.',
-      steps: foundationsSteps,
-    },
-    {
-      id: 'course-02-opening-principles',
-      category: 'Opening Theory',
-      title: '2. Golden Opening Principles & Tempo',
-      difficulty: 'Beginner',
-      summary: 'Learn how every ply in the first 10 moves builds lead in development and king safety.',
-      steps: buildStepsFromOpeningLines(openGamesLines.slice(0, 4), 26),
-    },
-    {
-      id: 'course-03-checkmate-patterns',
-      category: 'Tactical Vision',
-      title: '3. Essential Checkmate Patterns',
-      difficulty: 'Beginner',
-      summary: 'Recognize Back-Rank, Arabian, Smothered, Epaulette, Boden, and Anastasia checkmate nets.',
-      steps: buildStepsFromThemes(
-        ['Back-Rank Mate', 'Arabian Mate', 'Smothered Mate', 'Mating Net'],
-        28,
-        'Execute the Checkmate Pattern',
-      ),
-    },
-    {
-      id: 'course-05-tactics-discovered-deflection',
-      category: 'Tactical Vision',
-      title: '4. Tactical Weapons: Discovered Attacks & Deflection',
-      difficulty: 'Intermediate',
-      summary: 'Unleash windmills, discovered checks, and overloading deflection sacrifices.',
-      steps: buildStepsFromThemes(
-        ['Discovered Attack', 'Deflection', 'Queen Sacrifice'],
-        28,
-        'Calculate the Forcing Combination',
-      ),
-    },
-    {
-      id: 'course-06-open-games',
-      category: 'Opening Theory',
-      title: '5. Classical Open Games (1.e4 e5): Italian, Ruy Lopez & Scotch',
-      difficulty: 'Intermediate',
-      summary: 'Move-by-move mastery of the Giuoco Piano, Two Knights, Ruy Lopez Berlin/Morphy, and Scotch Game.',
-      steps: buildStepsFromOpeningLines(openGamesLines, 28),
-    },
-    {
-      id: 'course-07-sicilian-mastery',
-      category: 'Opening Theory',
-      title: '6. Fighting the Sicilian Defense: Najdorf, Dragon & Sveshnikov',
-      difficulty: 'Intermediate',
-      summary: 'Master the sharpest weapon in chess from both White and Black perspectives.',
-      steps: buildStepsFromOpeningLines(sicilianLines, 28),
-    },
-    {
-      id: 'course-08-semi-open-defenses',
-      category: 'Opening Theory',
-      title: '7. Solid Defenses: French, Caro-Kann, Scandinavian & Pirc',
-      difficulty: 'Intermediate',
-      summary: 'Build an unbreakable repertoire with the Caro-Kann Advance/Classical and French Winawer/Tarrasch.',
-      steps: buildStepsFromOpeningLines(semiOpenLines, 26),
-    },
-    {
-      id: 'course-09-queens-pawn',
-      category: 'Opening Theory',
-      title: '8. Queen’s Pawn Mastery (1.d4): QGD, Slav, London & Catalan',
-      difficulty: 'Intermediate',
-      summary: 'Learn the strategic nuances of the Queen’s Gambit Declined, Slav Defense, London System, and Catalan.',
-      steps: buildStepsFromOpeningLines(queensPawnLines, 28),
-    },
-    {
-      id: 'course-10-indian-defenses',
-      category: 'Opening Theory',
-      title: '9. Hypermodern & Indian Defenses: KID, Nimzo-Indian & Grünfeld',
-      difficulty: 'Advanced',
-      summary: 'Control the center from afar and launch dynamic counterattacks with Indian setups.',
-      steps: buildStepsFromOpeningLines(indianLines, 26),
-    },
-    {
-      id: 'course-11-flank-openings',
-      category: 'Opening Theory',
-      title: '10. Flank Openings & Gambits: English, Réti & Benko',
-      difficulty: 'Advanced',
-      summary: 'Master flexible transpositions and long-term queenside pressure.',
-      steps: [
-        ...buildStepsFromOpeningLines(flankLines, 16),
-        ...buildStepsFromThemes(['Pin & Win', 'Skewer & X-Ray'], 10, 'Flank Diagonal Pressure'),
-      ],
-    },
-    {
-      id: 'course-12-positional-middlegame',
-      category: 'Positional Strategy',
-      title: '11. Positional Middlegame Strategy: Outposts & Open Files',
-      difficulty: 'Advanced',
-      summary: 'Plant unassailable knights on central outposts, seize open files, and activate the bishop pair.',
-      steps: [
-        {
-          title: '1. Planting a Knight on the d5 Outpost',
-          fen: 'r2qk2r/ppp2ppp/2np1n2/4p3/4P3/2N2N2/PPPP1PPP/R1BQK2R w KQkq - 0 6',
-          prompt: 'Leap your c3 Knight into the central d5 hole where no enemy pawn can ever attack it!',
-          correctUci: ['c3d5'],
-          coachTip: 'A square on the 5th rank that cannot be attacked by enemy pawns is a permanent outpost.',
-          successNote: 'Masterful! A knight on d5 radiates pressure across Black’s entire camp.',
-        },
-        ...buildStepsFromThemes(['Pin & Win', 'Discovered Attack', 'Deflection'], 25, 'Positional Exploitation'),
-      ],
-    },
-    {
-      id: 'course-13-pawn-structures',
-      category: 'Positional Strategy',
-      title: '12. Pawn Structure Blueprints: Passed Pawns & Breakthroughs',
-      difficulty: 'Advanced',
-      summary: 'Understand Isolated Queen’s Pawns, pawn chains, and creating outside passed pawns.',
-      steps: buildStepsFromThemes(
-        ['Endgame Breakthrough', 'Deflection', 'Royal Fork'],
-        26,
-        'Pawn Structure & Breakthrough Calculation',
-      ),
-    },
-    {
-      id: 'course-14-king-attack',
-      category: 'King Attack',
-      title: '13. Art of the King Attack: Greek Gift & Sacrificial Storms',
-      difficulty: 'Advanced',
-      summary: 'Rip open the castled king’s fortress with classical bishop, knight, and queen sacrifices.',
-      steps: buildStepsFromThemes(
-        ['Greek Gift', 'Queen Sacrifice', 'Smothered Mate', 'Mating Net'],
-        28,
-        'Direct King Attack',
-      ),
-    },
-    {
-      id: 'course-15-pawn-endgames',
-      category: 'Endgame Mastery',
-      title: '14. Fundamental Endgames: Opposition, Key Squares & Promotion',
-      difficulty: 'Master',
-      summary: 'Master direct and distant opposition, the Rule of the Square, and pawn breakthroughs.',
-      steps: [
-        {
-          title: '1. Seizing Direct Opposition (King Leads the Pawn)',
-          fen: '4k3/8/8/8/4P3/4K3/8/8 w - - 0 1',
-          prompt: 'Step your King IN FRONT of the e4 pawn (Kd4 or Kf4) so your King leads the advance.',
-          correctUci: ['e3d4', 'e3f4'],
-          coachTip: 'In King + Pawn vs King endgames, the King must always walk ahead of the pawn.',
-          successNote: 'Correct! Leading with the King guarantees promotion.',
-        },
-        {
-          title: '2. Lucena Position — Building a Bridge (Rc4!)',
-          fen: '1K1k4/1P6/8/8/8/8/r7/2R5 w - - 0 1',
-          prompt: 'Play your Rook to the 4th rank (c1 → c4) so it can later shield your King from vertical checks!',
-          correctUci: ['c1c4'],
-          coachTip: 'The 4th-rank Rook move is the secret to the Lucena Bridge.',
-          successNote: 'Brilliant! Now your King can step out to b7 and c6 while Rc4 blocks checks.',
-        },
-        ...buildStepsFromThemes(['Endgame Breakthrough', 'Back-Rank Mate', 'Skewer & X-Ray'], 24, 'Endgame Precision'),
-      ],
-    },
-    {
-      id: 'course-16-gm-masterpieces',
-      category: 'Endgame Mastery',
-      title: '15. Immortal Classics & Deep Combinations',
-      difficulty: 'Master',
-      summary: 'Replay the greatest sacrificial finishes of Morphy, Philidor, Légal, Boden, and Kasparov.',
-      steps: buildStepsFromThemes(
-        ['Queen Sacrifice', 'Smothered Mate', 'Discovered Attack', 'Royal Fork', 'Arabian Mate'],
-        28,
-        'Classic Combination',
-      ),
-    },
-  ];
-
-  return modules;
-}
-
-// IDs are stable so persisted lesson progress survives curriculum edits; the
-// display numbers above are the current contiguous ordering.
-export const ACADEMY_MODULES: AcademyModule[] = buildFullAcademyCurriculum();
+export const ACADEMY_MODULES: AcademyModule[] = [
+  {
+    id: 'course-01-foundations',
+    category: 'Foundations',
+    title: '1. Opening Principles & King Safety',
+    difficulty: 'Beginner',
+    summary: 'Stake a central claim, develop minor pieces with tempo, castle early, and punish premature queen raids.',
+    steps: [
+      {
+        title: '1. Claiming the Center',
+        fen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+        prompt: 'Start the game by fighting directly for the central squares and opening lines for your pieces.',
+        correctUci: ['e2e4', 'd2d4'],
+        coachTip: 'Push either your king pawn or queen pawn two squares into the center.',
+        successNote: 'Strong opening move — central pawns control key enemy squares and free your bishop and queen.',
+      },
+      {
+        title: '2. Developing with Tempo',
+        fen: 'rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2',
+        prompt: 'Bring out a kingside minor piece that develops toward the center while immediately threatening Black’s pawn.',
+        correctUci: ['g1f3'],
+        coachTip: 'Your kingside knight can jump to a natural square that attacks e5 at the same time.',
+        successNote: '2. Nf3 develops actively and forces Black to spend a tempo defending e5.',
+      },
+      {
+        title: '3. Defending by Developing',
+        fen: 'rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2',
+        prompt: 'White attacks your e5 pawn. Protect it cleanly while bringing a new piece into the game.',
+        correctUci: ['b8c6'],
+        coachTip: 'Avoid passive pawn pushes like ...f6; use your queenside knight to defend e5.',
+        successNote: '2...Nc6 defends e5 naturally while adding control over the central d4 square.',
+      },
+      {
+        title: '4. Tucking the King Away',
+        fen: 'r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4',
+        prompt: 'Your kingside is clear. Secure your king and connect your rook toward the center in one move.',
+        correctUci: ['e1g1'],
+        coachTip: 'Castle kingside before the center opens up.',
+        successNote: 'Castling safeguards your king behind three pawns and activates the f1 rook.',
+      },
+      {
+        title: '5. Refuting Early Queen Raids',
+        fen: 'r1bqkbnr/pppp1ppp/2n5/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR b KQkq - 3 3',
+        prompt: 'White threatens immediate checkmate on f7. Neutralize the threat without blundering your e5 pawn.',
+        correctUci: ['g7g6', 'd8e7'],
+        coachTip: 'Do not play ...Nf6 (that allows Qxf7#). Block the queen’s path to f7 cleanly.',
+        successNote: 'Well defended — you stopped the mate threat and can chase the exposed white queen next.',
+      },
+    ],
+  },
+  {
+    id: 'course-02-checkmates',
+    category: 'Tactical Vision',
+    title: '2. Essential Checkmate Patterns',
+    difficulty: 'Beginner',
+    summary: 'Internalize five foundational mating nets that decide real games: Back-Rank, Damiano, Epaulette, Arabian, and Anastasia.',
+    steps: [
+      {
+        title: '1. The Back-Rank Corridor',
+        fen: '6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1',
+        prompt: 'Black’s king is sealed behind three untouched pawns. Deliver checkmate in one.',
+        correctUci: ['d1d8'],
+        coachTip: 'Use the open file to invade the eighth rank.',
+        successNote: 'Rd8# — always create luft before trading into rook endgames.',
+      },
+      {
+        title: '2. Damiano’s Pawn Wedge',
+        fen: '5r1k/5ppp/6P1/7Q/8/8/8/6K1 w - - 0 1',
+        prompt: 'Your advanced pawn controls the key square right in front of Black’s king. Finish the attack.',
+        correctUci: ['h5h7'],
+        coachTip: 'The g6 pawn protects h7, making a direct queen strike unstoppable.',
+        successNote: 'Qxh7# — a pawn on the sixth rank turns the queen into a lethal close-range finisher.',
+      },
+      {
+        title: '3. Epaulette Mate',
+        fen: '3rkr2/8/2N5/2Q5/8/8/6PP/6K1 w - - 0 1',
+        prompt: 'Black’s own rooks block both lateral escape squares. Find the supported queen checkmate.',
+        correctUci: ['c5e7'],
+        coachTip: 'Your knight already guards the square directly in front of the black king.',
+        successNote: 'Qe7# — friendly pieces flanking a king often become its prison walls.',
+      },
+      {
+        title: '4. The Arabian Mate',
+        fen: 'r6k/1R6/pp3N1p/8/8/8/5PPP/6K1 w - - 0 1',
+        prompt: 'Coordinate your rook and knight to trap the cornered king.',
+        correctUci: ['b7h7'],
+        coachTip: 'The f6 knight covers both g8 and h7 simultaneously.',
+        successNote: 'Rh7# — the knight and rook form a self-contained mating pair in any corner.',
+      },
+      {
+        title: '5. Anastasia’s Mate',
+        fen: '8/pp2N2k/6p1/8/3R4/2B5/5PPP/5K2 w - - 0 1',
+        prompt: 'Your knight seals the g-file escape squares. Bring the heavy piece into the mating net.',
+        correctUci: ['d4h4'],
+        coachTip: 'Slide the rook to the edge file to check along the side of the board.',
+        successNote: 'Rh4# — Anastasia’s pattern uses a knight on the 7th rank plus a rook down the edge file.',
+      },
+    ],
+  },
+  {
+    id: 'course-03-tactics',
+    category: 'Tactical Vision',
+    title: '3. Core Tactical Weapons',
+    difficulty: 'Intermediate',
+    summary: 'Win decisive material with forks, absolute pins, skewers, back-rank deflections, and discovered checks.',
+    steps: [
+      {
+        title: '1. The Royal Fork',
+        fen: '4k3/1q3ppp/8/5N2/8/8/5PPP/6K1 w - - 0 1',
+        prompt: 'Spot the knight jump that attacks Black’s king and queen at the same time.',
+        correctUci: ['f5d6'],
+        coachTip: 'Look for a safe central square a knight’s leap from both e8 and b7.',
+        successNote: 'Nd6+! The king must move out of check, leaving the b7 queen completely undefended.',
+      },
+      {
+        title: '2. The Absolute Pin',
+        fen: '4k3/5ppp/4q3/8/8/2B5/5PPP/R5K1 w - - 0 1',
+        prompt: 'Black’s queen stands directly in front of its king. Pin it to win material.',
+        correctUci: ['a1e1'],
+        coachTip: 'Your c3 bishop already defends the key file entry square on the first rank.',
+        successNote: 'Re1! Because the king sits behind the queen, Black cannot save it without losing material.',
+      },
+      {
+        title: '3. The Rank Skewer',
+        fen: '8/5ppp/2k2q2/8/8/8/R4PPP/6K1 w - - 0 1',
+        prompt: 'Black’s king and queen share the sixth rank. Drive the king aside to win the queen behind it.',
+        correctUci: ['a2a6'],
+        coachTip: 'Check the king along the sixth rank from a safe square.',
+        successNote: 'Ra6+! A skewer is an inverted pin: the higher-value king must move, exposing the queen.',
+      },
+      {
+        title: '4. Deflection Sacrifice',
+        fen: 'r2r2k1/5ppp/8/3Q4/8/8/5PPP/3R2K1 w - - 0 1',
+        prompt: 'Black’s back rank looks defended, but one rook is overloaded. Break the defense by force.',
+        correctUci: ['d5d8'],
+        coachTip: 'Sacrifice your queen on d8 to drag the a8 rook away from its post.',
+        successNote: 'Qxd8+! After Rxd8, White finishes immediately with Rxd8#.',
+      },
+      {
+        title: '5. Discovered Check',
+        fen: '4k3/q2p1ppp/8/4B3/8/8/5PPP/4R1K1 w - - 0 1',
+        prompt: 'Your rook and bishop line up against Black’s king. Move the bishop to unleash a discovered check that wins the queen.',
+        correctUci: ['e5d4'],
+        coachTip: 'Step the bishop onto the diagonal that attacks the a7 queen while exposing the e-file check.',
+        successNote: 'Bd4+! Black must answer the rook check, and the d7 pawn stops ...Qe7, leaving the queen lost.',
+      },
+    ],
+  },
+  {
+    id: 'course-04-strategy',
+    category: 'Positional Strategy',
+    title: '4. Positional Strategy & Pawn Structure',
+    difficulty: 'Intermediate',
+    summary: 'Outplay opponents without waiting for blunders: permanent outposts, open files, 7th-rank invasions, and pawn breakthroughs.',
+    steps: [
+      {
+        title: '1. Planting a Central Outpost',
+        fen: 'r2qk2r/ppp2ppp/2np1n2/4p3/4P3/2N2N2/PPPP1PPP/R1BQK2R w KQkq - 0 6',
+        prompt: 'Black’s pawn structure left a permanent hole in the center. Occupy it with a minor piece.',
+        correctUci: ['c3d5'],
+        coachTip: 'No black pawn can ever attack d5 — leap your queenside knight straight into the hole.',
+        successNote: 'Nd5! A well-supported central knight dominates both wings and cramps Black’s position.',
+      },
+      {
+        title: '2. Seizing the Open File',
+        fen: 'r5k1/ppp1pppp/8/8/8/8/PPP1PPPP/R5K1 w - - 0 1',
+        prompt: 'There is only one open file on the board. Claim it immediately before Black can contest it.',
+        correctUci: ['a1d1'],
+        coachTip: 'Rooks belong on open files — move your rook onto the vacant d-file.',
+        successNote: 'Rd1! Controlling the sole open file sets up an invasion onto the seventh or eighth rank.',
+      },
+      {
+        title: '3. Invading the Seventh Rank',
+        fen: '6k1/ppp2pp1/7p/8/8/8/PPP2PPP/3R2K1 w - - 0 1',
+        prompt: 'Black created luft on h6, so back-rank mate is gone. Find the most active square for your rook.',
+        correctUci: ['d1d7'],
+        coachTip: 'A rook on the seventh rank attacks enemy pawns from behind and cuts off the king.',
+        successNote: 'Rd7! The seventh-rank rook immediately pressures c7 and ties Black down to passive defense.',
+      },
+      {
+        title: '4. The 3-vs-3 Pawn Breakthrough',
+        fen: 'k7/5ppp/8/5PPP/8/8/8/K7 w - - 0 1',
+        prompt: 'Both kings are far away. Sacrifice a pawn to force an unstoppable passed pawn.',
+        correctUci: ['g5g6'],
+        coachTip: 'Push the middle pawn first — whichever way Black captures, you break through on the opposite wing.',
+        successNote: 'g6! After ...hxg6 comes f6! (and after ...fxg6 comes h6!), guaranteeing promotion.',
+      },
+    ],
+  },
+  {
+    id: 'course-05-endgames',
+    category: 'Endgame Mastery',
+    title: '5. Essential Endgame Technique',
+    difficulty: 'Advanced',
+    summary: 'Convert winning endgames and save difficult ones: key squares, the Rule of the Square, the Lucena Bridge, and the Philidor Defense.',
+    steps: [
+      {
+        title: '1. King Leads the Pawn',
+        fen: '4k3/8/8/8/4P3/4K3/8/8 w - - 0 1',
+        prompt: 'Advance to seize key squares in front of your passed pawn so promotion cannot be stopped.',
+        correctUci: ['e3d4', 'e3f4'],
+        coachTip: 'Never push the pawn ahead of your king here — walk your king onto the fourth rank first.',
+        successNote: 'Leading with the king keeps control of the promotion squares and wins cleanly.',
+      },
+      {
+        title: '2. Rule of the Square',
+        fen: '7k/8/8/p7/5K2/8/8/8 w - - 0 1',
+        prompt: 'Black’s a-pawn threatens to sprint to a1. Step into its promotion square to catch it in time.',
+        correctUci: ['f4e4', 'f4e5', 'f4e3'],
+        coachTip: 'Draw a square from a5 to a1 and across to the e-file — step onto the e-file now.',
+        successNote: 'Entering the square guarantees your king intercepts the pawn before it can queen.',
+      },
+      {
+        title: '3. The Lucena Bridge',
+        fen: '1K1k4/1P6/8/8/8/8/r7/2R5 w - - 0 1',
+        prompt: 'Your king is trapped in front of the b7 pawn. Prepare the winning bridge maneuver with your rook.',
+        correctUci: ['c1c4'],
+        coachTip: 'Lift your rook to the fourth rank so it can later shield your king from vertical checks.',
+        successNote: 'Rc4! Once your king steps out to b7 and c6, the fourth-rank rook blocks the final check.',
+      },
+      {
+        title: '4. The Philidor Third-Rank Defense',
+        fen: '4k3/R7/8/4K3/4P3/8/1r6/8 b - - 0 1',
+        prompt: 'As Black, stop White’s king from ever advancing to the sixth rank to force a theoretical draw.',
+        correctUci: ['b2b6'],
+        coachTip: 'Place your rook on Black’s third rank (the sixth rank) to build an impenetrable barrier.',
+        successNote: 'Rb6! Until White pushes e5, the white king cannot cross; once e5 is played, switch to back-rank checks.',
+      },
+    ],
+  },
+];
 
 export const TOTAL_ACADEMY_LESSONS: number = ACADEMY_MODULES.reduce(
   (sum, mod) => sum + mod.steps.length,
   0,
 );
 
-/**
- * Generates a concise, human-readable coaching explanation for a candidate move
- * in Learn Mode so the player understands WHY the engine recommends it.
- */
 export function describeCoachSuggestion(
   pos: Position,
   line: MultiPvLine,
@@ -420,4 +285,3 @@ export function describeCoachSuggestion(
 ): string {
   return describeCoachSuggestionImpl(pos, line, runnerUp);
 }
-
