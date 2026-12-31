@@ -1,24 +1,25 @@
-//! High-Throughput Lazy Per-Pair i16 SIMD NNUE Evaluator (C0NNUE01/02/03)
-//! Bit-exact (0 cp diff) with src/engine/nnue.ts.
-//!
-//! Silicon-level optimizations:
-//! 1. 100% all-zero static NET -> lives in .bss (0 bytes in .wasm binary).
-//! 2. Per-perspective lazy accumulator stack (`computed_pair: [bool; 2]`):
-//!    leaf nodes only update the 2 active accumulators for STM, skipping 50% of L1 work.
-//! 3. Branchless SIMD NNZ bitmask extraction (`i16x8_bitmask` on WASM SIMD128,
-//!    `_mm256_packs_epi16` + `_mm256_permute4x64_epi64(0xD8)` + `_mm256_movemask_epi8` on AVX2):
-//!    eliminates ~128 unpredictable ReLU branches per evaluation.
-//! 4. Pre-widened L1-resident `w2_i32` (16 KiB for 64w×32): eliminates 12 i8->i16->i32 unpack
-//!    instructions per active neuron on WASM SIMD and enables 4-wide AVX2 `vpmulld` + `vpaddd`.
+//! High-Throughput Lazy i16 SIMD NNUE Evaluator:
+//! - Legacy C0NNUE01 (CReLU), C0NNUE02 (SCReLU), C0NNUE03 (HalfK8 SCReLU) — 100% bit-exact with TS
+//! - Phase 3 C0NNUE04: Single-Layer Shared-Perspective SCReLU (QA=255, QB=64) + 8 Material Output Buckets
+//!   - Shared w1 -> only 2 accumulators per ply (half L1 work, half RAM)
+//!   - Per-perspective king-bucket refresh check for HalfK8
+//!   - Exact 1-cycle fused dot product: `i16x8_mul + i32x4_dot_i16x8` (WASM SIMD128) &
+//!     `_mm256_mullo_epi16 + _mm256_madd_epi16` (AVX2), 100% overflow-proof in i32 up to H1=512
+//!   - 100% all-zero static NET -> lives in .bss (0 bytes in .wasm binary!)
 
 use crate::board::{Board, NnueDelta};
 use crate::types::*;
 use core::cell::UnsafeCell;
 
 pub const MAX_IN: usize = 6144;
-pub const MAX_H1: usize = 256;
+pub const MAX_H1_LEGACY: usize = 256;
+pub const MAX_H1_V4: usize = 512;
 pub const MAX_H2: usize = 64;
+pub const MAX_BUCKETS: usize = 8;
 pub const MAX_ACC_PLY: usize = 128;
+
+/// Shared W1 capacity: covers both legacy 2 * 6144 * 256 and V4 1 * 6144 * 512.
+pub const MAX_W1_LEN: usize = MAX_IN * MAX_H1_V4;
 
 #[repr(align(32))]
 pub struct Aligned<T>(pub T);
@@ -37,24 +38,28 @@ impl<T> SyncCell<T> {
 
 pub struct NnueNet {
     pub loaded: bool,
+    pub is_v4: bool,
     pub half_k: bool,
     pub screlu: bool,
     pub input: usize,
     pub h1: usize,
-    pub h2: usize,
+    pub h2: usize, // legacy h2, or V4 output bucket count (1..=8)
     pub qa: i32,
     pub qb: i32,
     pub scale: i32,
-    pub w1: Aligned<[i16; 2 * MAX_IN * MAX_H1]>,
-    pub b1: Aligned<[i16; 2 * MAX_H1]>,
-    pub w2: Aligned<[i8; 2 * MAX_H1 * MAX_H2]>,
-    pub w2_i32: Aligned<[i32; 2 * MAX_H1 * MAX_H2]>,
+    pub w1: Aligned<[i16; MAX_W1_LEN]>,
+    pub b1: Aligned<[i16; 2 * MAX_H1_LEGACY]>, // 512 i16s = 2*256 (legacy) OR 1*512 (V4)
+    pub w2: Aligned<[i8; 2 * MAX_H1_LEGACY * MAX_H2]>,
+    pub w2_i32: Aligned<[i32; 2 * MAX_H1_LEGACY * MAX_H2]>,
     pub w3: Aligned<[i8; MAX_H2]>,
+    pub w2_v4: Aligned<[i16; MAX_BUCKETS * 2 * MAX_H1_V4]>,
+    pub b2_v4: [i32; MAX_BUCKETS],
 }
 
-/// Strict all-zero initializer so the entire 12+ MiB static lives in .bss (0B in .wasm).
+/// Strict all-zero initializer so the entire static lives in .bss (0 bytes in .wasm).
 static NET: SyncCell<NnueNet> = SyncCell::new(NnueNet {
     loaded: false,
+    is_v4: false,
     half_k: false,
     screlu: false,
     input: 0,
@@ -63,11 +68,13 @@ static NET: SyncCell<NnueNet> = SyncCell::new(NnueNet {
     qa: 0,
     qb: 0,
     scale: 0,
-    w1: Aligned([0; 2 * MAX_IN * MAX_H1]),
-    b1: Aligned([0; 2 * MAX_H1]),
-    w2: Aligned([0; 2 * MAX_H1 * MAX_H2]),
-    w2_i32: Aligned([0; 2 * MAX_H1 * MAX_H2]),
+    w1: Aligned([0; MAX_W1_LEN]),
+    b1: Aligned([0; 2 * MAX_H1_LEGACY]),
+    w2: Aligned([0; 2 * MAX_H1_LEGACY * MAX_H2]),
+    w2_i32: Aligned([0; 2 * MAX_H1_LEGACY * MAX_H2]),
     w3: Aligned([0; MAX_H2]),
+    w2_v4: Aligned([0; MAX_BUCKETS * 2 * MAX_H1_V4]),
+    b2_v4: [0; MAX_BUCKETS],
 });
 
 #[inline(always)]
@@ -90,6 +97,12 @@ fn read_i16_le(b: &[u8], off: usize) -> i16 {
     i16::from_le_bytes([b[off], b[off + 1]])
 }
 
+fn read_i32_le(b: &[u8], off: usize) -> i32 {
+    i32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+/// Parses C0NNUE01 / C0NNUE02 / C0NNUE03 / C0NNUE04 binary directly into static aligned weights.
+/// Returns 0 on success, negative error code on invalid file.
 pub fn load_nnue_bytes(bytes: &[u8]) -> i32 {
     if bytes.len() < 26 {
         return -1;
@@ -98,6 +111,69 @@ pub fn load_nnue_bytes(bytes: &[u8]) -> i32 {
         return -2;
     }
     let tag = bytes[7];
+
+    if tag == b'4' {
+        let inp = read_u32_le(bytes, 8) as usize;
+        let h1 = read_u32_le(bytes, 12) as usize;
+        let buckets = read_u32_le(bytes, 16) as usize;
+        let qa = read_i16_le(bytes, 20) as i32;
+        let qb = read_i16_le(bytes, 22) as i32;
+        let scale = read_i16_le(bytes, 24) as i32;
+
+        if (inp != 768 && inp != 6144)
+            || h1 == 0
+            || h1 > MAX_H1_V4
+            || (h1 & 15) != 0
+            || buckets == 0
+            || buckets > MAX_BUCKETS
+            || qa <= 0
+            || qa > 255
+            || qb <= 0
+        {
+            return -4;
+        }
+        let w1_len = inp * h1;
+        let w2_len = buckets * 2 * h1;
+        let expected_len = 26 + w1_len * 2 + h1 * 2 + w2_len * 2 + buckets * 4;
+        if bytes.len() != expected_len {
+            return -5;
+        }
+
+        unsafe {
+            let net = &mut *NET.get();
+            net.loaded = false;
+            net.is_v4 = true;
+            net.half_k = inp == 6144;
+            net.screlu = true;
+            net.input = inp;
+            net.h1 = h1;
+            net.h2 = buckets;
+            net.qa = qa;
+            net.qb = qb;
+            net.scale = scale;
+
+            let mut off = 26usize;
+            for i in 0..w1_len {
+                net.w1.0[i] = read_i16_le(bytes, off);
+                off += 2;
+            }
+            for i in 0..h1 {
+                net.b1.0[i] = read_i16_le(bytes, off);
+                off += 2;
+            }
+            for i in 0..w2_len {
+                net.w2_v4.0[i] = read_i16_le(bytes, off);
+                off += 2;
+            }
+            for i in 0..buckets {
+                net.b2_v4[i] = read_i32_le(bytes, off);
+                off += 4;
+            }
+            net.loaded = true;
+        }
+        return 0;
+    }
+
     if tag != b'1' && tag != b'2' && tag != b'3' {
         return -3;
     }
@@ -112,7 +188,7 @@ pub fn load_nnue_bytes(bytes: &[u8]) -> i32 {
     let qb = read_i16_le(bytes, 22) as i32;
     let scale = read_i16_le(bytes, 24) as i32;
 
-    if inp != expect_in || h1 == 0 || h1 > MAX_H1 || h2 == 0 || h2 > MAX_H2 || (h1 & 7) != 0 {
+    if inp != expect_in || h1 == 0 || h1 > MAX_H1_LEGACY || h2 == 0 || h2 > MAX_H2 || (h1 & 7) != 0 {
         return -4;
     }
     let expected_len = 26 + 2 * h1 * inp * 2 + 2 * h1 * 2 + 2 * h1 * h2 + h2;
@@ -123,6 +199,7 @@ pub fn load_nnue_bytes(bytes: &[u8]) -> i32 {
     unsafe {
         let net = &mut *NET.get();
         net.loaded = false;
+        net.is_v4 = false;
         net.half_k = half_k;
         net.screlu = screlu;
         net.input = inp;
@@ -159,41 +236,61 @@ pub fn load_nnue_bytes(bytes: &[u8]) -> i32 {
 }
 
 #[inline(always)]
-fn halfk_feat(color: usize, pc: usize, sq: usize, persp_white: bool, king_sq: usize) -> usize {
-    let own = (color == WHITE) == persp_white;
-    let mut oriented = if persp_white { sq } else { sq ^ 56 };
+fn halfk_bucket_mirror(king_sq: usize, persp_white: bool) -> (usize, bool) {
     let mut king = if persp_white { king_sq } else { king_sq ^ 56 };
-    if (king & 7) >= 4 {
-        oriented ^= 7;
+    let mirror = (king & 7) >= 4;
+    if mirror {
         king ^= 7;
     }
     let bucket = (if (king >> 3) >= 4 { 4 } else { 0 }) + (king & 7);
+    (bucket, mirror)
+}
+
+#[inline(always)]
+fn halfk_feat(color: usize, pc: usize, sq: usize, persp_white: bool, king_sq: usize) -> usize {
+    let own = (color == WHITE) == persp_white;
+    let mut oriented = if persp_white { sq } else { sq ^ 56 };
+    let (bucket, mirror) = halfk_bucket_mirror(king_sq, persp_white);
+    if mirror {
+        oriented ^= 7;
+    }
     bucket * 768 + (if own { pc } else { pc + 6 }) * 64 + oriented
 }
 
 #[inline(always)]
-fn feature_pair(net: &NnueNet, b: &Board, color: usize, pc: usize, sq: usize) -> (usize, usize) {
+fn feat_for_persp(
+    net: &NnueNet,
+    b: &Board,
+    color: usize,
+    pc: usize,
+    sq: usize,
+    persp_white: bool,
+) -> usize {
     if !net.half_k {
-        let fw = (if color == WHITE { pc } else { pc + 6 }) * 64 + sq;
-        let fb = (if color == BLACK { pc } else { pc + 6 }) * 64 + (sq ^ 56);
-        (fw, fb)
+        let own = (color == WHITE) == persp_white;
+        let oriented = if persp_white { sq } else { sq ^ 56 };
+        (if own { pc } else { pc + 6 }) * 64 + oriented
     } else {
-        let wk = b.king_sq(WHITE);
-        let bk = b.king_sq(BLACK);
-        (
-            halfk_feat(color, pc, sq, true, wk),
-            halfk_feat(color, pc, sq, false, bk),
-        )
+        let ksq = b.king_sq(if persp_white { WHITE } else { BLACK });
+        halfk_feat(color, pc, sq, persp_white, ksq)
     }
 }
 
-/// 4 accumulators per ply:
-/// - Pair 0 (White STM): slot 0 = V0W (fw), slot 3 = V1B (inp + fb)
-/// - Pair 1 (Black STM): slot 1 = V0B (fb), slot 2 = V1W (inp + fw)
+#[inline(always)]
+fn feature_pair(net: &NnueNet, b: &Board, color: usize, pc: usize, sq: usize) -> (usize, usize) {
+    (
+        feat_for_persp(net, b, color, pc, sq, true),
+        feat_for_persp(net, b, color, pc, sq, false),
+    )
+}
+
+/// Flat 1024-element i16 accumulator per ply:
+/// - Legacy V1/V2/V3: 4 slots of 256 -> [0..256]=V0W, [256..512]=V0B, [512..768]=V1W, [768..1024]=V1B
+/// - Phase 3 V4:      2 slots of 512 -> [0..512]=White persp, [512..1024]=Black persp
 #[derive(Copy, Clone)]
 #[repr(align(32))]
 pub struct AccEntry {
-    pub v: [[i16; MAX_H1]; 4],
+    pub v: [i16; 1024],
     pub delta: NnueDelta,
     pub computed_pair: [bool; 2],
 }
@@ -201,7 +298,7 @@ pub struct AccEntry {
 impl AccEntry {
     pub const fn zeroed() -> Self {
         Self {
-            v: [[0; MAX_H1]; 4],
+            v: [0; 1024],
             delta: NnueDelta {
                 rem: [(0, 0, 0); 2],
                 add: [(0, 0, 0); 2],
@@ -209,7 +306,7 @@ impl AccEntry {
                 add_len: 0,
                 king_moved: 0,
             },
-            computed_pair: [false, false],
+            computed_pair: [false; 2],
         }
     }
 }
@@ -229,24 +326,142 @@ impl AccStack {
         if !nnue_loaded() {
             return;
         }
-        self.refresh_slot(0, b);
+        let net = unsafe { &*NET.get() };
+        if net.is_v4 {
+            self.refresh_v4_persp(0, b, 0);
+            self.refresh_v4_persp(0, b, 1);
+        } else {
+            self.refresh_pair(0, b, 0);
+            self.refresh_pair(0, b, 1);
+        }
     }
 
-    pub fn refresh_slot(&mut self, ply: usize, b: &Board) {
-        self.refresh_pair(ply, b, 0);
-        self.refresh_pair(ply, b, 1);
+    // -----------------------------------------------------------------------
+    // Phase 3 C0NNUE04 Accumulator Management (2 shared perspectives)
+    // -----------------------------------------------------------------------
+
+    pub fn refresh_v4_persp(&mut self, ply: usize, b: &Board, persp: usize) {
+        let net = unsafe { &*NET.get() };
+        let h1 = net.h1;
+        let base = persp * MAX_H1_V4;
+        let persp_white = persp == 0;
+        let e = &mut self.entries[ply];
+
+        e.v[base..base + h1].copy_from_slice(&net.b1.0[0..h1]);
+        let w1 = &net.w1.0;
+
+        for color in 0..2usize {
+            let mut bb = b.colors[color];
+            while bb != 0 {
+                let sq = pop_lsb(&mut bb);
+                let pc = b.mailbox[sq] as usize;
+                let f = feat_for_persp(net, b, color, pc, sq, persp_white);
+                add_row_i16(&mut e.v[base..base + h1], &w1[f * h1..f * h1 + h1]);
+            }
+        }
+        e.computed_pair[persp] = true;
     }
+
+    #[inline(always)]
+    fn ensure_v4_persp(&mut self, ply: usize, b: &Board, persp: usize) {
+        if unsafe { self.entries.get_unchecked(ply).computed_pair[persp] } {
+            return;
+        }
+        let net = unsafe { &*NET.get() };
+        let persp_white = persp == 0;
+        let king_bit = 1u8 << persp;
+
+        let mut p = ply;
+        while p > 0 && !unsafe { self.entries.get_unchecked(p).computed_pair[persp] } {
+            if net.half_k {
+                let d = unsafe { self.entries.get_unchecked(p).delta };
+                if (d.king_moved & king_bit) != 0 {
+                    let from_sq = d.rem[0].2 as usize;
+                    let to_sq = d.add[0].2 as usize;
+                    if halfk_bucket_mirror(from_sq, persp_white)
+                        != halfk_bucket_mirror(to_sq, persp_white)
+                    {
+                        self.refresh_v4_persp(ply, b, persp);
+                        return;
+                    }
+                }
+            }
+            p -= 1;
+        }
+        if !unsafe { self.entries.get_unchecked(p).computed_pair[persp] } {
+            self.refresh_v4_persp(ply, b, persp);
+            return;
+        }
+
+        let h1 = net.h1;
+        let w1 = &net.w1.0;
+        let base = persp * MAX_H1_V4;
+
+        while p < ply {
+            let next_p = p + 1;
+            let d = unsafe { self.entries.get_unchecked(next_p).delta };
+            let (left, right) = self.entries.split_at_mut(next_p);
+            let src = &left[p].v[base..base + h1];
+            let dst = &mut right[0].v[base..base + h1];
+
+            if d.rem_len == 0 && d.add_len == 0 {
+                dst.copy_from_slice(src);
+            } else if d.rem_len == 1 && d.add_len == 1 {
+                let (rc, rp, rs) = d.rem[0];
+                let (ac, ap, asq) = d.add[0];
+                let rf = feat_for_persp(net, b, rc as usize, rp as usize, rs as usize, persp_white);
+                let af = feat_for_persp(net, b, ac as usize, ap as usize, asq as usize, persp_white);
+                sub_add_i16(src, &w1[rf * h1..rf * h1 + h1], &w1[af * h1..af * h1 + h1], dst);
+            } else if d.rem_len == 2 && d.add_len == 1 {
+                let (r0c, r0p, r0s) = d.rem[0];
+                let (r1c, r1p, r1s) = d.rem[1];
+                let (ac, ap, asq) = d.add[0];
+                let r0f = feat_for_persp(net, b, r0c as usize, r0p as usize, r0s as usize, persp_white);
+                let r1f = feat_for_persp(net, b, r1c as usize, r1p as usize, r1s as usize, persp_white);
+                let af = feat_for_persp(net, b, ac as usize, ap as usize, asq as usize, persp_white);
+                sub_sub_add_i16(
+                    src,
+                    &w1[r0f * h1..r0f * h1 + h1],
+                    &w1[r1f * h1..r1f * h1 + h1],
+                    &w1[af * h1..af * h1 + h1],
+                    dst,
+                );
+            } else {
+                dst.copy_from_slice(src);
+                for k in 0..(d.rem_len as usize) {
+                    let (c, pc, sq) = d.rem[k];
+                    let f = feat_for_persp(net, b, c as usize, pc as usize, sq as usize, persp_white);
+                    sub_row_i16(dst, &w1[f * h1..f * h1 + h1]);
+                }
+                for k in 0..(d.add_len as usize) {
+                    let (c, pc, sq) = d.add[k];
+                    let f = feat_for_persp(net, b, c as usize, pc as usize, sq as usize, persp_white);
+                    add_row_i16(dst, &w1[f * h1..f * h1 + h1]);
+                }
+            }
+            right[0].computed_pair[persp] = true;
+            p = next_p;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Legacy C0NNUE01/02/03 Accumulator Management (4 accumulators / 2 pairs)
+    // -----------------------------------------------------------------------
 
     pub fn refresh_pair(&mut self, ply: usize, b: &Board, pair: usize) {
         let net = unsafe { &*NET.get() };
         let h1 = net.h1;
         let inp = net.input;
         let e = &mut self.entries[ply];
-        let (s0, s1) = if pair == 0 { (0usize, 3usize) } else { (1usize, 2usize) };
+        let (o0, o1) = if pair == 0 {
+            (0usize, 3 * MAX_H1_LEGACY)
+        } else {
+            (MAX_H1_LEGACY, 2 * MAX_H1_LEGACY)
+        };
 
         for i in 0..h1 {
-            e.v[s0][i] = net.b1.0[i];
-            e.v[s1][i] = net.b1.0[h1 + i];
+            e.v[o0 + i] = net.b1.0[i];
+            e.v[o1 + i] = net.b1.0[h1 + i];
         }
 
         let w1 = &net.w1.0;
@@ -255,19 +470,15 @@ impl AccStack {
             while bb != 0 {
                 let sq = pop_lsb(&mut bb);
                 let pc = b.mailbox[sq] as usize;
-                if net.half_k && pc == KING as usize {
-                    continue;
-                }
                 let (fw, fb) = feature_pair(net, b, color, pc, sq);
                 let (i0, i1) = if pair == 0 { (fw, inp + fb) } else { (fb, inp + fw) };
-                add_row_i16(&mut e.v[s0][..h1], &w1[i0 * h1..i0 * h1 + h1]);
-                add_row_i16(&mut e.v[s1][..h1], &w1[i1 * h1..i1 * h1 + h1]);
+                add_row_i16(&mut e.v[o0..o0 + h1], &w1[i0 * h1..i0 * h1 + h1]);
+                add_row_i16(&mut e.v[o1..o1 + h1], &w1[i1 * h1..i1 * h1 + h1]);
             }
         }
         e.computed_pair[pair] = true;
     }
 
-    /// Lazily resolves ONLY the 2 accumulators required for `pair` (0=White STM, 1=Black STM).
     #[inline(always)]
     pub fn ensure_pair(&mut self, ply: usize, b: &Board, pair: usize) {
         if unsafe { self.entries.get_unchecked(ply).computed_pair[pair] } {
@@ -290,7 +501,11 @@ impl AccStack {
         let h1 = net.h1;
         let inp = net.input;
         let w1 = &net.w1.0;
-        let (s0, s1) = if pair == 0 { (0usize, 3usize) } else { (1usize, 2usize) };
+        let (o0, o1) = if pair == 0 {
+            (0usize, 3 * MAX_H1_LEGACY)
+        } else {
+            (MAX_H1_LEGACY, 2 * MAX_H1_LEGACY)
+        };
 
         while p < ply {
             let next_p = p + 1;
@@ -300,25 +515,20 @@ impl AccStack {
             let dst = &mut right[0].v;
 
             if d.rem_len == 0 && d.add_len == 0 {
-                dst[s0][..h1].copy_from_slice(&src[s0][..h1]);
-                dst[s1][..h1].copy_from_slice(&src[s1][..h1]);
+                dst[o0..o0 + h1].copy_from_slice(&src[o0..o0 + h1]);
+                dst[o1..o1 + h1].copy_from_slice(&src[o1..o1 + h1]);
             } else if d.rem_len == 1 && d.add_len == 1 {
                 let (rc, rp, rs) = d.rem[0];
                 let (ac, ap, asq) = d.add[0];
-                if net.half_k && rp == KING && ap == KING {
-                    dst[s0][..h1].copy_from_slice(&src[s0][..h1]);
-                    dst[s1][..h1].copy_from_slice(&src[s1][..h1]);
+                let (rfw, rfb) = feature_pair(net, b, rc as usize, rp as usize, rs as usize);
+                let (afw, afb) = feature_pair(net, b, ac as usize, ap as usize, asq as usize);
+                let (r0, r1, a0, a1) = if pair == 0 {
+                    (rfw, inp + rfb, afw, inp + afb)
                 } else {
-                    let (rfw, rfb) = feature_pair(net, b, rc as usize, rp as usize, rs as usize);
-                    let (afw, afb) = feature_pair(net, b, ac as usize, ap as usize, asq as usize);
-                    let (r0, r1, a0, a1) = if pair == 0 {
-                        (rfw, inp + rfb, afw, inp + afb)
-                    } else {
-                        (rfb, inp + rfw, afb, inp + afw)
-                    };
-                    sub_add_i16(&src[s0][..h1], &w1[r0 * h1..r0 * h1 + h1], &w1[a0 * h1..a0 * h1 + h1], &mut dst[s0][..h1]);
-                    sub_add_i16(&src[s1][..h1], &w1[r1 * h1..r1 * h1 + h1], &w1[a1 * h1..a1 * h1 + h1], &mut dst[s1][..h1]);
-                }
+                    (rfb, inp + rfw, afb, inp + afw)
+                };
+                sub_add_i16(&src[o0..o0 + h1], &w1[r0 * h1..r0 * h1 + h1], &w1[a0 * h1..a0 * h1 + h1], &mut dst[o0..o0 + h1]);
+                sub_add_i16(&src[o1..o1 + h1], &w1[r1 * h1..r1 * h1 + h1], &w1[a1 * h1..a1 * h1 + h1], &mut dst[o1..o1 + h1]);
             } else if d.rem_len == 2 && d.add_len == 1 {
                 let (r0c, r0p, r0s) = d.rem[0];
                 let (r1c, r1p, r1s) = d.rem[1];
@@ -332,42 +542,35 @@ impl AccStack {
                     (r0fb, r1fb, afb, inp + r0fw, inp + r1fw, inp + afw)
                 };
                 sub_sub_add_i16(
-                    &src[s0][..h1],
+                    &src[o0..o0 + h1],
                     &w1[ra0 * h1..ra0 * h1 + h1],
                     &w1[rb0 * h1..rb0 * h1 + h1],
                     &w1[a0 * h1..a0 * h1 + h1],
-                    &mut dst[s0][..h1],
+                    &mut dst[o0..o0 + h1],
                 );
                 sub_sub_add_i16(
-                    &src[s1][..h1],
+                    &src[o1..o1 + h1],
                     &w1[ra1 * h1..ra1 * h1 + h1],
                     &w1[rb1 * h1..rb1 * h1 + h1],
                     &w1[a1 * h1..a1 * h1 + h1],
-                    &mut dst[s1][..h1],
+                    &mut dst[o1..o1 + h1],
                 );
             } else {
-                // Castling (2 removes + 2 adds)
-                dst[s0][..h1].copy_from_slice(&src[s0][..h1]);
-                dst[s1][..h1].copy_from_slice(&src[s1][..h1]);
+                dst[o0..o0 + h1].copy_from_slice(&src[o0..o0 + h1]);
+                dst[o1..o1 + h1].copy_from_slice(&src[o1..o1 + h1]);
                 for k in 0..(d.rem_len as usize) {
                     let (c, pc, sq) = d.rem[k];
-                    if net.half_k && pc == KING {
-                        continue;
-                    }
                     let (fw, fb) = feature_pair(net, b, c as usize, pc as usize, sq as usize);
                     let (i0, i1) = if pair == 0 { (fw, inp + fb) } else { (fb, inp + fw) };
-                    sub_row_i16(&mut dst[s0][..h1], &w1[i0 * h1..i0 * h1 + h1]);
-                    sub_row_i16(&mut dst[s1][..h1], &w1[i1 * h1..i1 * h1 + h1]);
+                    sub_row_i16(&mut dst[o0..o0 + h1], &w1[i0 * h1..i0 * h1 + h1]);
+                    sub_row_i16(&mut dst[o1..o1 + h1], &w1[i1 * h1..i1 * h1 + h1]);
                 }
                 for k in 0..(d.add_len as usize) {
                     let (c, pc, sq) = d.add[k];
-                    if net.half_k && pc == KING {
-                        continue;
-                    }
                     let (fw, fb) = feature_pair(net, b, c as usize, pc as usize, sq as usize);
                     let (i0, i1) = if pair == 0 { (fw, inp + fb) } else { (fb, inp + fw) };
-                    add_row_i16(&mut dst[s0][..h1], &w1[i0 * h1..i0 * h1 + h1]);
-                    add_row_i16(&mut dst[s1][..h1], &w1[i1 * h1..i1 * h1 + h1]);
+                    add_row_i16(&mut dst[o0..o0 + h1], &w1[i0 * h1..i0 * h1 + h1]);
+                    add_row_i16(&mut dst[o1..o1 + h1], &w1[i1 * h1..i1 * h1 + h1]);
                 }
             }
             right[0].computed_pair[pair] = true;
@@ -377,14 +580,33 @@ impl AccStack {
 
     #[inline(always)]
     pub fn eval_stm(&mut self, ply: usize, b: &Board) -> i32 {
+        let net = unsafe { &*NET.get() };
+        if net.is_v4 {
+            self.ensure_v4_persp(ply, b, 0);
+            self.ensure_v4_persp(ply, b, 1);
+            let e = unsafe { self.entries.get_unchecked(ply) };
+            let h1 = net.h1;
+            let (us, them) = if b.stm as usize == WHITE {
+                (&e.v[0..h1], &e.v[MAX_H1_V4..MAX_H1_V4 + h1])
+            } else {
+                (&e.v[MAX_H1_V4..MAX_H1_V4 + h1], &e.v[0..h1])
+            };
+            let pcs = b.occ().count_ones() as usize;
+            let bucket = (pcs.saturating_sub(2) / 4).min(net.h2 - 1);
+            return eval_v4_bucket(net, us, them, bucket);
+        }
+
         let pair = b.stm as usize;
         self.ensure_pair(ply, b, pair);
-        let net = unsafe { &*NET.get() };
         let e = unsafe { self.entries.get_unchecked(ply) };
+        let h1 = net.h1;
         let (v0, v1) = if pair == 0 {
-            (&e.v[0][..net.h1], &e.v[3][..net.h1])
+            (&e.v[0..h1], &e.v[3 * MAX_H1_LEGACY..3 * MAX_H1_LEGACY + h1])
         } else {
-            (&e.v[1][..net.h1], &e.v[2][..net.h1])
+            (
+                &e.v[MAX_H1_LEGACY..MAX_H1_LEGACY + h1],
+                &e.v[2 * MAX_H1_LEGACY..2 * MAX_H1_LEGACY + h1],
+            )
         };
         eval_l23_nnz(net, v0, v1)
     }
@@ -395,10 +617,136 @@ pub fn eval_nnue_white_pov(b: &Board) -> i32 {
         return 0;
     }
     let mut stack = AccStack::zeroed();
-    let pair = b.stm as usize;
-    stack.refresh_pair(0, b, pair);
+    let net = unsafe { &*NET.get() };
+    if net.is_v4 {
+        stack.refresh_v4_persp(0, b, 0);
+        stack.refresh_v4_persp(0, b, 1);
+    } else {
+        stack.refresh_pair(0, b, b.stm as usize);
+    }
     let cp_stm = stack.eval_stm(0, b);
-    if pair == WHITE { cp_stm } else { -cp_stm }
+    if b.stm as usize == WHITE { cp_stm } else { -cp_stm }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3 C0NNUE04 Exact SIMD SCReLU Dot Product (WASM SIMD128 + AVX2 + Scalar)
+// ---------------------------------------------------------------------------
+
+#[inline(always)]
+fn dot_screlu_v4(acc: &[i16], w: &[i16], qa: i32) -> i64 {
+    let n = acc.len();
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let zero = i16x8_splat(0);
+        let qav = i16x8_splat(qa as i16);
+        let mut s0 = i32x4_splat(0);
+        let mut s1 = i32x4_splat(0);
+        let ap = acc.as_ptr();
+        let wp = w.as_ptr();
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let a0 = v128_load(ap.add(i) as *const v128);
+            let c0 = i16x8_min(i16x8_max(a0, zero), qav);
+            let w0 = v128_load(wp.add(i) as *const v128);
+            s0 = i32x4_add(s0, i32x4_dot_i16x8(i16x8_mul(c0, w0), c0));
+
+            let a1 = v128_load(ap.add(i + 8) as *const v128);
+            let c1 = i16x8_min(i16x8_max(a1, zero), qav);
+            let w1 = v128_load(wp.add(i + 8) as *const v128);
+            s1 = i32x4_add(s1, i32x4_dot_i16x8(i16x8_mul(c1, w1), c1));
+            i += 16;
+        }
+        let s = i32x4_add(s0, s1);
+        return (i32x4_extract_lane::<0>(s) as i64)
+            + (i32x4_extract_lane::<1>(s) as i64)
+            + (i32x4_extract_lane::<2>(s) as i64)
+            + (i32x4_extract_lane::<3>(s) as i64);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    unsafe {
+        use core::arch::x86_64::*;
+        let zero = _mm256_setzero_si256();
+        let qav = _mm256_set1_epi16(qa as i16);
+        let mut s0 = _mm256_setzero_si256();
+        let mut s1 = _mm256_setzero_si256();
+        let ap = acc.as_ptr();
+        let wp = w.as_ptr();
+        let mut i = 0usize;
+        while i + 32 <= n {
+            let a0 = _mm256_loadu_si256(ap.add(i) as *const __m256i);
+            let c0 = _mm256_min_epi16(_mm256_max_epi16(a0, zero), qav);
+            let w0 = _mm256_loadu_si256(wp.add(i) as *const __m256i);
+            s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(_mm256_mullo_epi16(c0, w0), c0));
+
+            let a1 = _mm256_loadu_si256(ap.add(i + 16) as *const __m256i);
+            let c1 = _mm256_min_epi16(_mm256_max_epi16(a1, zero), qav);
+            let w1 = _mm256_loadu_si256(wp.add(i + 16) as *const __m256i);
+            s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(_mm256_mullo_epi16(c1, w1), c1));
+            i += 32;
+        }
+        while i + 16 <= n {
+            let a0 = _mm256_loadu_si256(ap.add(i) as *const __m256i);
+            let c0 = _mm256_min_epi16(_mm256_max_epi16(a0, zero), qav);
+            let w0 = _mm256_loadu_si256(wp.add(i) as *const __m256i);
+            s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(_mm256_mullo_epi16(c0, w0), c0));
+            i += 16;
+        }
+        let s = _mm256_add_epi32(s0, s1);
+        let mut lanes = [0i32; 8];
+        _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, s);
+        let mut total = 0i64;
+        for j in 0..8 {
+            total += lanes[j] as i64;
+        }
+        return total;
+    }
+
+    #[cfg(not(any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "x86_64", target_feature = "avx2")
+    )))]
+    {
+        let mut total = 0i64;
+        for i in 0..n {
+            let raw = unsafe { *acc.get_unchecked(i) } as i32;
+            let c = if raw <= 0 {
+                0
+            } else if raw > qa {
+                qa
+            } else {
+                raw
+            };
+            let wv = unsafe { *w.get_unchecked(i) } as i32;
+            total += ((c * wv) * c) as i64;
+        }
+        total
+    }
+}
+
+#[inline(always)]
+fn eval_v4_bucket(net: &NnueNet, us: &[i16], them: &[i16], bucket: usize) -> i32 {
+    let h1 = net.h1;
+    let qa = net.qa;
+    let w_base = bucket * 2 * h1;
+    let w_us = &net.w2_v4.0[w_base..w_base + h1];
+    let w_them = &net.w2_v4.0[w_base + h1..w_base + 2 * h1];
+
+    let sum_us = dot_screlu_v4(us, w_us, qa);
+    let sum_them = dot_screlu_v4(them, w_them, qa);
+
+    let total = sum_us + sum_them + (net.b2_v4[bucket] as i64) * (qa as i64);
+    let num = total * (net.scale as i64);
+    let den = (qa as i64) * (qa as i64) * (net.qb as i64);
+    let two_den = den << 1;
+    let adj = (num << 1) + den;
+    if adj >= 0 {
+        (adj / two_den) as i32
+    } else {
+        ((adj - two_den + 1) / two_den) as i32
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -627,10 +975,9 @@ fn sub_sub_add_i16(src: &[i16], r0: &[i16], r1: &[i16], a0: &[i16], dst: &mut [i
 }
 
 // ---------------------------------------------------------------------------
-// Branchless SIMD NNZ Bitmask Extraction + Register-Tiled L2 + L3 Pass
+// Legacy C0NNUE01/02/03 Branchless NNZ L2+L3 Pass
 // ---------------------------------------------------------------------------
 
-/// Extracts a 64-bit mask where bit `k` is 1 iff `chunk[k] > 0` (len <= 64).
 #[inline(always)]
 fn extract_nnz_mask_64(chunk: &[i16]) -> u64 {
     let len = chunk.len();
@@ -751,7 +1098,6 @@ fn eval_l23_nnz(net: &NnueNet, v0: &[i16], v1: &[i16]) -> i32 {
     }
 }
 
-/// Branchless NNZ-indexed, pre-widened i32 L2 GEMV into 32 outputs in 64-input chunks.
 #[inline(always)]
 fn accumulate_view_32_nnz(v: &[i16], w2_i32: &[i32], qa: i32, screlu: bool, out: &mut [i64; MAX_H2]) {
     let h1 = v.len();

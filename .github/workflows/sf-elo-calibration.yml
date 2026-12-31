@@ -1,0 +1,106 @@
+name: Stockfish UCI_Elo Calibration Gauntlet (Chess0-Rust M2.2)
+
+on:
+  push:
+    branches:
+      - 'feat/phase3-c0nnue04'
+  workflow_dispatch:
+    inputs:
+      tc:
+        description: 'Time control'
+        default: '5+0.05'
+      rounds_per_level:
+        description: 'Paired rounds per Stockfish UCI_Elo level (2 games per round)'
+        default: '20'
+      eval_file:
+        description: 'NNUE file path'
+        default: 'public/nnue-v1.bin'
+
+permissions:
+  contents: read
+
+jobs:
+  calibrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Stockfish
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq stockfish
+          echo "=== Stockfish Version & UCI_Elo Range ==="
+          printf "uci\nquit\n" | stockfish | grep -E "id name|UCI_Elo|UCI_LimitStrength"
+
+      - name: CPU Info & Build Native Chess0-Rust
+        working-directory: rust/chess0-rs
+        run: |
+          lscpu | grep -E "Model name|CPU\(s\)|MHz" || true
+          mkdir -p /tmp/cal-bins
+          RUSTFLAGS="-C target-cpu=native" cargo build --release --bin chess0-cli
+          cp target/release/chess0-cli /tmp/cal-bins/chess0-rs
+
+      - name: Cache fastchess
+        id: cache-fastchess
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/bin/fastchess
+          key: fastchess-linux-v1
+
+      - name: Build fastchess (if not cached)
+        if: steps.cache-fastchess.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p ~/.local/bin
+          gh repo clone Disservin/fastchess /tmp/fastchess -- --depth 1
+          make -C /tmp/fastchess -j$(nproc)
+          cp /tmp/fastchess/fastchess ~/.local/bin/fastchess
+          chmod +x ~/.local/bin/fastchess
+
+      - name: Checkout Stockfish 8moves_v3 opening book
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/book
+          gh repo clone official-stockfish/books /tmp/books -- --depth 1
+          unzip -o /tmp/books/8moves_v3.pgn.zip -d /tmp/book
+
+      - name: Run 4-Level Stockfish UCI_Elo Gauntlet (1800, 2000, 2200, 2400)
+        run: |
+          TC="${{ inputs.tc || '5+0.05' }}"
+          ROUNDS="${{ inputs.rounds_per_level || '20' }}"
+          EVAL_FILE="${{ inputs.eval_file || 'public/nnue-v1.bin' }}"
+          SF_BIN="$(which stockfish)"
+
+          cat > /tmp/run-chess0.sh <<EOF
+          #!/usr/bin/env bash
+          cd "$PWD"
+          exec /tmp/cal-bins/chess0-rs --nnue "$EVAL_FILE"
+          EOF
+          chmod +x /tmp/run-chess0.sh
+
+          for ELO in 1800 2000 2200 2400; do
+            echo ""
+            echo "============================================================"
+            echo "  GAUNTLET: Chess0-Rust vs Stockfish UCI_Elo=${ELO} (${ROUNDS} paired rounds = $((ROUNDS * 2)) games, tc=${TC})"
+            echo "============================================================"
+            ~/.local/bin/fastchess \
+              -engine cmd=/tmp/run-chess0.sh name=Chess0-Rust \
+              -engine cmd="$SF_BIN" name="SF-${ELO}" \
+                option.UCI_LimitStrength=true \
+                option.UCI_Elo="${ELO}" \
+                option.Hash=32 \
+                option.Threads=1 \
+              -each tc="$TC" timemargin=200 \
+              -openings file=/tmp/book/8moves_v3.pgn format=pgn order=random \
+              -rounds "$ROUNDS" -repeat \
+              -concurrency 2 \
+              -recover \
+              -draw movenumber=40 movecount=8 score=10 \
+              -resign movecount=4 score=700 \
+              -ratinginterval 20
+          done

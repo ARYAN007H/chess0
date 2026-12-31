@@ -3,13 +3,345 @@ use chess0_rs::board::Board;
 use chess0_rs::movegen::gen_legal;
 use chess0_rs::nnue::{clear_nnue, eval_nnue_white_pov, load_nnue_bytes, nnue_loaded};
 use chess0_rs::perft::{perft_bulk, perft_nobulk_undo, CPW_SUITE};
-use chess0_rs::search::{engine_mut, SearchLimits, MATE, MATE_BOUND};
-use chess0_rs::types::{Move, MoveList, WHITE};
+use chess0_rs::search::{engine_mut, EngineState, SearchLimits, MATE, MATE_BOUND};
+use chess0_rs::types::{Move, MoveList, NONE, WHITE};
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::sync::OnceLock;
 use std::time::Instant;
+
+trait EngineBoxed {
+    fn new_boxed() -> Box<Self>;
+}
+
+impl EngineBoxed for EngineState {
+    fn new_boxed() -> Box<Self> {
+        let layout = std::alloc::Layout::new::<EngineState>();
+        unsafe {
+            let ptr = std::alloc::alloc_zeroed(layout) as *mut EngineState;
+            if ptr.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            Box::from_raw(ptr)
+        }
+    }
+}
+
+const DATAGEN_MAX_PLIES: usize = 220;
+const DATAGEN_OPENING_PLIES: usize = 8;
+const DATAGEN_LABEL_CLAMP: i32 = 3200;
+
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    #[inline(always)]
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    #[inline(always)]
+    fn range(&mut self, n: usize) -> usize {
+        (self.next_u64() % n as u64) as usize
+    }
+}
+
+fn arg_usize(args: &[String], flag: &str, default: usize) -> usize {
+    if let Some(i) = args.iter().position(|a| a == flag) {
+        if let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+            return v;
+        }
+    }
+    default
+}
+
+fn arg_u64(args: &[String], flag: &str, default: u64) -> u64 {
+    if let Some(i) = args.iter().position(|a| a == flag) {
+        if let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+            return v;
+        }
+    }
+    default
+}
+
+fn arg_i32(args: &[String], flag: &str, default: i32) -> i32 {
+    if let Some(i) = args.iter().position(|a| a == flag) {
+        if let Some(v) = args.get(i + 1).and_then(|s| s.parse().ok()) {
+            return v;
+        }
+    }
+    default
+}
+
+fn arg_string(args: &[String], flag: &str, default: &str) -> String {
+    if let Some(i) = args.iter().position(|a| a == flag) {
+        if let Some(v) = args.get(i + 1) {
+            return v.clone();
+        }
+    }
+    default.to_string()
+}
+
+fn write_datagen_record(out: &mut Vec<u8>, board: &Board, score: i32) {
+    let start = out.len();
+    out.resize(start + 36, 0);
+    out[start] = board.stm;
+    for pair in 0..32usize {
+        let sq0 = pair * 2;
+        let sq1 = sq0 + 1;
+        let nib = |sq: usize| -> u8 {
+            let pc = board.mailbox[sq];
+            if pc == NONE {
+                15
+            } else if ((board.colors[WHITE] >> sq) & 1) != 0 {
+                pc
+            } else {
+                pc + 6
+            }
+        };
+        out[start + 1 + pair] = nib(sq0) | (nib(sq1) << 4);
+    }
+    let label = score.clamp(-DATAGEN_LABEL_CLAMP, DATAGEN_LABEL_CLAMP) as i16;
+    let lb = label.to_le_bytes();
+    out[start + 33] = lb[0];
+    out[start + 34] = lb[1];
+    out[start + 35] = 0;
+}
+
+fn play_datagen_game(eng: &mut EngineState, rng: &mut SplitMix64, limits: SearchLimits) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut board;
+    let mut hashes;
+    let mut rep: HashMap<u64, u16>;
+
+    loop {
+        board = Board::from_fen(Board::STARTPOS_FEN);
+        hashes = vec![board.hash];
+        rep = HashMap::new();
+        rep.insert(board.hash, 1u16);
+        let mut opening_ok = true;
+        for _ in 0..DATAGEN_OPENING_PLIES {
+            let mut list = MoveList::new();
+            gen_legal(&board, &mut list);
+            if list.len == 0 {
+                opening_ok = false;
+                break;
+            }
+            let mv = list.get(rng.range(list.len));
+            board.make_undo(mv);
+            hashes.push(board.hash);
+            *rep.entry(board.hash).or_insert(0) += 1;
+        }
+        if opening_ok {
+            break;
+        }
+    }
+
+    eng.new_game();
+    let mut result_white: Option<f64> = None;
+    let mut low_count = 0u32;
+    let mut high_count = 0u32;
+    let mut ply = DATAGEN_OPENING_PLIES;
+
+    while ply < DATAGEN_MAX_PLIES {
+        if board.halfmove >= 100
+            || board.is_insufficient_material()
+            || *rep.get(&board.hash).unwrap_or(&0) >= 3
+        {
+            result_white = Some(0.5);
+            break;
+        }
+
+        let mut list = MoveList::new();
+        gen_legal(&board, &mut list);
+        if list.len == 0 {
+            result_white = Some(if board.in_check() {
+                if board.stm as usize == WHITE { 0.0 } else { 1.0 }
+            } else {
+                0.5
+            });
+            break;
+        }
+
+        if hashes.len() > 1 {
+            eng.set_game_history(&hashes[..hashes.len() - 1]);
+        } else {
+            eng.set_game_history(&[]);
+        }
+        let res = eng.search(&mut board, limits, None, |_| {});
+        if res.best_move == Move::NULL {
+            result_white = Some(0.5);
+            break;
+        }
+
+        if ply >= DATAGEN_OPENING_PLIES
+            && !board.in_check()
+            && !res.best_move.is_capture()
+            && !res.best_move.is_promo()
+            && res.score.abs() < 2500
+            && board.occ().count_ones() >= 5
+        {
+            write_datagen_record(&mut out, &board, res.score);
+        }
+
+        let score_abs = res.score.abs();
+        if ply >= 60 && score_abs <= 12 {
+            low_count += 1;
+        } else {
+            low_count = 0;
+        }
+        if low_count >= 6 {
+            result_white = Some(0.5);
+            break;
+        }
+        if score_abs >= 900 {
+            high_count += 1;
+        } else {
+            high_count = 0;
+        }
+        if high_count >= 5 {
+            let stm_win = res.score > 0;
+            let white_win = if board.stm as usize == WHITE { stm_win } else { !stm_win };
+            result_white = Some(if white_win { 1.0 } else { 0.0 });
+            break;
+        }
+
+        board.make_undo(res.best_move);
+        hashes.push(board.hash);
+        *rep.entry(board.hash).or_insert(0) += 1;
+        ply += 1;
+    }
+
+    if result_white.is_none() {
+        if board.halfmove >= 100 || board.is_insufficient_material() {
+            result_white = Some(0.5);
+        } else {
+            let mut list = MoveList::new();
+            gen_legal(&board, &mut list);
+            if list.len == 0 {
+                result_white = Some(if board.in_check() {
+                    if board.stm as usize == WHITE { 0.0 } else { 1.0 }
+                } else {
+                    0.5
+                });
+            } else {
+                result_white = Some(0.5);
+            }
+        }
+    }
+
+    let rw = result_white.unwrap();
+    for i in (0..out.len()).step_by(36) {
+        let stm_white = out[i] == WHITE as u8;
+        out[i + 35] = if rw == 0.5 {
+            1
+        } else {
+            let white_won = rw == 1.0;
+            let stm_won = (white_won && stm_white) || (!white_won && !stm_white);
+            if stm_won { 2 } else { 0 }
+        };
+    }
+    out
+}
+
+fn datagen_worker(games: usize, seed: u64, limits: SearchLimits) -> Vec<u8> {
+    let mut eng = EngineState::new_boxed();
+    let mut rng = SplitMix64::new(seed);
+    let mut out = Vec::new();
+    for _ in 0..games {
+        out.extend_from_slice(&play_datagen_game(&mut eng, &mut rng, limits));
+    }
+    out
+}
+
+fn run_datagen(args: &[String], use_nnue: bool, eval_file: &str) {
+    let games = arg_usize(args, "--games", 200).max(1);
+    let nodes = arg_u64(args, "--nodes", 5000).max(1);
+    let depth = arg_i32(args, "--depth", 0).max(0);
+    let threads = arg_usize(args, "--threads", 4).max(1);
+    let out_path = arg_string(args, "--out", "data/rust-datagen.bin");
+    let seed = arg_u64(args, "--seed", 12345);
+
+    if use_nnue {
+        if try_load_nnue(eval_file) {
+            println!("datagen: loaded NNUE {}", eval_file);
+        } else {
+            clear_nnue();
+            eprintln!("datagen: failed to load NNUE {} — continuing with PeSTO", eval_file);
+        }
+    } else {
+        clear_nnue();
+        println!("datagen: NNUE disabled (PeSTO eval)");
+    }
+
+    let limits = if depth > 0 {
+        SearchLimits { max_depth: depth, soft_ms: 0, hard_ms: 0, max_nodes: 0 }
+    } else {
+        SearchLimits { max_depth: 0, soft_ms: 0, hard_ms: 0, max_nodes: nodes }
+    };
+
+    let t0 = Instant::now();
+    let workers = threads.min(games);
+    let mut per_thread = vec![0usize; workers];
+    for t in 0..workers {
+        per_thread[t] = games / workers + if t < games % workers { 1 } else { 0 };
+    }
+
+    let mut parts: Vec<Vec<u8>> = Vec::with_capacity(workers);
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for (t, &g) in per_thread.iter().enumerate() {
+            let tseed = seed
+                .wrapping_add((t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                .wrapping_add(0xD1B5_4A32_D192_ED03);
+            handles.push(s.spawn(move || datagen_worker(g, tseed, limits)));
+        }
+        for h in handles {
+            parts.push(h.join().expect("datagen worker panicked"));
+        }
+    });
+
+    let total_bytes: usize = parts.iter().map(|v| v.len()).sum();
+    let total_positions = total_bytes / 36;
+
+    if let Some(parent) = std::path::Path::new(&out_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    let tmp_path = format!("{}.tmp", out_path);
+    let mut file = fs::File::create(&tmp_path).expect("create datagen output");
+    file.write_all(b"NDD1").unwrap();
+    file.write_all(&(total_positions as u32).to_le_bytes()).unwrap();
+    for p in &parts {
+        file.write_all(p).unwrap();
+    }
+    file.flush().unwrap();
+    drop(file);
+    fs::rename(&tmp_path, &out_path).expect("rename datagen output");
+
+    let dt = t0.elapsed().as_secs_f64();
+    println!(
+        "datagen: {} games, {} positions -> {} in {:.2}s ({:.0} pos/s, {:.2} games/s)",
+        games,
+        total_positions,
+        out_path,
+        dt,
+        total_positions as f64 / dt.max(1e-6),
+        games as f64 / dt.max(1e-6)
+    );
+}
 
 static START_TIME: OnceLock<Instant> = OnceLock::new();
 
@@ -446,6 +778,7 @@ fn main() {
             let path = args.get(2).map(|s| s.as_str()).unwrap_or("public/nnue-v1.bin");
             run_nnue_parity(path);
         }
+        "datagen" => run_datagen(&args, use_nnue, &eval_file),
         _ => run_uci(use_nnue, eval_file),
     }
 }

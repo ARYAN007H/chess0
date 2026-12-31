@@ -59,7 +59,7 @@ impl<T> SyncCell<T> {
     }
 }
 
-pub const MAX_NNUE_FILE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_NNUE_FILE_BYTES: usize = 8 * 1024 * 1024;
 static NNUE_UPLOAD_BUF: SyncCell<[u8; MAX_NNUE_FILE_BYTES]> =
     SyncCell::new([0u8; MAX_NNUE_FILE_BYTES]);
 static IO_BUF: SyncCell<[u8; 4096]> = SyncCell::new([0u8; 4096]);

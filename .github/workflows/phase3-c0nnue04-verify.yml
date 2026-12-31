@@ -1,0 +1,162 @@
+name: Phase 3 — C0NNUE04 Parity, Rust Datagen & SIMD Speed Proof
+
+on:
+  push:
+    branches:
+      - 'feat/phase3-*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-c0nnue04:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install binaryen & PyTorch CPU + NumPy
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq binaryen
+          pip install --quiet --extra-index-url https://download.pytorch.org/whl/cpu torch numpy
+
+      - name: Build Native AVX2 + 0-Warning WASM SIMD128 & Scalar
+        working-directory: rust/chess0-rs
+        run: |
+          mkdir -p /tmp/p3-bins
+
+          RUSTFLAGS="-D warnings -C target-cpu=native" \
+            cargo build --release --bin chess0-cli
+          cp target/release/chess0-cli /tmp/p3-bins/chess0-rs
+
+          RUSTFLAGS="-D warnings -C strip=symbols -C target-feature=+simd128" \
+            cargo build --release --target wasm32-unknown-unknown --lib
+          wasm-opt -O4 \
+            --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --enable-simd \
+            --strip-debug --strip-producers \
+            target/wasm32-unknown-unknown/release/chess0_rs.wasm \
+            -o /tmp/p3-bins/chess0-simd128.wasm
+
+          RUSTFLAGS="-D warnings -C strip=symbols" \
+            cargo build --release --target wasm32-unknown-unknown --lib
+          wasm-opt -O4 \
+            --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int \
+            --strip-debug --strip-producers \
+            target/wasm32-unknown-unknown/release/chess0_rs.wasm \
+            -o /tmp/p3-bins/chess0-scalar.wasm
+
+          echo "=== WASM Binary Sizes (with C0NNUE04 + Legacy Support) ==="
+          for f in /tmp/p3-bins/*.wasm; do
+            echo "$(basename "$f"): raw=$(wc -c < "$f") B, gzip=$(gzip -c "$f" | wc -c) B"
+          done
+
+      - name: 1. Native Multi-Threaded Rust Datagen Smoke (40 games, 2500 nodes/move)
+        run: |
+          /tmp/p3-bins/chess0-rs datagen \
+            --games 40 --nodes 2500 --threads 4 \
+            --nnue public/nnue-v1.bin \
+            --out /tmp/p3-smoke.bin --seed 42
+          ls -lh /tmp/p3-smoke.bin
+
+      - name: 2. Train C0NNUE04 (PS-256 & HalfK8-256) + Assert 0-cp Parity (Py vs Native vs WASM)
+        run: |
+          python3 training/train_c0nnue04.py \
+            --data /tmp/p3-smoke.bin --features ps --h1 256 --buckets 8 \
+            --epochs 2 --batch 256 --lr 3e-3 --out /tmp/c0nnue04-ps-256.bin \
+            --checkpoint "" --parity-check > /tmp/py-ps.txt
+          cat /tmp/py-ps.txt
+
+          python3 training/train_c0nnue04.py \
+            --data /tmp/p3-smoke.bin --features halfk8 --h1 256 --buckets 8 \
+            --epochs 2 --batch 256 --lr 3e-3 --out /tmp/c0nnue04-halfk8-256.bin \
+            --checkpoint "" --parity-check > /tmp/py-halfk8.txt
+          cat /tmp/py-halfk8.txt
+
+          /tmp/p3-bins/chess0-rs nnue-parity /tmp/c0nnue04-ps-256.bin > /tmp/rs-ps.txt
+          /tmp/p3-bins/chess0-rs nnue-parity /tmp/c0nnue04-halfk8-256.bin > /tmp/rs-halfk8.txt
+
+          python3 - <<'PY'
+          for label, py_f, rs_f in [
+              ("PS-256", "/tmp/py-ps.txt", "/tmp/rs-ps.txt"),
+              ("HalfK8-256", "/tmp/py-halfk8.txt", "/tmp/rs-halfk8.txt"),
+          ]:
+              py_map, rs_map = {}, {}
+              for ln in open(py_f):
+                  if ln.startswith("PY_PARITY "):
+                      cp, fen = ln[10:].strip().split(" | ", 1)
+                      py_map[fen] = int(cp)
+              rs_text = open(rs_f).read()
+              assert "LAZY_PARITY_OK" in rs_text, f"{label}: Rust lazy accumulator parity failed!"
+              for ln in rs_text.splitlines():
+                  if ln.startswith("PARITY "):
+                      cp, fen = ln[7:].strip().split(" | ", 1)
+                      rs_map[fen] = int(cp)
+              assert len(py_map) == 5 and py_map == rs_map, f"{label} MISMATCH:\nPY={py_map}\nRS={rs_map}"
+              print(f"PASS [{label}]: Python == Native Rust AVX2 + 24-ply Lazy King-Bucket Refresh (0 cp diff across all 5 FENs)")
+          PY
+
+      - name: 3. Speed Proof — C0NNUE02 (legacy 64w 2-layer) vs C0NNUE04 (256w 1-layer 8-bucket)
+        run: |
+          lscpu | grep -E "Model name|CPU\(s\)|MHz" || true
+          echo ""
+          echo "--- Native Rust depth=12: Legacy C0NNUE02 (64w->32->1) ---"
+          /tmp/p3-bins/chess0-rs bench 12 --nnue public/nnue-v1.bin
+          echo ""
+          echo "--- Native Rust depth=12: Phase 3 C0NNUE04 (HalfK8->256x2->8 buckets, QA=255) ---"
+          /tmp/p3-bins/chess0-rs bench 12 --nnue /tmp/c0nnue04-halfk8-256.bin
+          echo ""
+          echo "--- WASM SIMD128 & Scalar: C0NNUE04 Parity + depth=11 Search NPS ---"
+          bun -e '
+            import { readFileSync } from "node:fs";
+            const pyLines = readFileSync("/tmp/py-halfk8.txt", "utf8").split("\n").filter(l => l.startsWith("PY_PARITY "));
+            const expected = pyLines.slice(0, 3).map(l => Number(l.slice(10).split(" | ")[0]));
+            const netBytes = readFileSync("/tmp/c0nnue04-halfk8-256.bin");
+
+            for (const [label, path] of [
+              ["wasm-simd128", "/tmp/p3-bins/chess0-simd128.wasm"],
+              ["wasm-scalar",  "/tmp/p3-bins/chess0-scalar.wasm"],
+            ]) {
+              const { instance } = await WebAssembly.instantiate(readFileSync(path), {
+                env: { js_now_ms: () => performance.now(), js_on_info: () => {} },
+              });
+              const ex = instance.exports as any;
+              ex.wasm_init();
+              const ptr = ex.wasm_nnue_buf_ptr();
+              new Uint8Array(ex.memory.buffer, ptr, netBytes.length).set(netBytes);
+              if (ex.wasm_load_nnue(netBytes.length) !== 0) throw new Error(`${label} load failed`);
+
+              for (let i = 0; i < 3; i++) {
+                const got = ex.wasm_eval_bench_pos(i);
+                if (got !== expected[i]) throw new Error(`${label} pos ${i} mismatch: ${got} != ${expected[i]}`);
+              }
+              console.log(`PASS [${label}]: HalfK8-256 C0NNUE04 bit-exact with Python (0 cp diff)`);
+
+              // Warmup + clean timed depth-11 search across 3 benchmark positions
+              ex.wasm_reset_engine();
+              ex.wasm_bench_search_depth(1, 8);
+              let totNodes = 0, totSec = 0;
+              for (let i = 0; i < 3; i++) {
+                ex.wasm_reset_engine();
+                const t0 = performance.now();
+                const n = Number(ex.wasm_bench_search_depth(i, 11));
+                const dt = (performance.now() - t0) / 1000;
+                totNodes += n;
+                totSec += dt;
+              }
+              console.log(`${label.padEnd(14)} C0NNUE04-HalfK8-256 d=11 nodes=${totNodes} time=${totSec.toFixed(3)}s ${(totNodes / totSec / 1e6).toFixed(2)} M/s`);
+            }
+          '
