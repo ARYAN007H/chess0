@@ -2,10 +2,10 @@
 //! - Zero-init ScoreBuf & QuietBuf (eliminates ~1.2 KiB stack memset per node)
 //! - 5-way 64B cache-line-aligned TT with static_eval caching & hardware prefetch
 //! - TT-first staged move picking (skips gen_legal on TT cutoffs)
-//! - Lazy per-pair i16 SIMD NNUE with branchless NNZ bitmask L2 GEMV
-//! - 3-Table Correction History (Pawn + White Non-Pawn + Black Non-Pawn)
+//! - HalfK32 + 64-slot Finny Tables + Lazy i16 SIMD NNUE
+//! - 5-Table + Continuation Correction History (Pawn + W/B Non-Pawn + Minor + Major + Cont)
 //! - CutNode-aware LMR, IIR, Razoring, RFP, NMP, ProbCut, guarded !IS_PV pruning
-//! - Singular + Double + Negative Extensions, Multi-Cut & 7th-rank Pawn Push Extension
+//! - Singular + Double + Negative Extensions, Multi-Cut
 
 use crate::board::{Board, NnueDelta, SEE_VAL};
 use crate::eval::eval_pesto_stm;
@@ -1423,6 +1423,17 @@ impl EngineState {
             }
         }
 
+        for i in 0..384 {
+            for j in 0..384 {
+                self.cont_hist[i][j] >>= 1;
+            }
+        }
+        for i in 0..768 {
+            for j in 0..6 {
+                self.cap_hist[i][j] >>= 1;
+            }
+        }
+
         self.acc.reset_root(b);
 
         let mut root_list = MoveList::new();
@@ -1600,6 +1611,17 @@ impl EngineState {
             }
             for i in 0..384 {
                 self.cont_corr[c][i] /= 2;
+            }
+        }
+
+        for i in 0..384 {
+            for j in 0..384 {
+                self.cont_hist[i][j] >>= 1;
+            }
+        }
+        for i in 0..768 {
+            for j in 0..6 {
+                self.cap_hist[i][j] >>= 1;
             }
         }
 

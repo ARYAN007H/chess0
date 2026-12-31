@@ -1,9 +1,6 @@
 name: Stockfish UCI_Elo Calibration Gauntlet (2600, 2800, 3000, 3190)
 
 on:
-  push:
-    branches:
-      - 'feat/phase3-c0nnue04'
   workflow_dispatch:
     inputs:
       tc:
@@ -18,6 +15,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: sf-elo-calibration
+  cancel-in-progress: true
 
 jobs:
   calibrate:

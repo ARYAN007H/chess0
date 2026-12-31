@@ -14,7 +14,7 @@ Architecture: C0NNUE04
 Performance innovations over legacy training/nnue_train.py:
   1. Fused nn.EmbeddingBag(IN + 1, H1, mode="sum", padding_idx=IN): zero (B, 32, H1)
      intermediate tensor allocations (15-30x faster L1 forward/backward on CUDA).
-  2. Multi-GPU DataParallel + FP16 Tensor Core AMP (torch.amp.autocast) for Kaggle 2xT4.
+  2. Multi-GPU DataParallel / DistributedDataParallel + FP16 Tensor Core AMP for Kaggle 2xT4.
   3. Threaded pinned-memory async batch prefetcher overlapping CPU gathers & H2D copy.
   4. WDL-blended loss: lambda * sigmoid(cp / K) + (1 - lambda) * game_result_wdl.
   5. Quantization-aware post-step weight clamping (zero post-hoc clipping shock).
@@ -41,6 +41,7 @@ from typing import List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -948,8 +949,16 @@ def main():
     if args.factorizer is None:
         args.factorizer = args.features.startswith("halfk")
 
+    WORLD_SIZE = int(os.environ.get("WORLD_SIZE", "1"))
+    RANK = int(os.environ.get("RANK", "0"))
+    LOCAL_RANK = int(os.environ.get("LOCAL_RANK", "0"))
+    is_main = RANK == 0
+
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
+    if WORLD_SIZE > 1:
+        np.random.seed(args.seed + RANK * 10007)
+        torch.manual_seed(args.seed + RANK * 10007)
 
     inp = FEATURE_INP[args.features]
     streaming = bool(args.binpack or args.hf_manifest)
@@ -981,7 +990,12 @@ def main():
 
     use_cuda = torch.cuda.is_available()
     n_gpus = torch.cuda.device_count() if use_cuda else 0
-    dev = torch.device("cuda:0" if use_cuda else "cpu")
+    if WORLD_SIZE > 1:
+        torch.cuda.set_device(LOCAL_RANK)
+        dist.init_process_group("nccl")
+        dev = torch.device(f"cuda:{LOCAL_RANK}")
+    else:
+        dev = torch.device("cuda:0" if use_cuda else "cpu")
     use_amp = use_cuda and not args.no_amp
 
     base_model = C0NNUE04(
@@ -989,6 +1003,7 @@ def main():
     ).to(dev)
 
     start_step = 0
+    start_epoch = 0
     positions_seen = 0
     start_shard_idx = 0
     start_pass_idx = 0
@@ -1003,14 +1018,21 @@ def main():
             resume_ema = ckpt.get("ema")
             resume_scaler = ckpt.get("scaler")
             start_step = int(ckpt.get("step", 0))
+            start_epoch = int(ckpt.get("epoch", 0))
             positions_seen = int(ckpt.get("positions_seen", 0))
             start_shard_idx = int(ckpt.get("shard_idx", 0))
             start_pass_idx = int(ckpt.get("pass_idx", 0))
         else:
             base_model.load_state_dict(ckpt)
-        print(f"resumed checkpoint: {args.resume}")
+        if is_main:
+            print(f"resumed checkpoint: {args.resume}")
 
-    model: nn.Module = nn.DataParallel(base_model) if n_gpus > 1 else base_model
+    if WORLD_SIZE > 1:
+        model: nn.Module = torch.nn.parallel.DistributedDataParallel(
+            base_model, device_ids=[LOCAL_RANK], find_unused_parameters=False
+        )
+    else:
+        model = nn.DataParallel(base_model) if n_gpus > 1 else base_model
 
     opt = torch.optim.AdamW(
         adamw_param_groups(base_model, args.weight_decay),
@@ -1063,6 +1085,8 @@ def main():
         return float(loss.item()), int(fu.size(0))
 
     def export_weights():
+        if not is_main:
+            return
         if ema is not None:
             backup = {k: v.detach().clone() for k, v in base_model.state_dict().items()}
             ema.copy_to(base_model)
@@ -1071,12 +1095,15 @@ def main():
         else:
             quantize_and_save_v4(base_model, args.out)
 
-    def save_checkpoint(step: int, seen: int) -> None:
+    def save_checkpoint(step: int, seen: int, epoch: int = 0) -> None:
+        if not is_main:
+            return
         payload = {
             "model": {k: v.detach().cpu().clone() for k, v in base_model.state_dict().items()},
             "ema": ema.state_dict() if ema is not None else None,
             "opt": opt.state_dict(),
             "step": step,
+            "epoch": epoch,
             "positions_seen": seen,
             "shard_idx": int(stream_cursor["shard_idx"]),
             "pass_idx": int(stream_cursor["pass_idx"]),
@@ -1084,6 +1111,10 @@ def main():
         }
         if args.checkpoint:
             atomic_torch_save(payload, args.checkpoint)
+
+    def cleanup_ddp() -> None:
+        if WORLD_SIZE > 1 and dist.is_initialized():
+            dist.destroy_process_group()
 
     t_start = time.perf_counter()
     deadline = t_start + args.max_hours * 3600.0
@@ -1099,17 +1130,22 @@ def main():
         total_steps = max(1, (target // max(1, args.batch)) if target else 1_000_000)
         step = start_step
         super_seen = 0
-        print(
-            f"C0NNUE04 streaming: ({inp} -> {args.h1})x2 -> {args.buckets} buckets | "
-            f"device={dev} (gpus={n_gpus}, amp={use_amp}) | factorizer={args.factorizer}"
-        )
+        if is_main:
+            print(
+                f"C0NNUE04 streaming: ({inp} -> {args.h1})x2 -> {args.buckets} buckets | "
+                f"device={dev} (gpus={n_gpus}, amp={use_amp}) | factorizer={args.factorizer}"
+            )
+
+        per_rank_batch = max(1, args.batch // WORLD_SIZE) if WORLD_SIZE > 1 else args.batch
+        feeder_threads = max(1, args.feeder_threads // WORLD_SIZE) if WORLD_SIZE > 1 else args.feeder_threads
 
         def run_paths(paths: List[str]) -> bool:
             nonlocal step, positions_seen, super_seen
+            seed = (args.seed + RANK * 10007) if WORLD_SIZE > 1 else (args.seed + step)
             ptr = feeder.create(
-                paths, king_buckets, args.buckets, args.feeder_threads, args.reservoir, args.seed + step
+                paths, king_buckets, args.buckets, feeder_threads, args.reservoir, seed
             )
-            pref = FeederBatchPrefetcher(feeder, ptr, args.batch, use_cuda)
+            pref = FeederBatchPrefetcher(feeder, ptr, per_rank_batch, use_cuda)
             try:
                 model.train()
                 t0 = time.perf_counter()
@@ -1122,18 +1158,20 @@ def main():
                         return False
                     loss_v, bs = train_step(fu, ft, ob, yb, wb, step, total_steps)
                     step += 1
-                    positions_seen += bs
-                    super_seen += bs
+                    global_bs = bs * WORLD_SIZE
+                    positions_seen += global_bs
+                    super_seen += global_bs
                     loss_sum += loss_v * bs
                     seen += bs
                     if super_seen >= args.superbatch_size:
                         dt = max(1e-6, time.perf_counter() - t0)
                         raw, kept = feeder.stats(ptr)
-                        print(
-                            f"superbatch | pos {positions_seen:,} | loss {loss_sum / max(1, seen):.6f} | "
-                            f"lr {current_lr(step, total_steps):.2e} | {seen / dt:,.0f} pos/s | "
-                            f"feeder raw={raw:,} kept={kept:,}"
-                        )
+                        if is_main:
+                            print(
+                                f"superbatch | pos {positions_seen:,} | loss {loss_sum / max(1, seen):.6f} | "
+                                f"lr {current_lr(step, total_steps):.2e} | {seen / dt:,.0f} pos/s | "
+                                f"feeder raw={raw:,} kept={kept:,}"
+                            )
                         save_checkpoint(step, positions_seen)
                         export_weights()
                         super_seen = 0
@@ -1168,13 +1206,19 @@ def main():
                     url = hf_urls[shard_idx]
                     name = url.rstrip("/").split("/")[-1]
                     dest = os.path.join(args.scratch_dir, name)
-                    print(f"download pass={pass_idx} shard={shard_idx} {url} -> {dest}")
-                    download_shard(url, dest)
+                    if is_main:
+                        print(f"download pass={pass_idx} shard={shard_idx} {url} -> {dest}")
+                        download_shard(url, dest)
+                    if WORLD_SIZE > 1:
+                        dist.barrier()
                     ok = run_paths([dest])
-                    try:
-                        os.remove(dest)
-                    except OSError:
-                        pass
+                    if WORLD_SIZE > 1:
+                        dist.barrier()
+                    if is_main:
+                        try:
+                            os.remove(dest)
+                        except OSError:
+                            pass
                     if not ok:
                         break
                 if not ok:
@@ -1188,8 +1232,9 @@ def main():
 
         save_checkpoint(step, positions_seen)
         export_weights()
-        if args.parity_check:
+        if is_main and args.parity_check:
             print_parity_table(args.out)
+        cleanup_ddp()
         return
 
     n = len(cp)
@@ -1198,12 +1243,13 @@ def main():
     val_idx = perm[:n_val]
     trn_idx = perm[n_val:] if n_val > 0 else perm
 
-    print(
-        f"C0NNUE04 training: ({inp} -> {args.h1})x2 -> {args.buckets} buckets | "
-        f"device={dev} (gpus={n_gpus}, amp={use_amp}) | "
-        f"train={len(trn_idx):,} val={len(val_idx):,} batch={args.batch} "
-        f"wdl_blend={args.wdl_lambda if has_wdl else 1.0:.2f} factorizer={args.factorizer}"
-    )
+    if is_main:
+        print(
+            f"C0NNUE04 training: ({inp} -> {args.h1})x2 -> {args.buckets} buckets | "
+            f"device={dev} (gpus={n_gpus}, amp={use_amp}) | "
+            f"train={len(trn_idx):,} val={len(val_idx):,} batch={args.batch} "
+            f"wdl_blend={args.wdl_lambda if has_wdl else 1.0:.2f} factorizer={args.factorizer}"
+        )
 
     steps_per_epoch = max(1, len(trn_idx) // args.batch)
     total_steps = max(1, args.epochs * steps_per_epoch)
@@ -1235,7 +1281,7 @@ def main():
     best_val = float("inf")
     step = start_step
 
-    for epoch in range(1, args.epochs + 1):
+    for epoch in range(start_epoch + 1, args.epochs + 1):
         t0 = time.perf_counter()
         model.train()
         loss_sum = 0.0
@@ -1254,16 +1300,18 @@ def main():
         val_l = eval_val()
         if val_l <= best_val:
             best_val = val_l
-            save_checkpoint(step, positions_seen)
+            save_checkpoint(step, positions_seen, epoch)
 
-        print(
-            f"epoch {epoch:02d}/{args.epochs} | train {loss_sum / max(1, seen):.6f} | "
-            f"val {val_l:.6f} | lr {current_lr(step, total_steps):.2e} | {seen / dt:,.0f} pos/s ({dt:.2f}s)"
-        )
+        if is_main:
+            print(
+                f"epoch {epoch:02d}/{args.epochs} | train {loss_sum / max(1, seen):.6f} | "
+                f"val {val_l:.6f} | lr {current_lr(step, total_steps):.2e} | {seen / dt:,.0f} pos/s ({dt:.2f}s)"
+            )
 
     export_weights()
-    if args.parity_check:
+    if is_main and args.parity_check:
         print_parity_table(args.out)
+    cleanup_ddp()
 
 
 if __name__ == "__main__":

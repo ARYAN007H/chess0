@@ -1,9 +1,6 @@
 name: Phase 4 — Search Upgrades SPRT (feat/phase3-c0nnue04 vs main)
 
 on:
-  push:
-    branches:
-      - 'feat/phase3-c0nnue04'
   workflow_dispatch:
     inputs:
       tc:
@@ -15,6 +12,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: phase4-search-sprt
+  cancel-in-progress: true
 
 jobs:
   sprt:
