@@ -43,6 +43,8 @@ import {
 import type { MultiplayerRoomSnapshot } from './multiplayer';
 import type { EngineBestMove, EngineInfoEvent } from './engineClient';
 import { EnginePoolClient, defaultThreadCount } from './enginePool';
+import { isTablebasePosition, probeInstantCache, probeTablebase } from './engine/cloudCache';
+import type { EvalSource } from './engine/cloudCache';
 import { playSound } from './sound';
 
 export type Mode = 'hve' | 'pvp' | 'puzzle' | 'academy' | 'eve' | 'analysis';
@@ -51,7 +53,7 @@ export type PvpSubMode = 'online' | 'local';
 export type Level = 'random' | 'beginner' | 'intermediate' | 'full' | 'v2' | 'v3';
 export type Side = 'white' | 'black';
 export type Theme = 'light' | 'dark';
-export type BoardTheme = 'walnut' | 'slate' | 'emerald' | 'arctic';
+export type BoardTheme = 'slate' | 'walnut' | 'mono' | 'arctic';
 
 export const LEVEL_LABELS: Record<Level, string> = {
   random: 'Random (Legal Moves)',
@@ -68,7 +70,7 @@ export const LEVEL_ELO: Record<Level, number> = {
   intermediate: 1350,
   full: 1850,
   v2: 2300,
-  v3: 2500,
+  v3: 3050,
 };
 
 const LEVEL_LIMITS: Record<
@@ -79,7 +81,7 @@ const LEVEL_LIMITS: Record<
   intermediate: { depth: 4, variant: 'v2' },
   full: { movetime: 1000, variant: 'v1' },
   v2: { movetime: 1000, variant: 'v2' },
-  v3: { movetime: 4200, variant: 'v3', multiPv: 3 },
+  v3: { movetime: 1800, variant: 'v3', multiPv: 1 },
 };
 
 export interface HistoryEntry {
@@ -106,6 +108,8 @@ export interface EnginePanelInfo {
   pvUci: string[];
   bookOpening?: string;
   multiPv: MultiPvLine[];
+  source?: EvalSource;
+  sourceLabel?: string;
 }
 
 export interface CoachSuggestion {
@@ -259,9 +263,9 @@ export function useChessGame() {
   const [boardTheme, setBoardTheme] = useState<BoardTheme>(() => {
     try {
       const saved = localStorage.getItem('chess0-board-theme') as BoardTheme | null;
-      if (saved && ['walnut', 'slate', 'emerald', 'arctic'].includes(saved)) return saved;
+      if (saved && ['slate', 'walnut', 'mono', 'arctic'].includes(saved)) return saved;
     } catch {}
-    return 'emerald';
+    return 'slate';
   });
 
   const configRef = useRef({
@@ -289,7 +293,7 @@ export function useChessGame() {
     document.documentElement.classList.toggle('dark', theme === 'dark');
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) {
-      meta.setAttribute('content', theme === 'dark' ? '#262420' : '#f3f1ec');
+      meta.setAttribute('content', theme === 'dark' ? '#0b0d10' : '#f5f4f0');
     }
     try {
       localStorage.setItem('chess0-theme', theme);
@@ -387,6 +391,8 @@ export function useChessGame() {
         pvUci: info.pvUci,
         bookOpening: info.bookOpening ?? prev.bookOpening,
         multiPv: info.multiPv && info.multiPv.length > 0 ? info.multiPv : prev.multiPv,
+        source: info.source ?? 'wasm',
+        sourceLabel: info.sourceLabel,
       }));
       applyScore(info);
       if (info.pvUci.length >= 1) {
@@ -433,6 +439,7 @@ export function useChessGame() {
 
   const applyMoveInternal = useCallback(
     (move: number, engineSearchResult?: EngineInfoEvent, broadcastToRoom = true) => {
+      tokenRef.current++;
       const { engine, client } = ensureInit();
       const fenBefore = engine.fen();
       const posBefore = engine.pos.clone();
@@ -534,30 +541,63 @@ export function useChessGame() {
 
   const runPositionAnalysis = useCallback(
     (movetimeMs = 480, targetFen?: string) => {
-      // Post-game full review owns the worker while running; skip interleaved evals.
       if (reviewRunningRef.current) return;
-      const { client } = ensureInit();
+      const { engine, client } = ensureInit();
       const token = tokenRef.current;
-      if (targetFen !== undefined) {
-        client.reset(targetFen);
-      }
+      const fenToProbe = targetFen ?? engine.fen();
+      let instantDepth = 0;
+
+      void probeInstantCache(fenToProbe, 3).then((hit) => {
+        if (!hit || token !== tokenRef.current) return;
+        instantDepth = hit.source === 'tablebase' ? 99 : hit.depth;
+        if (hit.multiPv.length > 0 && targetFen === undefined) {
+          preCandidatesRef.current = hit.multiPv;
+        }
+        applyMoveInfo(
+          {
+            depth: hit.depth,
+            seldepth: hit.depth,
+            nodes: hit.nodes,
+            nps: 0,
+            timeMs: 1,
+            stm: hit.stm,
+            scoreCp: hit.scoreCp,
+            scoreMate: hit.scoreMate,
+            pvUci: hit.pvUci,
+            pvSan: hit.pvSan,
+            multiPv: hit.multiPv,
+            intent: 'eval',
+            source: hit.source,
+            sourceLabel: hit.label,
+          },
+          false,
+        );
+        if (hit.source === 'tablebase' || hit.depth >= 24) client.abort();
+      });
+
+      if (targetFen !== undefined) client.reset(targetFen);
       client
         .search({ movetime: movetimeMs, variant: 'v3', multiPv: 3, intent: 'eval' }, (info) => {
-          if (token !== tokenRef.current) return;
+          if (token !== tokenRef.current || instantDepth >= 24) return;
           if (info.multiPv && info.multiPv.length > 0 && targetFen === undefined) {
             preCandidatesRef.current = info.multiPv;
           }
-          applyMoveInfo(info, true);
+          applyMoveInfo({ ...info, source: 'wasm', sourceLabel: undefined }, true);
         })
         .then((result) => {
           if (token !== tokenRef.current) return;
-          if (result.multiPv && result.multiPv.length > 0 && targetFen === undefined) {
-            preCandidatesRef.current = result.multiPv;
+          if (!result.cancelled && result.depth >= instantDepth) {
+            if (result.multiPv && result.multiPv.length > 0 && targetFen === undefined) {
+              preCandidatesRef.current = result.multiPv;
+            }
+            applyMoveInfo({ ...result, source: 'wasm', sourceLabel: undefined }, false);
           }
-          applyMoveInfo(result, false);
           if (targetFen !== undefined && engineRef.current) {
             client.reset(engineRef.current.fen());
           }
+        })
+        .catch(() => {
+          if (token === tokenRef.current) setEngineInfo((prev) => ({ ...prev, thinking: false }));
         });
     },
     [applyMoveInfo, ensureInit],
@@ -618,26 +658,94 @@ export function useChessGame() {
 
     setThinkingSide(stm);
     const started = performance.now();
-    client
-      .search({ ...LEVEL_LIMITS[engineLevel], multiPv: 3 }, (info) => {
-        if (token !== tokenRef.current) return;
-        if (info.intent !== 'eval') applyMoveInfo(info, true);
-      })
-      .then((result) => {
-        if (token !== tokenRef.current) return;
-        applyMoveInfo(result, false);
-        const minDelay =
-          engineLevel === 'full' || engineLevel === 'v2' || engineLevel === 'v3' ? 0 : 320;
-        const wait = Math.max(0, minDelay - (performance.now() - started));
-        window.setTimeout(() => {
+
+    const playBotFallback = () => {
+      if (token !== tokenRef.current) return;
+      setThinkingSide(null);
+      setEngineInfo((prev) => ({ ...prev, thinking: false }));
+      const eng = engineRef.current;
+      if (!eng || eng.gameEnd() !== null) return;
+      const moves = eng.legalMoves();
+      if (moves.length > 0) applyMoveInternal(moves[0]);
+    };
+
+    const runBotSearch = () => {
+      const limits = LEVEL_LIMITS[engineLevel!];
+      client
+        .search({ ...limits, intent: 'move' }, (info) => {
           if (token !== tokenRef.current) return;
-          setThinkingSide(null);
-          if (result.uci) {
-            const move = engineRef.current!.uciToMove(result.uci);
-            if (move !== null) applyMoveInternal(move, result);
+          setEngineInfo((prev) => ({
+            ...prev,
+            thinking: true,
+            depth: info.depth,
+            seldepth: info.seldepth,
+            nodes: info.nodes,
+            nps: info.nps,
+            timeMs: info.timeMs,
+            source: 'wasm',
+            sourceLabel: undefined,
+          }));
+        })
+        .then((result) => {
+          if (token !== tokenRef.current) return;
+          if (result.cancelled || !result.uci) {
+            playBotFallback();
+            return;
           }
-        }, wait);
+          applyMoveInfo({ ...result, source: 'wasm', sourceLabel: undefined }, false);
+          const minDelay =
+            engineLevel === 'full' || engineLevel === 'v2' || engineLevel === 'v3' ? 0 : 280;
+          const wait = Math.max(0, minDelay - (performance.now() - started));
+          window.setTimeout(() => {
+            if (token !== tokenRef.current) return;
+            setThinkingSide(null);
+            const move = engineRef.current?.uciToMove(result.uci) ?? null;
+            if (move !== null) applyMoveInternal(move, result);
+            else playBotFallback();
+          }, wait);
+        })
+        .catch(() => {
+          playBotFallback();
+        });
+    };
+
+    if (engineLevel === 'v3' && isTablebasePosition(engine.fen())) {
+      void probeTablebase(engine.fen()).then((tb) => {
+        if (token !== tokenRef.current) return;
+        const tbUci = tb?.pvUci[0];
+        if (tb && tbUci) {
+          const move = engineRef.current?.uciToMove(tbUci) ?? null;
+          if (move !== null) {
+            const tbInfo: EngineInfoEvent = {
+              depth: tb.depth,
+              seldepth: tb.depth,
+              nodes: 0,
+              nps: 0,
+              timeMs: 1,
+              stm: tb.stm,
+              scoreCp: tb.scoreCp,
+              scoreMate: tb.scoreMate,
+              pvUci: tb.pvUci,
+              pvSan: tb.pvSan,
+              multiPv: tb.multiPv,
+              intent: 'move',
+              source: 'tablebase',
+              sourceLabel: tb.label,
+            };
+            applyMoveInfo(tbInfo, false);
+            window.setTimeout(() => {
+              if (token !== tokenRef.current) return;
+              setThinkingSide(null);
+              applyMoveInternal(move, tbInfo);
+            }, 160);
+            return;
+          }
+        }
+        runBotSearch();
       });
+    } else {
+      runBotSearch();
+    }
   };
 
   // --- public game actions -------------------------------------------------
@@ -1074,6 +1182,7 @@ export function useChessGame() {
       }
       if (m === 'analysis') {
         tokenRef.current++;
+        clientRef.current?.abort();
         setMode('analysis');
         setEveRunning(false);
         setThinkingSide(null);
@@ -1121,6 +1230,7 @@ export function useChessGame() {
     if (running) scheduleNext();
     else {
       tokenRef.current++;
+      clientRef.current?.abort();
       setThinkingSide(null);
     }
   }, [scheduleNext]);
@@ -1263,10 +1373,15 @@ export function useChessGame() {
       for (let j = 0; j < fens.length; j++) {
         if (token !== tokenRef.current) return;
         client.reset(fens[j]);
-        const res = await client.search(
-          { movetime: REVIEW_MOVETIME_MS, variant: 'v3', multiPv: 3, intent: 'eval' },
-          () => {},
-        );
+        let res: EngineBestMove;
+        try {
+          res = await client.search(
+            { movetime: REVIEW_MOVETIME_MS, variant: 'v3', multiPv: 3, intent: 'eval' },
+            () => {},
+          );
+        } catch {
+          return;
+        }
         if (token !== tokenRef.current) return;
         results.push(res);
         setEngineReview({ done: j + 1, total: fens.length });

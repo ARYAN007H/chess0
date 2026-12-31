@@ -3,89 +3,80 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 /* ---------------------------------------------------------------------------
-   Chess0 design tokens — one flat system, two deliberate themes.
-   Raw vars flip on .dark; @theme inline maps them to Tailwind utilities
-   (bg-surface, text-ink-2, border-line, text-accent-text, shadow-card, …).
-   No gradients, no blur/glass: surfaces are solid and boundaries are lines.
+   Chess0 Precision Studio tokens — Archival Paper (light) & Obsidian Studio (dark).
+   Flat architectural surfaces, hairline 1px boundaries, Precision Amber accent.
 --------------------------------------------------------------------------- */
 
 :root {
-  /* Surfaces */
-  --bg: #f2f0ea; /* page background */
-  --surface: #ffffff; /* dock, cards, form fields */
-  --sunken: #f0eee7; /* inset panels, footer, stat strips */
-  --raised: #ffffff; /* buttons sitting on sunken surfaces */
-  --raised-hover: #ebe9e2;
+  --bg: #f5f4f0;
+  --surface: #ffffff;
+  --sunken: #eeece6;
+  --raised: #ffffff;
+  --raised-hover: #e7e4dc;
 
-  /* Chrome — light theme uses a quiet warm sidebar */
-  --chrome: #e9e6de;
-  --chrome-raised: #ddd9cf;
-  --chrome-raised-hover: #d1ccc0;
-  --chrome-ink: #2a2824;
-  --chrome-ink-3: #6f6a61;
-  --chrome-accent: #4e7a2a;
-  --chrome-line: rgb(28 25 18 / 0.12);
+  --chrome: #eceae3;
+  --chrome-raised: #e1ded6;
+  --chrome-raised-hover: #d5d1c7;
+  --chrome-ink: #17191d;
+  --chrome-ink-3: #636973;
+  --chrome-accent: #b86c10;
+  --chrome-line: rgb(18 20 24 / 0.1);
 
-  /* Lines */
-  --line: rgb(28 25 18 / 0.09);
-  --line-strong: rgb(28 25 18 / 0.16);
+  --line: rgb(18 20 24 / 0.09);
+  --line-strong: rgb(18 20 24 / 0.16);
 
-  /* Ink */
-  --ink: #26241f;
-  --ink-2: #57534a;
-  --ink-3: #7a746b;
+  --ink: #121417;
+  --ink-2: #4a505a;
+  --ink-3: #6f7682;
 
-  /* Championship green */
-  --accent: #81b64c;
-  --accent-hover: #75a941;
-  --accent-deep: #537a28; /* 3-D button edge */
-  --accent-text: #4e7a2a; /* green text on light surfaces */
-  --accent-tint: rgb(129 182 76 / 0.12);
+  --accent: #c97a16;
+  --accent-hover: #b46a0f;
+  --accent-deep: #8c5008;
+  --accent-text: #a8610c;
+  --accent-tint: rgb(201 122 22 / 0.12);
   --on-accent: #ffffff;
 
-  /* Segmented-control track */
-  --seg: rgb(28 25 18 / 0.07);
+  --seg: rgb(18 20 24 / 0.06);
 
-  /* Elevation */
-  --elev-card: 0 1px 2px rgb(28 25 18 / 0.06);
+  --elev-card: 0 1px 2px rgb(18 20 24 / 0.05);
   --elev-board:
-    0 2px 6px rgb(28 25 18 / 0.14), 0 12px 32px rgb(28 25 18 / 0.18);
+    0 2px 6px rgb(18 20 24 / 0.12), 0 14px 36px rgb(18 20 24 / 0.14);
 }
 
 .dark {
-  --bg: #262420;
-  --surface: #2e2c28;
-  --sunken: #201e1b;
-  --raised: #3a3833;
-  --raised-hover: #45433e;
+  --bg: #0b0d10;
+  --surface: #12151a;
+  --sunken: #0e1116;
+  --raised: #191d25;
+  --raised-hover: #212732;
 
-  --chrome: #1b1a18;
-  --chrome-raised: #2b2926;
-  --chrome-raised-hover: #343231;
-  --chrome-ink: #d8d5cf;
-  --chrome-ink-3: #8b8984;
-  --chrome-accent: #9ccf68;
-  --chrome-line: rgb(244 242 234 / 0.09);
+  --chrome: #080a0d;
+  --chrome-raised: #151921;
+  --chrome-raised-hover: #1e2430;
+  --chrome-ink: #e4e7ec;
+  --chrome-ink-3: #7d8696;
+  --chrome-accent: #e59a38;
+  --chrome-line: rgb(228 231 236 / 0.08);
 
-  --line: rgb(244 242 234 / 0.09);
-  --line-strong: rgb(244 242 234 / 0.17);
+  --line: rgb(228 231 236 / 0.08);
+  --line-strong: rgb(228 231 236 / 0.15);
 
-  --ink: #f2f0ea;
-  --ink-2: #c9c6bf;
-  --ink-3: #9d9b95;
+  --ink: #f1f3f5;
+  --ink-2: #b4bcc8;
+  --ink-3: #7c8594;
 
-  --accent: #81b64c;
-  --accent-hover: #8ec356;
-  --accent-deep: #3f5c1e;
-  --accent-text: #a5d168;
-  --accent-tint: rgb(129 182 76 / 0.16);
-  --on-accent: #ffffff;
+  --accent: #e59a38;
+  --accent-hover: #eea94c;
+  --accent-deep: #9c6114;
+  --accent-text: #f0ae54;
+  --accent-tint: rgb(229 154 56 / 0.14);
+  --on-accent: #0b0d10;
 
-  --seg: rgb(0 0 0 / 0.28);
+  --seg: rgb(255 255 255 / 0.05);
 
-  --elev-card: 0 1px 2px rgb(0 0 0 / 0.28);
+  --elev-card: 0 1px 2px rgb(0 0 0 / 0.32);
   --elev-board:
-    0 2px 8px rgb(0 0 0 / 0.35), 0 16px 44px rgb(0 0 0 / 0.45);
+    0 2px 8px rgb(0 0 0 / 0.42), 0 18px 48px rgb(0 0 0 / 0.52);
 }
 
 @theme inline {
@@ -111,7 +102,6 @@
   --color-accent-text: var(--accent-text);
   --color-on-accent: var(--on-accent);
 
-  /* Type scale: 10 / 12 / 14 / 16 — no half-pixel sizes */
   --text-2xs: 0.625rem;
   --text-2xs--line-height: 1.45;
 
@@ -138,7 +128,6 @@ body {
   font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
 }
 
-/* Visible keyboard focus everywhere (quality floor) */
 @layer base {
   :where(button, [role='button']):focus-visible {
     outline: 2px solid var(--accent);
@@ -146,35 +135,30 @@ body {
   }
 }
 
-/* Reusable primitives — utilities always win over these (cascade layers) */
 @layer components {
-  /* Inset panel: cards inside the dock */
   .panel-sunken {
     background: var(--sunken);
     border: 1px solid var(--line);
-    border-radius: 12px;
+    border-radius: 10px;
   }
 
-  /* Raised panel: cards sitting on the page/dock surface */
   .panel {
     background: var(--surface);
     border: 1px solid var(--line);
-    border-radius: 12px;
+    border-radius: 10px;
   }
 
-  /* Uppercase section micro-label */
   .micro-label {
     font-size: 10px;
     font-weight: 700;
-    letter-spacing: 0.08em;
+    letter-spacing: 0.1em;
     text-transform: uppercase;
     color: var(--ink-3);
   }
 
-  /* Text inputs, search fields and selects */
   .field {
     width: 100%;
-    border-radius: 8px;
+    border-radius: 7px;
     border: 1px solid var(--line-strong);
     background: var(--surface);
     color: var(--ink);
@@ -195,21 +179,19 @@ body {
     font-weight: 700;
   }
 
-  /* Segmented control: track + buttons (layout cols stay in JSX) */
   .seg {
     padding: 3px;
-    border-radius: 10px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
     background: var(--seg);
   }
   .seg-btn {
-    border-radius: 7px;
+    border-radius: 6px;
     padding: 6px 8px;
     font-size: 12px;
-    font-weight: 800;
+    font-weight: 700;
     color: var(--ink-2);
-    transition:
-      background 0.15s,
-      color 0.15s;
+    transition: background 0.15s, color 0.15s;
   }
   .seg-btn:hover {
     color: var(--ink);
@@ -220,42 +202,34 @@ body {
     box-shadow: var(--elev-card);
   }
 
-  /* Primary CTA with the championship-green 3-D edge */
+  /* Flat Precision Studio CTA (no chunky 3-D edge) */
   .btn-primary {
-    border-radius: 8px;
+    border-radius: 7px;
+    border: 1px solid transparent;
     background: var(--accent);
     color: var(--on-accent);
     font-weight: 800;
-    box-shadow: 0 2px 0 0 var(--accent-deep);
-    transition:
-      background 0.15s,
-      transform 0.1s,
-      box-shadow 0.1s;
+    letter-spacing: 0.01em;
+    transition: background 0.15s, transform 0.1s;
   }
   .btn-primary:hover {
     background: var(--accent-hover);
   }
   .btn-primary:active {
-    transform: translateY(1px);
-    box-shadow: 0 1px 0 0 var(--accent-deep);
+    transform: translateY(0.5px);
   }
   .btn-primary:disabled {
     opacity: 0.45;
-    box-shadow: none;
     cursor: not-allowed;
   }
 
-  /* Neutral quiet button */
   .btn-quiet {
-    border-radius: 8px;
+    border-radius: 7px;
     border: 1px solid var(--line-strong);
     background: var(--raised);
     color: var(--ink-2);
     font-weight: 700;
-    transition:
-      background 0.15s,
-      color 0.15s,
-      border-color 0.15s;
+    transition: background 0.15s, color 0.15s, border-color 0.15s;
   }
   .btn-quiet:hover {
     color: var(--ink);
@@ -268,60 +242,29 @@ body {
 }
 
 @keyframes pop-in {
-  from {
-    opacity: 0;
-    transform: scale(0.96) translateY(4px);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
+  from { opacity: 0; transform: scale(0.97) translateY(3px); }
+  to { opacity: 1; transform: none; }
 }
-.animate-pop {
-  animation: pop-in 0.16s cubic-bezier(0.22, 1, 0.36, 1) both;
-}
+.animate-pop { animation: pop-in 0.16s cubic-bezier(0.22, 1, 0.36, 1) both; }
 
 @keyframes fade-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
-.animate-fade {
-  animation: fade-in 0.15s ease-out both;
-}
+.animate-fade { animation: fade-in 0.15s ease-out both; }
 
 @keyframes thinking-pulse {
-  0%,
-  100% {
-    opacity: 0.35;
-  }
-  50% {
-    opacity: 1;
-  }
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
 }
-.animate-thinking {
-  animation: thinking-pulse 1.1s ease-in-out infinite;
-}
+.animate-thinking { animation: thinking-pulse 1.1s ease-in-out infinite; }
 
 @keyframes dot-pulse {
-  0%,
-  100% {
-    opacity: 0.35;
-    transform: scale(0.85);
-  }
-  50% {
-    opacity: 1;
-    transform: scale(1);
-  }
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1); }
 }
-.animate-dot {
-  animation: dot-pulse 1.4s ease-in-out infinite;
-}
+.animate-dot { animation: dot-pulse 1.4s ease-in-out infinite; }
 
-/* Theme switch circular reveal: the page handles the clip-path animation. */
 ::view-transition-old(root),
 ::view-transition-new(root) {
   animation: none;
@@ -329,28 +272,13 @@ body {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .animate-pop,
-  .animate-fade,
-  .animate-thinking,
-  .animate-dot {
-    animation: none;
-  }
-  ::view-transition-old(root),
-  ::view-transition-new(root) {
-    animation: none !important;
-  }
+  .animate-pop, .animate-fade, .animate-thinking, .animate-dot { animation: none; }
+  ::view-transition-old(root), ::view-transition-new(root) { animation: none !important; }
 }
 
-/* Thin scrollbars for workbench panels */
 .scroll-thin {
   scrollbar-width: thin;
-  scrollbar-color: rgb(148 163 184 / 0.35) transparent;
+  scrollbar-color: rgb(148 163 184 / 0.3) transparent;
 }
-.scroll-thin::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
-}
-.scroll-thin::-webkit-scrollbar-thumb {
-  background: rgb(148 163 184 / 0.35);
-  border-radius: 9999px;
-}
+.scroll-thin::-webkit-scrollbar { width: 5px; height: 5px; }
+.scroll-thin::-webkit-scrollbar-thumb { background: rgb(148 163 184 / 0.3); border-radius: 9999px; }

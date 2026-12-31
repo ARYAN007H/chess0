@@ -168,6 +168,8 @@ export class RustWasmEngine {
   private activeOnInfo: ((info: SearchInfo) => void) | null = null;
   private streamLines: MultiPvLine[] = [];
   private lastSyncKey: string | null = null;
+  private stopFlag: Int32Array | null = null;
+  private activeGen = 0;
 
   private constructor(ex: WasmExports, backend: EngineBackend) {
     this.ex = ex;
@@ -175,7 +177,7 @@ export class RustWasmEngine {
   }
 
   /** Load SIMD128 wasm when supported, otherwise fall back to scalar wasm. */
-  static async load(baseUrl = '/'): Promise<RustWasmEngine | null> {
+  static async load(baseUrl = '/', stopFlag: Int32Array | null = null): Promise<RustWasmEngine | null> {
     const prefix = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
     const candidates: Array<{ file: string; backend: EngineBackend }> = [];
     if (supportsWasmSimd128()) {
@@ -193,7 +195,7 @@ export class RustWasmEngine {
         const imports = {
           env: {
             js_now_ms: () => performance.now(),
-            js_should_stop: () => 0,
+            js_should_stop: () => (ref ? ref.shouldStopNow() : 0),
             js_on_info: (
               depth: number,
               seldepth: number,
@@ -221,6 +223,7 @@ export class RustWasmEngine {
         const ex = instance.exports as unknown as WasmExports;
         if (!ex.memory) throw new Error('missing wasm memory export');
         ref = new RustWasmEngine(ex, candidate.backend);
+        ref.stopFlag = stopFlag;
         ref.ex.wasm_init();
         if (typeof ref.ex.wasm_set_thread_id === 'function') {
           ref.ex.wasm_set_thread_id(0);
@@ -274,6 +277,17 @@ export class RustWasmEngine {
     if (typeof this.ex.wasm_set_thread_id === 'function') {
       this.ex.wasm_set_thread_id(tid >>> 0);
     }
+  }
+
+  setStopFlag(flag: Int32Array | null): void {
+    this.stopFlag = flag;
+  }
+  private shouldStopNow(): number {
+    const f = this.stopFlag;
+    if (!f) return 0;
+    if (Atomics.load(f, 0) !== 0) return 1;
+    if (this.activeGen > 0 && Atomics.load(f, 1) !== this.activeGen) return 1;
+    return 0;
   }
 
   setFen(fen: string): boolean {
@@ -376,6 +390,7 @@ export class RustWasmEngine {
     rootPos: Position,
     limits: SearchLimits,
     onInfo?: (info: SearchInfo) => void,
+    gen = 0,
   ): SearchResult {
     const root = clonePosition(rootPos);
     if (legalMoves(root).length === 0) {
@@ -408,10 +423,12 @@ export class RustWasmEngine {
     this.streamLines = [];
 
     let rawNodes: bigint | number = 0;
+    this.activeGen = gen;
     try {
       rawNodes = this.ex.wasm_search(maxDepth, movetime >>> 0, multiPv);
     } finally {
       this.activeOnInfo = null;
+      this.activeGen = 0;
     }
     const nodes = typeof rawNodes === 'bigint' ? Number(rawNodes) : rawNodes;
 

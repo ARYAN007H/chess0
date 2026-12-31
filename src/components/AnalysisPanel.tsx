@@ -206,7 +206,7 @@ export function AnalysisPanel({
               strokeWidth={1}
             />
             <polygon points={areaPoints} fill="rgba(255, 255, 255, 0.88)" />
-            <polyline fill="none" stroke="#81b64c" strokeWidth={2} points={polylinePoints} />
+            <polyline fill="none" stroke="#e59a38" strokeWidth={2} points={polylinePoints} />
             {history.length > 0 && (
               <>
                 <line

@@ -34,8 +34,8 @@ export function PlayerCard({
         <div
           className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-lg font-bold shadow-card ring-1 transition ${
             side === 'white'
-              ? 'bg-[#ebecd0] text-[#302e2b] ring-black/15'
-              : 'bg-[#1f1e1b] text-[#ebecd0] ring-white/15'
+              ? 'bg-[#eef0f3] text-[#121417] ring-black/15'
+              : 'bg-[#161a22] text-[#f1f3f5] ring-white/15'
           } ${isTurn ? 'ring-2 ring-accent' : ''}`}
         >
           {side === 'white' ? '♔' : '♚'}
@@ -106,7 +106,7 @@ export function PlayerCard({
 }
 
 /**
- * Compute Chess.com-style net material imbalance between White and Black.
+ * Compute net material imbalance between White and Black.
  * Only shows excess piece types on the side that has more of that piece,
  * avoiding 12-icon clutter in endgames and puzzles.
  */

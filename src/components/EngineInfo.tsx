@@ -4,9 +4,9 @@ import type { MultiPvLine } from '../engine/search';
 import type { EngineBackend } from '../engine/rustWasm';
 
 const BACKEND_LABELS: Record<EngineBackend, string> = {
-  'rust-wasm-simd': 'Chess0 · Rust WASM SIMD',
-  'rust-wasm-scalar': 'Chess0 · Rust WASM',
-  typescript: 'Chess0 · TypeScript',
+  'rust-wasm-simd': 'Rust WASM SIMD',
+  'rust-wasm-scalar': 'Rust WASM',
+  typescript: 'TypeScript',
 };
 
 interface EngineRuntime {
@@ -30,13 +30,9 @@ function useEngineRuntime(): EngineRuntime {
   const [runtime, setRuntime] = useState<EngineRuntime>(readEngineRuntime);
   useEffect(() => {
     const onBackend = (event: Event) => {
-      const detail = (event as CustomEvent<{ active?: boolean; backend?: EngineBackend }>)
-        .detail;
+      const detail = (event as CustomEvent<{ active?: boolean; backend?: EngineBackend }>).detail;
       if (detail) {
-        setRuntime({
-          backend: detail.backend ?? 'typescript',
-          nnue: Boolean(detail.active),
-        });
+        setRuntime({ backend: detail.backend ?? 'typescript', nnue: Boolean(detail.active) });
       } else {
         setRuntime(readEngineRuntime());
       }
@@ -74,10 +70,7 @@ function formatLineScore(
   const sign = stmSide === 'white' ? 1 : -1;
   if (line.scoreMate !== undefined) {
     const m = line.scoreMate * sign;
-    return {
-      text: `${m > 0 ? '+' : '−'}M${Math.abs(m)}`,
-      positive: m >= 0,
-    };
+    return { text: `${m > 0 ? '+' : '−'}M${Math.abs(m)}`, positive: m >= 0 };
   }
   const cp = (line.scoreCp ?? 0) * sign;
   return {
@@ -86,10 +79,10 @@ function formatLineScore(
   };
 }
 
-const RANK_ACCENTS: Record<number, { dot: string; label: string }> = {
-  1: { dot: 'bg-accent', label: 'Best Move' },
-  2: { dot: 'bg-sky-400', label: '2nd Choice' },
-  3: { dot: 'bg-amber-400', label: '3rd Idea' },
+const RANK_ACCENTS: Record<number, { rail: string; dot: string; label: string }> = {
+  1: { rail: '#e59a38', dot: 'bg-accent', label: 'Primary' },
+  2: { rail: '#38bdf8', dot: 'bg-sky-400', label: 'Alt #2' },
+  3: { rail: '#a78bfa', dot: 'bg-violet-400', label: 'Alt #3' },
 };
 
 export function EngineInfo({
@@ -126,16 +119,15 @@ export function EngineInfo({
 
   return (
     <div className="panel-sunken space-y-2.5 p-3">
-      {/* Header & telemetry bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2">
-        <div>
+      <div className="flex flex-wrap items-start justify-between gap-2 border-b border-line pb-2">
+        <div className="min-w-0">
           <div className="flex items-center gap-2">
-            <h3 className="text-2xs font-extrabold tracking-wider text-ink uppercase">
-              {isLearnMode ? 'Candidate Lines (3-PV)' : 'Engine · 3-Line Multi-PV'}
+            <h3 className="font-mono text-2xs font-extrabold tracking-widest text-ink uppercase">
+              {isLearnMode ? 'Candidate Lines · 3-PV' : 'Engine · 3-Line Multi-PV'}
             </h3>
             {(thinkingSide !== null || info.thinking) && (
               <span className="animate-thinking font-mono text-2xs font-bold text-accent-text">
-                calculating…
+                searching…
               </span>
             )}
           </div>
@@ -145,47 +137,51 @@ export function EngineInfo({
             {info.nodes > 0 ? `${fmtCount(info.nodes)} nodes` : 'ready'}
             {info.nps > 0 ? ` · ${fmtCount(info.nps)} n/s` : ''}
           </p>
-          <div className="mt-1 flex flex-wrap items-center gap-1.5">
-            <span className="rounded border border-line bg-sunken px-1.5 py-0.5 font-mono text-2xs font-bold text-ink-2">
+          <div className="mt-1.5 flex flex-wrap items-center gap-1">
+            <span className="rounded-[4px] border border-line bg-surface px-1.5 py-0.5 font-mono text-2xs font-bold text-ink-2">
               {BACKEND_LABELS[runtime.backend]}
             </span>
             <span
-              className={`rounded border px-1.5 py-0.5 font-mono text-2xs font-bold ${
+              className={`rounded-[4px] border px-1.5 py-0.5 font-mono text-2xs font-bold ${
                 runtime.nnue
                   ? 'border-accent/40 bg-accent/15 text-accent-text'
-                  : 'border-line bg-sunken text-ink-3'
+                  : 'border-line bg-surface text-ink-3'
               }`}
             >
               NNUE {runtime.nnue ? 'On' : 'Off'}
             </span>
+            {info.sourceLabel && (
+              <span className="rounded-[4px] border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 font-mono text-2xs font-bold text-sky-600 dark:text-sky-400">
+                {info.sourceLabel}
+              </span>
+            )}
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5">
           <button
             type="button"
             onClick={() => onToggleArrows(!showMultiPvArrows)}
             title="Toggle 3-line candidate arrows on the board"
-            className={`rounded-md px-2 py-1 text-2xs font-bold transition ${
+            className={`rounded-[5px] px-2 py-1 font-mono text-2xs font-bold transition ${
               showMultiPvArrows
-                ? 'bg-accent/15 text-accent-text ring-1 ring-accent/40'
+                ? 'border border-accent/50 bg-accent/15 text-accent-text'
                 : 'border border-line bg-raised text-ink-2'
             }`}
           >
-            {showMultiPvArrows ? 'Arrows On' : 'Arrows Off'}
+            {showMultiPvArrows ? 'Arrows' : 'No Arrows'}
           </button>
           <button
             type="button"
             onClick={onAnalyzeDeeper}
             title="Run deep 3-line search on this position"
-            className="rounded-md border border-line bg-raised px-2 py-1 text-2xs font-bold text-ink-2 transition hover:bg-accent hover:text-on-accent"
+            className="rounded-[5px] border border-line bg-raised px-2 py-1 font-mono text-2xs font-bold text-ink-2 transition hover:border-accent hover:text-ink"
           >
             Deep Scan
           </button>
         </div>
       </div>
 
-      {/* 3 candidate lines comparison */}
       <div className="space-y-1.5">
         {[1, 2, 3].map((rank) => {
           const line = lines.find((l) => l.rank === rank);
@@ -195,10 +191,10 @@ export function EngineInfo({
             return (
               <div
                 key={rank}
-                className="flex items-center justify-between rounded-lg border border-dashed border-line px-2.5 py-2 text-xs text-ink-3"
+                className="flex items-center justify-between rounded-md border border-dashed border-line px-2.5 py-2 text-xs text-ink-3"
               >
-                <span className="font-mono text-2xs">Line #{rank}</span>
-                <span className="text-2xs">Evaluating candidate line…</span>
+                <span className="font-mono text-2xs">PV #{rank}</span>
+                <span className="font-mono text-2xs">Evaluating…</span>
               </div>
             );
           }
@@ -209,20 +205,19 @@ export function EngineInfo({
           return (
             <div
               key={rank}
-              className={`group rounded-lg border px-2.5 py-2 transition ${
-                isBest
-                  ? 'border-accent/50 bg-accent/10'
-                  : 'border-line bg-surface'
+              className={`rounded-md border px-2.5 py-2 transition ${
+                isBest ? 'border-accent/40 bg-accent/[0.08]' : 'border-line bg-surface'
               }`}
+              style={{ borderLeftWidth: '2.5px', borderLeftColor: accent.rail }}
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2">
-                  <span className={`h-2 w-2 shrink-0 rounded-full ${accent.dot}`} />
+                  <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${accent.dot}`} />
                   {line.san && (
                     <span className="font-mono text-xs font-black text-ink">{line.san}</span>
                   )}
                   <span
-                    className={`rounded px-1.5 py-0.5 font-mono text-2xs font-bold tabular-nums ${
+                    className={`rounded-[3px] px-1.5 py-0.5 font-mono text-2xs font-bold tabular-nums ${
                       score.positive
                         ? 'border border-line bg-sunken text-ink'
                         : 'bg-ink text-bg'
@@ -230,14 +225,16 @@ export function EngineInfo({
                   >
                     {score.text}
                   </span>
-                  <span className="truncate text-2xs font-bold text-ink-3">{accent.label}</span>
+                  <span className="truncate font-mono text-2xs font-semibold text-ink-3">
+                    {accent.label}
+                  </span>
                 </div>
 
                 {canPlayMove && line.uci && (
                   <button
                     type="button"
                     onClick={() => onPlayUciMove(line.uci)}
-                    className="btn-primary shrink-0 px-2.5 py-1 text-2xs"
+                    className="btn-primary shrink-0 px-2 py-0.5 font-mono text-2xs"
                   >
                     Play {line.san}
                   </button>
@@ -249,7 +246,7 @@ export function EngineInfo({
               )}
 
               <div className="mt-1 truncate font-mono text-2xs text-ink-3">
-                Line: {line.pvSan.slice(0, 8).join(' ')}
+                {line.pvSan.slice(0, 8).join(' ')}
               </div>
             </div>
           );

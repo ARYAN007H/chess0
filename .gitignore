@@ -14,3 +14,4 @@ __pycache__/
 
 # rust/wasm build artifacts
 wasm/**/target/
+.wrangler/

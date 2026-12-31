@@ -59,15 +59,15 @@ export const CLASSIFICATION_META: Record<MoveClassification, ClassificationMeta>
   best: {
     label: 'Best',
     symbol: '★',
-    colorClass: 'text-emerald-600 dark:text-emerald-400',
-    badgeBg: '#81b64c',
+    colorClass: 'text-amber-600 dark:text-amber-400',
+    badgeBg: '#e59a38',
     description: 'Matches the top engine Multi-PV recommendation.',
   },
   excellent: {
     label: 'Excellent',
     symbol: '✓',
-    colorClass: 'text-lime-600 dark:text-lime-400',
-    badgeBg: '#96bc4b',
+    colorClass: 'text-teal-600 dark:text-teal-400',
+    badgeBg: '#2dd4bf',
     description: 'Maintains virtually full winning probability.',
   },
   good: {

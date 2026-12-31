@@ -96,15 +96,15 @@ export function MatchArenaPanel(props: MatchArenaPanelProps) {
               <button
                 type="button"
                 onClick={() => props.onSetBotPlayStyle('learn')}
-                className={`rounded-lg border p-2.5 text-left transition ${
+                className={`min-w-0 rounded-lg border p-2.5 text-left transition ${
                   props.botPlayStyle === 'learn'
                     ? 'border-accent bg-accent/15 text-ink'
                     : 'border-line bg-surface text-ink-2 hover:border-line-strong'
                 }`}
               >
-                <div className="flex items-center justify-between text-xs font-black">
-                  <span>Coach Assisted</span>
-                  <span className="rounded bg-accent/20 px-1.5 py-0.5 text-2xs font-extrabold text-accent-text">
+                <div className="flex items-center justify-between gap-1 text-xs font-black">
+                  <span className="min-w-0 truncate">Coach Assisted</span>
+                  <span className="shrink-0 rounded bg-accent/20 px-1.5 py-0.5 text-2xs font-extrabold text-accent-text">
                     LEARN
                   </span>
                 </div>
@@ -116,15 +116,15 @@ export function MatchArenaPanel(props: MatchArenaPanelProps) {
               <button
                 type="button"
                 onClick={() => props.onSetBotPlayStyle('comp')}
-                className={`rounded-lg border p-2.5 text-left transition ${
+                className={`min-w-0 rounded-lg border p-2.5 text-left transition ${
                   props.botPlayStyle === 'comp'
-                    ? 'border-amber-500 bg-amber-500/15 text-ink'
+                    ? 'border-sky-500 bg-sky-500/10 text-ink'
                     : 'border-line bg-surface text-ink-2 hover:border-line-strong'
                 }`}
               >
-                <div className="flex items-center justify-between text-xs font-black">
-                  <span>Competitive</span>
-                  <span className="font-mono text-2xs font-extrabold tabular-nums text-amber-600 dark:text-amber-400">
+                <div className="flex items-center justify-between gap-1 text-xs font-black">
+                  <span className="min-w-0 truncate">Competitive</span>
+                  <span className="shrink-0 font-mono text-2xs font-extrabold tabular-nums text-sky-600 dark:text-sky-400">
                     {props.compElo}
                   </span>
                 </div>
@@ -135,7 +135,7 @@ export function MatchArenaPanel(props: MatchArenaPanelProps) {
             </div>
 
             {/* Bot strength & color row */}
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_auto]">
+            <div className="space-y-2">
               <select
                 aria-label="Bot difficulty level"
                 value={currentBotLevel}
@@ -149,20 +149,20 @@ export function MatchArenaPanel(props: MatchArenaPanelProps) {
                 ))}
               </select>
 
-              <div className="flex items-center gap-1.5">
+              <div className="grid grid-cols-3 gap-1.5">
                 {(['white', 'random', 'black'] as const).map((s) => (
                   <button
                     key={s}
                     type="button"
                     aria-label={s === 'random' ? 'Play random side' : `Play as ${s}`}
                     onClick={() => props.onChooseSide(s)}
-                    className={`rounded-lg border px-2.5 py-1.5 text-xs font-bold capitalize transition ${
+                    className={`rounded-lg border px-2 py-1.5 text-xs font-bold capitalize transition ${
                       props.playerSide === s
                         ? 'border-accent bg-accent/20 text-accent-text'
                         : 'border-line-strong bg-surface text-ink-2 hover:border-ink-3'
                     }`}
                   >
-                    {s === 'random' ? '🎲' : s}
+                    {s === 'random' ? 'Random' : s}
                   </button>
                 ))}
               </div>

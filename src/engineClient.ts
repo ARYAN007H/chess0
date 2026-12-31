@@ -1,7 +1,6 @@
 /**
- * Main-thread wrapper around the engine Web Worker: promise-based search
- * requests with streaming info callbacks, all requests tagged with an id so
- * stale results can be discarded.
+ * Main-thread wrapper around an engine Web Worker.
+ * Guarantees every `search()` promise ALWAYS settles so callers never hang.
  */
 
 import type { MultiPvLine } from './engine/search';
@@ -14,6 +13,8 @@ export interface EngineScore {
 
 export interface EngineInfoEvent extends EngineScore {
   intent?: 'move' | 'eval';
+  source?: 'wasm' | 'cloud' | 'tablebase';
+  sourceLabel?: string;
   depth: number;
   seldepth: number;
   nodes: number;
@@ -28,38 +29,50 @@ export interface EngineInfoEvent extends EngineScore {
 
 export interface EngineBestMove extends EngineInfoEvent {
   uci: string;
+  cancelled?: boolean;
 }
 
 export interface SearchOptions {
   depth?: number;
   movetime?: number;
-  /** 'v2' or 'v3' selects the stronger search/eval stack in the worker. */
   variant?: 'v1' | 'v2' | 'v3';
   multiPv?: number;
   intent?: 'move' | 'eval';
+  gen?: number;
 }
 
 type InfoHandler = (info: EngineInfoEvent) => void;
 
+interface PendingEntry {
+  resolve: (r: EngineBestMove) => void;
+  reject: (err: Error) => void;
+  onInfo?: InfoHandler;
+  timer: number;
+}
+
 export class EngineClient {
   private worker: Worker;
   private nextId = 1;
-  private pending = new Map<number, { resolve: (r: EngineBestMove) => void; onInfo?: InfoHandler }>();
+  private pending = new Map<number, PendingEntry>();
   private readyPromise: Promise<void>;
   private readyResolve!: () => void;
-  /** Resolves true when the worker's NNUE net is active (false = hand eval). */
   readonly nnuePromise: Promise<boolean>;
   private nnueResolve!: (active: boolean) => void;
 
-  constructor(threadId = 0) {
+  constructor(threadId = 0, stopBuffer?: SharedArrayBuffer | null) {
     this.worker = new Worker(new URL('./engine/worker.ts', import.meta.url), { type: 'module' });
+    if (stopBuffer) {
+      this.worker.postMessage({ type: 'setStopBuffer', buffer: stopBuffer });
+    }
     this.worker.postMessage({ type: 'setThread', threadId });
+
     this.readyPromise = new Promise((resolve) => {
       this.readyResolve = resolve;
     });
     this.nnuePromise = new Promise((resolve) => {
       this.nnueResolve = resolve;
     });
+
     this.worker.onmessage = (e: MessageEvent) => {
       const msg = e.data;
       switch (msg.type) {
@@ -70,39 +83,55 @@ export class EngineClient {
           const active = Boolean(msg.active);
           const backend: EngineBackend = (msg.backend as EngineBackend | undefined) ?? 'typescript';
           this.nnueResolve(active);
-          // Test/observability hooks: the worker realm is unreachable from the page.
-          const hooks = window as unknown as {
-            __chess0Nnue?: boolean;
-            __chess0Backend?: EngineBackend;
-          };
+          const hooks = window as unknown as { __chess0Nnue?: boolean; __chess0Backend?: EngineBackend };
           hooks.__chess0Nnue = active;
           hooks.__chess0Backend = backend;
-          window.dispatchEvent(
-            new CustomEvent('chess0:backend', { detail: { active, backend } }),
-          );
-          console.info(
-            `[chess0] NNUE ${active ? 'active' : 'unavailable — hand eval'} · backend: ${backend}`,
-          );
+          window.dispatchEvent(new CustomEvent('chess0:backend', { detail: { active, backend } }));
           break;
         }
         case 'moved':
-        case 'error':
-          if (msg.type === 'error') console.error('[chess0 worker]', msg.message);
           break;
+        case 'error': {
+          console.error('[chess0 worker]', msg.message);
+          if (typeof msg.id === 'number') {
+            const entry = this.pending.get(msg.id);
+            if (entry) {
+              window.clearTimeout(entry.timer);
+              this.pending.delete(msg.id);
+              entry.reject(new Error(String(msg.message ?? 'worker error')));
+            }
+          }
+          break;
+        }
         case 'info': {
-          const entry = this.pending.get(msg.id);
-          entry?.onInfo?.(msg);
+          this.pending.get(msg.id)?.onInfo?.(msg);
           break;
         }
         case 'bestmove': {
           const entry = this.pending.get(msg.id);
-          this.pending.delete(msg.id);
-          entry?.resolve(msg);
+          if (entry) {
+            window.clearTimeout(entry.timer);
+            this.pending.delete(msg.id);
+            entry.resolve(msg);
+          }
           break;
         }
       }
     };
-    this.worker.onerror = (err) => console.error('[chess0 worker]', err.message ?? err);
+
+    this.worker.onerror = (err) => {
+      const message = err.message || 'worker crashed';
+      console.error('[chess0 worker]', message);
+      this.rejectAll(new Error(message));
+    };
+  }
+
+  private rejectAll(err: Error): void {
+    for (const [id, entry] of this.pending) {
+      window.clearTimeout(entry.timer);
+      entry.reject(err);
+      this.pending.delete(id);
+    }
   }
 
   waitReady(): Promise<void> {
@@ -111,8 +140,18 @@ export class EngineClient {
 
   search(options: SearchOptions, onInfo?: InfoHandler): Promise<EngineBestMove> {
     const id = this.nextId++;
-    return new Promise((resolve) => {
-      this.pending.set(id, { resolve, onInfo });
+    const timeoutMs = options.movetime !== undefined ? Math.max(5000, options.movetime + 5000) : 25000;
+
+    return new Promise((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        const entry = this.pending.get(id);
+        if (entry) {
+          this.pending.delete(id);
+          entry.reject(new Error(`search #${id} timed out after ${timeoutMs}ms`));
+        }
+      }, timeoutMs);
+
+      this.pending.set(id, { resolve, reject, onInfo, timer });
       this.worker.postMessage({ type: 'search', id, ...options });
     });
   }
@@ -130,6 +169,7 @@ export class EngineClient {
   }
 
   terminate(): void {
+    this.rejectAll(new Error('worker terminated'));
     this.worker.terminate();
   }
 }

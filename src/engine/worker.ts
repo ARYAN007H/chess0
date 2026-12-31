@@ -1,12 +1,9 @@
 /**
  * Web worker entry: owns the searching Position and answers requests from
- * the UI. One search at a time; results carry the request `id` so the UI can
- * discard stale ones after takebacks or resets.
- *
- * v3 searches run on the Rust WASM engine (SIMD128 when available, scalar
- * fallback). v1/v2 and any environment without WASM use the TypeScript engine.
- * The TypeScript Engine remains the source of truth for FEN/legal moves/game
- * state, while the Rust board is synced lazily from baseFen + played UCI moves.
+ * the UI. Supports SharedArrayBuffer instant-abort (`stopFlag` [stop, gen])
+ * so stale queued or running WASM searches exit in <1 ms, and guarantees
+ * every `search` request ALWAYS posts either `bestmove` or `error` with `id`
+ * so main-thread promises can never deadlock.
  */
 
 import { Engine } from './engine';
@@ -16,6 +13,7 @@ import { evalNnueWhitePov, loadNnueWeights } from './nnue';
 import { setEvalOverride, clearEvalCaches } from './evalV3';
 import { RustWasmEngine } from './rustWasm';
 import type { EngineBackend } from './rustWasm';
+import { loadCachedNnueBytes } from './cloudCache';
 
 const engine = new Engine();
 const ctx = self as unknown as Worker;
@@ -25,10 +23,13 @@ let rust: RustWasmEngine | null = null;
 let backend: EngineBackend = 'typescript';
 let baseFen = engine.fen();
 let historyUcis: string[] = [];
+let workerThreadId = 0;
+let stopFlag: Int32Array | null = null;
 
 export interface WorkerRequest {
-  type: 'reset' | 'move' | 'undo' | 'search' | 'setThread';
+  type: 'reset' | 'move' | 'undo' | 'search' | 'setThread' | 'setStopBuffer';
   id?: number;
+  gen?: number;
   fen?: string;
   uci?: string;
   plies?: number;
@@ -38,56 +39,52 @@ export interface WorkerRequest {
   multiPv?: number;
   intent?: 'move' | 'eval';
   threadId?: number;
+  buffer?: SharedArrayBuffer;
 }
 
-let workerThreadId = 0;
+function isStaleGen(gen?: number): boolean {
+  if (!stopFlag || !gen) return false;
+  return Atomics.load(stopFlag, 1) !== gen || Atomics.load(stopFlag, 0) !== 0;
+}
 
 async function initRuntime(): Promise<void> {
   try {
-    rust = await RustWasmEngine.load(BASE_URL);
+    rust = await RustWasmEngine.load(BASE_URL, stopFlag);
     rust?.setThreadId(workerThreadId);
+    rust?.setStopFlag(stopFlag);
   } catch (err) {
-    console.warn(
-      '[chess0 worker] Rust WASM load failed:',
-      err instanceof Error ? err.message : err,
-    );
+    console.warn('[chess0 worker] Rust WASM load failed:', err instanceof Error ? err.message : err);
   }
   backend = rust ? rust.backend : 'typescript';
 
   let nnueActive = false;
   try {
-    const res = await fetch(`${BASE_URL}nnue-v1.bin`, {
-      signal: AbortSignal.timeout(8000), // never let a hung fetch stall evals
-    });
-    if (!res.ok) throw new Error(`http ${res.status}`);
-    const bytes = new Uint8Array(await res.arrayBuffer());
-    loadNnueWeights(bytes);
-    setEvalOverride(evalNnueWhitePov);
-    clearEvalCaches();
+    const bytes = await loadCachedNnueBytes(`${BASE_URL}nnue-v1.bin`);
     if (rust) {
-      if (!rust.loadNnue(bytes)) {
-        throw new Error('Rust WASM rejected NNUE weights');
-      }
+      if (!rust.loadNnue(bytes)) throw new Error('Rust WASM rejected NNUE weights');
+      nnueActive = true;
     }
-    nnueActive = true;
+    try {
+      loadNnueWeights(bytes);
+      setEvalOverride(evalNnueWhitePov);
+      clearEvalCaches();
+      nnueActive = true;
+    } catch {
+      // C0NNUE04 nets are Rust-WASM native; JS fallback keeps hand eval if WASM unavailable.
+    }
   } catch (err) {
-    console.warn(
-      '[chess0 worker] NNUE unavailable, using hand eval:',
-      err instanceof Error ? err.message : err,
-    );
+    console.warn('[chess0 worker] NNUE unavailable, using hand eval:', err instanceof Error ? err.message : err);
   }
 
   ctx.postMessage({ type: 'nnue', active: nnueActive, backend });
 }
 
-function postBestMove(
-  msg: WorkerRequest,
-  result: SearchResult,
-): void {
+function postBestMove(msg: WorkerRequest, result: SearchResult, cancelled = false): void {
   ctx.postMessage({
     type: 'bestmove',
     id: msg.id,
     intent: msg.intent,
+    cancelled,
     uci: result.bestMoveUci,
     depth: result.depth,
     seldepth: result.seldepth,
@@ -104,12 +101,39 @@ function postBestMove(
   });
 }
 
+function postCancelled(msg: WorkerRequest): void {
+  postBestMove(
+    msg,
+    {
+      bestMove: 0,
+      bestMoveUci: '',
+      depth: 0,
+      seldepth: 0,
+      nodes: 0,
+      timeMs: 0,
+      nps: 0,
+      stm: engine.stm,
+      pvUci: [],
+      pvSan: [],
+      scoreCp: 0,
+    },
+    true,
+  );
+}
+
 async function handleMessage(msg: WorkerRequest): Promise<void> {
   try {
     switch (msg.type) {
       case 'setThread': {
         workerThreadId = Math.max(0, Math.floor(msg.threadId ?? 0));
         rust?.setThreadId(workerThreadId);
+        break;
+      }
+      case 'setStopBuffer': {
+        if (msg.buffer instanceof SharedArrayBuffer && msg.buffer.byteLength >= 8) {
+          stopFlag = new Int32Array(msg.buffer);
+          rust?.setStopFlag(stopFlag);
+        }
         break;
       }
       case 'reset': {
@@ -123,7 +147,7 @@ async function handleMessage(msg: WorkerRequest): Promise<void> {
       case 'move': {
         const move = engine.applyUci(msg.uci!);
         if (move === null) {
-          ctx.postMessage({ type: 'error', message: `illegal move: ${msg.uci}` });
+          ctx.postMessage({ type: 'error', id: msg.id, message: `illegal move: ${msg.uci}` });
         } else {
           historyUcis.push(moveToUci(move));
           ctx.postMessage({ type: 'moved', uci: msg.uci, fen: engine.fen() });
@@ -138,7 +162,16 @@ async function handleMessage(msg: WorkerRequest): Promise<void> {
         break;
       }
       case 'search': {
+        if (isStaleGen(msg.gen)) {
+          postCancelled(msg);
+          break;
+        }
         await runtimePromise;
+        if (isStaleGen(msg.gen)) {
+          postCancelled(msg);
+          break;
+        }
+
         const limits: SearchLimits = {};
         if (msg.depth !== undefined) limits.depth = msg.depth;
         if (msg.movetime !== undefined) limits.movetime = msg.movetime;
@@ -146,6 +179,7 @@ async function handleMessage(msg: WorkerRequest): Promise<void> {
         if (msg.multiPv !== undefined) limits.multiPv = msg.multiPv;
 
         const onInfo = (info: SearchInfo) => {
+          if (isStaleGen(msg.gen)) return;
           ctx.postMessage({ type: 'info', id: msg.id, intent: msg.intent, ...info });
         };
 
@@ -153,27 +187,20 @@ async function handleMessage(msg: WorkerRequest): Promise<void> {
         if (msg.variant === 'v3' && rust) {
           try {
             rust.sync(baseFen, historyUcis);
-            const rustEngine = rust;
-            result = rustEngine.search(engine.pos, limits, onInfo);
+            result = rust.search(engine.pos, limits, onInfo, msg.gen ?? 0);
           } catch (err) {
-            console.warn(
-              '[chess0 worker] Rust WASM search failed, falling back to TypeScript:',
-              err instanceof Error ? err.message : err,
-            );
+            console.warn('[chess0 worker] Rust WASM search failed, falling back to TS:', err instanceof Error ? err.message : err);
             result = engine.search(limits, onInfo);
           }
         } else {
           result = engine.search(limits, onInfo);
         }
-        postBestMove(msg, result);
+        postBestMove(msg, result, isStaleGen(msg.gen));
         break;
       }
     }
   } catch (err) {
-    ctx.postMessage({
-      type: 'error',
-      message: err instanceof Error ? err.message : String(err),
-    });
+    ctx.postMessage({ type: 'error', id: msg.id, message: err instanceof Error ? err.message : String(err) });
   }
 }
 
@@ -182,13 +209,15 @@ const runtimePromise = initRuntime();
 let chain = Promise.resolve();
 ctx.onmessage = (e: MessageEvent<WorkerRequest>) => {
   const msg = e.data;
+  if (msg.type === 'setStopBuffer' && msg.buffer instanceof SharedArrayBuffer && msg.buffer.byteLength >= 8) {
+    stopFlag = new Int32Array(msg.buffer);
+    rust?.setStopFlag(stopFlag);
+    return;
+  }
   chain = chain
     .then(() => handleMessage(msg))
     .catch((err) => {
-      ctx.postMessage({
-        type: 'error',
-        message: err instanceof Error ? err.message : String(err),
-      });
+      ctx.postMessage({ type: 'error', id: msg.id, message: err instanceof Error ? err.message : String(err) });
     });
 };
 

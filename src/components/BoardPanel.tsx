@@ -32,51 +32,52 @@ export const BOARD_PALETTES: Record<
   BoardTheme,
   { label: string; light: string; dark: string; frame: string }
 > = {
-  emerald: {
-    label: 'Green',
-    light: '#ebecd0',
-    dark: '#739552',
-    frame: 'ring-black/25 dark:ring-black/40',
+  slate: {
+    label: 'Nordic Slate',
+    light: '#e3e2dc',
+    dark: '#5b6c7d',
+    frame: 'ring-black/15 dark:ring-white/10',
   },
   walnut: {
-    label: 'Walnut',
-    light: '#edd6b0',
-    dark: '#b88762',
-    frame: 'ring-stone-900/20 dark:ring-black/40',
+    label: 'Studio Walnut',
+    light: '#eae3d5',
+    dark: '#8c6a4a',
+    frame: 'ring-stone-900/20 dark:ring-white/10',
   },
-  slate: {
-    label: 'Slate',
-    light: '#dee3e6',
-    dark: '#788a94',
-    frame: 'ring-slate-900/20 dark:ring-black/40',
+  mono: {
+    label: 'Graphite',
+    light: '#e6e7e9',
+    dark: '#676d75',
+    frame: 'ring-black/15 dark:ring-white/10',
   },
   arctic: {
-    label: 'Ice',
-    light: '#d8e4ec',
-    dark: '#4b6578',
-    frame: 'ring-sky-950/20 dark:ring-black/40',
+    label: 'Glacier',
+    light: '#dde6ed',
+    dark: '#476174',
+    frame: 'ring-sky-950/20 dark:ring-white/10',
   },
 };
 
 const SELECTED_STYLE: React.CSSProperties = {
-  background: 'rgba(255, 255, 51, 0.45)',
+  background: 'rgba(229, 154, 56, 0.42)',
+  boxShadow: 'inset 0 0 0 2px rgba(229, 154, 56, 0.92)',
 };
 const LAST_MOVE_STYLE: React.CSSProperties = {
-  background: 'rgba(245, 246, 130, 0.42)',
+  background: 'rgba(229, 154, 56, 0.28)',
 };
 const HINT_SQUARE_STYLE: React.CSSProperties = {
-  background: 'rgba(129, 182, 76, 0.55)',
-  boxShadow: 'inset 0 0 0 3px rgba(255, 255, 255, 0.85)',
+  background: 'rgba(56, 189, 248, 0.38)',
+  boxShadow: 'inset 0 0 0 2.5px rgba(56, 189, 248, 0.9)',
 };
 const CHECK_STYLE: React.CSSProperties = {
-  background: 'rgba(239, 68, 68, 0.55)',
-  boxShadow: 'inset 0 0 0 3px rgba(239, 68, 68, 0.9)',
+  background: 'rgba(220, 38, 38, 0.48)',
+  boxShadow: 'inset 0 0 0 2.5px rgba(239, 68, 68, 0.95)',
 };
 
 const MULTIPV_COLORS = [
-  'rgba(129, 182, 76, 0.92)', // Rank #1 Best Move (Chess.com Green)
-  'rgba(56, 189, 248, 0.80)', // Rank #2 Alternative (Sky)
-  'rgba(245, 158, 11, 0.75)', // Rank #3 Alternative (Amber)
+  'rgba(229, 154, 56, 0.92)', // Rank #1 Precision Amber
+  'rgba(56, 189, 248, 0.80)', // Rank #2 Ice Cyan
+  'rgba(167, 139, 250, 0.76)', // Rank #3 Studio Violet
 ];
 
 function squareOverlayCoords(
@@ -84,19 +85,16 @@ function squareOverlayCoords(
   orientation: 'white' | 'black',
 ): { leftPct: number; topPct: number } | null {
   if (sq.length !== 2) return null;
-  const file = sq.charCodeAt(0) - 97; // 0..7
-  const rank = sq.charCodeAt(1) - 49; // 0..7
+  const file = sq.charCodeAt(0) - 97;
+  const rank = sq.charCodeAt(1) - 49;
   if (file < 0 || file > 7 || rank < 0 || rank > 7) return null;
   const col = orientation === 'white' ? file : 7 - file;
   const row = orientation === 'white' ? 7 - rank : rank;
-  return {
-    leftPct: col * 12.5,
-    topPct: row * 12.5,
-  };
+  return { leftPct: col * 12.5, topPct: row * 12.5 };
 }
 
 export function BoardPanel(props: BoardPanelProps) {
-  const palette = BOARD_PALETTES[props.boardTheme] ?? BOARD_PALETTES.emerald;
+  const palette = BOARD_PALETTES[props.boardTheme] ?? BOARD_PALETTES.slate;
 
   const squareStyles = useMemo(() => {
     const styles: Record<string, React.CSSProperties> = {};
@@ -117,16 +115,10 @@ export function BoardPanel(props: BoardPanelProps) {
   }, [props.lastMove, props.hintSquare, props.checkSquare, props.selected]);
 
   const legalOverlays = useMemo(() => {
-    const items: Array<{
-      square: string;
-      capture: boolean;
-      coords: { leftPct: number; topPct: number };
-    }> = [];
+    const items: Array<{ square: string; capture: boolean; coords: { leftPct: number; topPct: number } }> = [];
     for (const square of props.legalTargets) {
       const coords = squareOverlayCoords(square, props.orientation);
-      if (coords) {
-        items.push({ square, capture: props.captureTargets.has(square), coords });
-      }
+      if (coords) items.push({ square, capture: props.captureTargets.has(square), coords });
     }
     return items;
   }, [props.legalTargets, props.captureTargets, props.orientation]);
@@ -134,24 +126,15 @@ export function BoardPanel(props: BoardPanelProps) {
   const arrows = useMemo(() => {
     const arr: [string, string, string][] = [];
     const seen = new Set<string>();
-
-    // If viewing a mistake/blunder/inaccuracy in history, highlight the missed best move arrow
     const missedBestUci = props.lastMoveAnalysis?.bestAlternativeUci;
     const cl = props.lastMoveAnalysis?.classification;
-    if (
-      missedBestUci &&
-      missedBestUci.length >= 4 &&
-      (cl === 'inaccuracy' || cl === 'mistake' || cl === 'blunder')
-    ) {
+    if (missedBestUci && missedBestUci.length >= 4 && (cl === 'inaccuracy' || cl === 'mistake' || cl === 'blunder')) {
       const from = missedBestUci.slice(0, 2);
       const to = missedBestUci.slice(2, 4);
-      const key = `${from}-${to}`;
-      seen.add(key);
+      seen.add(`${from}-${to}`);
       arr.push([from, to, MULTIPV_COLORS[0]]);
     }
-
     if (props.showMultiPvArrows && props.multiPv.length > 0) {
-      // Draw Rank #3, #2, then #1 on top
       const lines = [...props.multiPv].slice(0, 3).reverse();
       for (const line of lines) {
         if (!line.uci || line.uci.length < 4) continue;
@@ -160,16 +143,12 @@ export function BoardPanel(props: BoardPanelProps) {
         const key = `${from}-${to}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        const color = MULTIPV_COLORS[Math.min(line.rank - 1, 2)];
-        arr.push([from, to, color]);
+        arr.push([from, to, MULTIPV_COLORS[Math.min(line.rank - 1, 2)]]);
       }
     } else if (props.pvArrow !== null) {
       const key = `${props.pvArrow[0]}-${props.pvArrow[1]}`;
-      if (!seen.has(key)) {
-        arr.push([props.pvArrow[0], props.pvArrow[1], MULTIPV_COLORS[0]]);
-      }
+      if (!seen.has(key)) arr.push([props.pvArrow[0], props.pvArrow[1], MULTIPV_COLORS[0]]);
     }
-
     return arr as unknown as ArrowList;
   }, [props.multiPv, props.pvArrow, props.showMultiPvArrows, props.lastMoveAnalysis]);
 
@@ -177,22 +156,13 @@ export function BoardPanel(props: BoardPanelProps) {
     if (!props.lastMove || !props.lastMoveAnalysis) return null;
     const coords = squareOverlayCoords(props.lastMove.to, props.orientation);
     if (!coords) return null;
-    const meta = CLASSIFICATION_META[props.lastMoveAnalysis.classification];
-    return {
-      coords,
-      meta,
-      analysis: props.lastMoveAnalysis,
-    };
+    return { coords, meta: CLASSIFICATION_META[props.lastMoveAnalysis.classification] };
   }, [props.lastMove, props.lastMoveAnalysis, props.orientation]);
 
   return (
     <div
-      className={`relative overflow-hidden rounded-lg shadow-board ring-1 ${palette.frame}`}
-      style={
-        props.boardWidth
-          ? { width: `${props.boardWidth}px`, height: `${props.boardWidth}px` }
-          : undefined
-      }
+      className={`relative overflow-hidden rounded-md shadow-board ring-1 ${palette.frame}`}
+      style={props.boardWidth ? { width: `${props.boardWidth}px`, height: `${props.boardWidth}px` } : undefined}
     >
       <Chessboard
         id={`chess0-${props.gameId}`}
@@ -206,47 +176,35 @@ export function BoardPanel(props: BoardPanelProps) {
         customLightSquareStyle={{ backgroundColor: palette.light }}
         customDarkSquareStyle={{ backgroundColor: palette.dark }}
         customBoardStyle={{ borderRadius: 0 }}
-        animationDuration={125}
+        animationDuration={110}
       />
 
-      {/* Flat legal-move markers: centered dot for quiet moves, ring for captures */}
       {legalOverlays.length > 0 && (
         <div className="pointer-events-none absolute inset-0 z-10">
           {legalOverlays.map(({ square, capture, coords }) => (
             <div
               key={square}
               className="absolute flex items-center justify-center"
-              style={{
-                left: `${coords.leftPct}%`,
-                top: `${coords.topPct}%`,
-                width: '12.5%',
-                height: '12.5%',
-              }}
+              style={{ left: `${coords.leftPct}%`, top: `${coords.topPct}%`, width: '12.5%', height: '12.5%' }}
             >
               {capture ? (
-                <span className="absolute inset-[6%] rounded-full border-[0.3rem] border-black/25" />
+                <span className="absolute inset-[8%] rounded-sm border-2 border-[#0b0d10]/45 ring-1 ring-white/35" />
               ) : (
-                <span className="h-[28%] w-[28%] rounded-full bg-black/25" />
+                <span className="h-[22%] w-[22%] rotate-45 rounded-[2px] bg-[#0b0d10]/35 ring-1 ring-white/30" />
               )}
             </div>
           ))}
         </div>
       )}
 
-      {/* Move classification badge anchored on the destination square of the last move */}
       {badgeOverlay !== null && (
         <div
-          className="pointer-events-none absolute z-20 flex items-start justify-end p-0.5 transition-all duration-150"
-          style={{
-            left: `${badgeOverlay.coords.leftPct}%`,
-            top: `${badgeOverlay.coords.topPct}%`,
-            width: '12.5%',
-            height: '12.5%',
-          }}
+          className="pointer-events-none absolute z-20 flex items-start justify-end p-1"
+          style={{ left: `${badgeOverlay.coords.leftPct}%`, top: `${badgeOverlay.coords.topPct}%`, width: '12.5%', height: '12.5%' }}
         >
           <span
             title={`${badgeOverlay.meta.label}: ${badgeOverlay.meta.description}`}
-            className="flex h-5 min-w-5 translate-x-1 -translate-y-1 items-center justify-center rounded-full px-1 text-2xs font-extrabold text-white shadow-card ring-2 ring-black/25"
+            className="flex h-4 min-w-4 items-center justify-center rounded-[3px] px-1 font-mono text-[9px] font-black text-white shadow-card ring-1 ring-black/30"
             style={{ backgroundColor: badgeOverlay.meta.badgeBg }}
           >
             {badgeOverlay.meta.symbol}
@@ -256,4 +214,3 @@ export function BoardPanel(props: BoardPanelProps) {
     </div>
   );
 }
-

@@ -345,7 +345,7 @@ export default function App() {
           headline: 'Puzzle Solved!',
           body: game.activePuzzle.explanation,
           badgeText: `${game.activePuzzle.theme} · +16`,
-          badgeColor: '#81b64c',
+          badgeColor: '#e59a38',
           actionLabel: 'Next Puzzle',
           onAction: game.nextPuzzle,
         };
@@ -374,9 +374,9 @@ export default function App() {
         return {
           mood: 'thinking',
           headline: 'Solution Arrow Revealed',
-          body: `${game.activePuzzle.hint} Follow the green arrow on the board to complete the step.`,
+          body: `${game.activePuzzle.hint} Follow the amber arrow on the board to complete the step.`,
           badgeText: game.activePuzzle.theme,
-          badgeColor: '#81b64c',
+          badgeColor: '#e59a38',
         };
       }
       return {
@@ -384,7 +384,7 @@ export default function App() {
         headline: `Find the best move for ${game.activePuzzle.sideToSolve === 'white' ? 'White' : 'Black'}.`,
         body: 'Calculate forcing checks, captures, and tactical threats before making your move. Need a nudge? Click Hint below.',
         badgeText: `Rating ${game.activePuzzle.rating}`,
-        badgeColor: '#5c5953',
+        badgeColor: '#64748b',
       };
     }
 
@@ -396,7 +396,7 @@ export default function App() {
           headline: `Lesson Mastered: ${step.title}`,
           body: step.successNote,
           badgeText: 'Mastered ✓',
-          badgeColor: '#81b64c',
+          badgeColor: '#e59a38',
         };
       }
       if (game.lessonStatus === 'wrong') {
@@ -413,7 +413,7 @@ export default function App() {
         headline: step.title,
         body: step.prompt,
         badgeText: game.activeModule.difficulty,
-        badgeColor: '#81b64c',
+        badgeColor: '#e59a38',
       };
     }
 
@@ -426,7 +426,7 @@ export default function App() {
             : `Competitive Match (Local rating ${game.compElo})`,
         body: 'Hints, arrows, and evaluation bars are hidden during this match. Full 3-line review unlocks when the match ends.',
         badgeText: 'No hints',
-        badgeColor: '#5c5953',
+        badgeColor: '#64748b',
       };
     }
 
@@ -471,7 +471,7 @@ export default function App() {
         ? `Recommended opening move: 1. ${topSug.san} — ${topSug.explanation}`
         : `Choose a classical opening move on the board, or explore ${PUZZLE_LIBRARY.length} Puzzles and ${TOTAL_ACADEMY_LESSONS} Lessons.`,
       badgeText: 'Coach Mode',
-      badgeColor: '#81b64c',
+      badgeColor: '#e59a38',
       actionLabel: topSug && game.isHumanTurn ? `Play 1. ${topSug.san}` : undefined,
       onAction:
         topSug && game.isHumanTurn ? () => game.playUciMove(topSug.uci) : undefined,
@@ -512,7 +512,7 @@ export default function App() {
   const showResultModal =
     (game.gameEnd !== null || game.customResultBanner !== null) && !resultDismissed;
 
-  const boardRowWidth = boardWidth + 36;
+  const boardRowWidth = boardWidth + 28;
 
   return (
     <div className="flex min-h-screen flex-col bg-bg text-ink lg:h-screen lg:flex-row lg:overflow-hidden">
@@ -733,7 +733,7 @@ export default function App() {
         </section>
 
         {/* Right Column: Unified Full-Height Studio Dock */}
-        <section className="flex w-full shrink-0 flex-col border-t border-line bg-surface lg:h-full lg:w-[372px] lg:border-l lg:border-t-0 xl:w-[412px] 2xl:w-[440px]">
+        <section className="flex min-w-0 w-full shrink-0 flex-col overflow-hidden border-t border-line bg-surface lg:h-full lg:w-[372px] lg:border-l lg:border-t-0 xl:w-[412px] 2xl:w-[440px]">
           {/* Top Coach Viktor Speech Bubble Header */}
           <CoachBanner
             message={coachMessage}
@@ -890,7 +890,7 @@ export default function App() {
             )}
           </div>
 
-          {/* Pinned Bottom Chess.com Transport & Action Bar */}
+          {/* Pinned Bottom Studio Transport Bar */}
           <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-line bg-sunken px-3 py-2">
             <div className="flex items-center gap-1">
               <button
