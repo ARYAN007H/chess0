@@ -1,0 +1,25 @@
+[package]
+name = "chess0-rs"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "chess0_rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "chess0-cli"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = false
+
+[profile.release.build-override]
+opt-level = 3
+
+[profile.dev.build-override]
+opt-level = 3

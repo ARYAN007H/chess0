@@ -1,0 +1,160 @@
+name: Rust Engine M2.2 — Full Search, NNUE Parity, WASM Tax & SPRT
+
+on:
+  workflow_dispatch:
+    inputs:
+      tc:
+        description: 'fastchess time control'
+        default: '5+0.05'
+      rounds:
+        description: 'Max paired rounds'
+        default: '150'
+
+permissions:
+  contents: read
+
+jobs:
+  bench-and-sprt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install binaryen (wasm-opt)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq binaryen
+
+      - run: |
+          bun install --frozen-lockfile
+          cp public/nnue-v1.bin data/nnue-v1.bin
+
+      - name: CPU Info
+        run: |
+          lscpu | grep -E "Model name|CPU\(s\)|MHz" || true
+          rustc --version
+          bun --version
+
+      - name: Build Native Head + Base (3aa4140) + 3 Stripped/wasm-opt WASM Tiers
+        run: |
+          mkdir -p /tmp/chess0-bins
+
+          # Build Head (optimized M2.2)
+          (cd rust/chess0-rs && RUSTFLAGS="-C target-cpu=native" cargo build --release --bin chess0-cli)
+          cp rust/chess0-rs/target/release/chess0-cli /tmp/chess0-bins/chess0-rs-head
+
+          # Build Base (3aa4140) in temporary worktree for apples-to-apples NPS & SPRT
+          git worktree add /tmp/m2-base 3aa4140
+          (cd /tmp/m2-base/rust/chess0-rs && RUSTFLAGS="-C target-cpu=native" cargo build --release --bin chess0-cli)
+          cp /tmp/m2-base/rust/chess0-rs/target/release/chess0-cli /tmp/chess0-bins/chess0-rs-base
+          git worktree remove --force /tmp/m2-base
+
+          # Build 3 WASM tiers (zero-init .bss + stripped + wasm-opt -O4)
+          cd rust/chess0-rs
+          RUSTFLAGS="-C strip=symbols" cargo build --release --target wasm32-unknown-unknown --lib
+          wasm-opt -O4 \
+            --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int \
+            --strip-debug --strip-producers \
+            target/wasm32-unknown-unknown/release/chess0_rs.wasm -o /tmp/chess0-bins/chess0-scalar.wasm
+
+          RUSTFLAGS="-C strip=symbols -C target-feature=+simd128" cargo build --release --target wasm32-unknown-unknown --lib
+          wasm-opt -O4 \
+            --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --enable-simd \
+            --strip-debug --strip-producers \
+            target/wasm32-unknown-unknown/release/chess0_rs.wasm -o /tmp/chess0-bins/chess0-simd128.wasm
+
+          RUSTFLAGS="-C strip=symbols -C target-feature=+simd128,+relaxed-simd" cargo build --release --target wasm32-unknown-unknown --lib
+          wasm-opt -O4 \
+            --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --enable-simd --enable-relaxed-simd \
+            --strip-debug --strip-producers \
+            target/wasm32-unknown-unknown/release/chess0_rs.wasm -o /tmp/chess0-bins/chess0-relaxed.wasm
+
+          echo "=== M2.2-opt WASM Full Engine Sizes (Zero-Init .bss Fix) ==="
+          for f in /tmp/chess0-bins/*.wasm; do
+            echo "$(basename "$f"): raw=$(wc -c < "$f") B, gzip=$(gzip -c "$f" | wc -c) B"
+          done
+
+      - name: Native Search Speed Comparison (Base 3aa4140 vs Optimized Head, depth=12)
+        run: |
+          echo "--- BASE (3aa4140) ---"
+          /tmp/chess0-bins/chess0-rs-base bench 12 --nnue public/nnue-v1.bin
+          echo ""
+          echo "--- HEAD (M2.2-opt: NNZ bitmask + AVX2 + per-pair lazy acc + 5-way TT + MaybeUninit) ---"
+          /tmp/chess0-bins/chess0-rs-head bench 12 --nnue public/nnue-v1.bin
+          /tmp/chess0-bins/chess0-rs-head bench 12 --no-nnue
+
+      - name: Bit-Exact NNUE Parity + Clean Browser Tax Table (WASM vs TS, depth=12)
+        run: |
+          bun run scripts/bench-rust-m2.ts \
+            /tmp/chess0-bins/chess0-rs-head \
+            public/nnue-v1.bin \
+            12 \
+            wasm-scalar=/tmp/chess0-bins/chess0-scalar.wasm \
+            wasm-simd128=/tmp/chess0-bins/chess0-simd128.wasm \
+            wasm-relaxed=/tmp/chess0-bins/chess0-relaxed.wasm
+
+      - name: Cache fastchess
+        id: cache-fastchess
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/bin/fastchess
+          key: fastchess-linux-v1
+
+      - name: Build fastchess (if not cached)
+        if: steps.cache-fastchess.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p ~/.local/bin
+          gh repo clone Disservin/fastchess /tmp/fastchess -- --depth 1
+          make -C /tmp/fastchess -j$(nproc)
+          cp /tmp/fastchess/fastchess ~/.local/bin/fastchess
+          chmod +x ~/.local/bin/fastchess
+
+      - name: Checkout Stockfish 8moves_v3 opening book
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/book
+          gh repo clone official-stockfish/books /tmp/books -- --depth 1
+          unzip -o /tmp/books/8moves_v3.pgn.zip -d /tmp/book
+
+      - name: Pentanomial SPRT — M2.2-opt vs M2.2-base (3aa4140) on identical NNUE
+        run: |
+          TC="${{ inputs.tc || '5+0.05' }}"
+          ROUNDS="${{ inputs.rounds || '150' }}"
+
+          cat > /tmp/run-head.sh <<EOF
+          #!/usr/bin/env bash
+          cd "$PWD"
+          exec /tmp/chess0-bins/chess0-rs-head --nnue public/nnue-v1.bin
+          EOF
+          cat > /tmp/run-base.sh <<EOF
+          #!/usr/bin/env bash
+          cd "$PWD"
+          exec /tmp/chess0-bins/chess0-rs-base --nnue public/nnue-v1.bin
+          EOF
+          chmod +x /tmp/run-head.sh /tmp/run-base.sh
+
+          ~/.local/bin/fastchess \
+            -engine cmd=/tmp/run-head.sh name=Rust-Opt \
+            -engine cmd=/tmp/run-base.sh name=Rust-Base \
+            -each tc="$TC" timemargin=200 \
+            -openings file=/tmp/book/8moves_v3.pgn format=pgn order=random \
+            -rounds "$ROUNDS" -repeat \
+            -concurrency 2 \
+            -recover \
+            -draw movenumber=40 movecount=8 score=10 \
+            -resign movecount=4 score=700 \
+            -sprt elo0=0 elo1=15 alpha=0.05 beta=0.05 \
+            -ratinginterval 20
