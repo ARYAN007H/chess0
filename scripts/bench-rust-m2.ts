@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { makeMove, newStartPosition, parseFen } from '../src/engine/position';
+import { newStartPosition, parseFen } from '../src/engine/position';
 import { evalNnueWhitePov, loadNnueWeights } from '../src/engine/nnue';
 import { Engine } from '../src/engine/engine';
 import { setEvalOverride } from '../src/engine/evalV3';
@@ -8,6 +8,7 @@ import { setEvalOverride } from '../src/engine/evalV3';
 interface WasmExports {
   memory: WebAssembly.Memory;
   wasm_init: () => void;
+  wasm_reset_engine: () => void;
   wasm_nnue_buf_ptr: () => number;
   wasm_load_nnue: (len: number) => number;
   wasm_clear_nnue: () => void;
@@ -31,7 +32,6 @@ function verifyParity(nativeBin: string, nnuePath: string): void {
   const lines = out.trim().split('\n');
   let checked = 0;
 
-  const gamePos = newStartPosition();
   const gameLine = [
     'e2e4', 'c7c5', 'g1f3', 'd7d6', 'd2d4', 'c5d4', 'f3d4', 'g8f6',
     'b1c3', 'a7a6', 'f1e2', 'e7e5', 'd4b3', 'f8e7', 'e1g1', 'e8g8',
@@ -45,8 +45,6 @@ function verifyParity(nativeBin: string, nnuePath: string): void {
       tsLineEvals.set(i + 1, evalNnueWhitePov(tsEngine.pos));
     }
   }
-  void gamePos;
-  void makeMove;
 
   for (const line of lines) {
     if (line.startsWith('PARITY ')) {
@@ -99,9 +97,14 @@ async function benchWasmSearch(label: string, wasmPath: string, nnueBytes: Uint8
     }
   }
 
+  // JIT Warmup (excluded from timer)
+  ex.wasm_reset_engine();
+  ex.wasm_bench_search_depth(1, 8);
+
   let totalNodes = 0;
   let totalSec = 0;
   for (let i = 0; i < FENS.length; i++) {
+    ex.wasm_reset_engine(); // Reset TT OUTSIDE the timer!
     const t0 = performance.now();
     const nodes = Number(ex.wasm_bench_search_depth(i, depth));
     const dt = (performance.now() - t0) / 1000;
@@ -110,11 +113,11 @@ async function benchWasmSearch(label: string, wasmPath: string, nnueBytes: Uint8
     totalSec += dt;
     const mnps = nodes / Math.max(dt, 1e-6) / 1e6;
     console.log(
-      `${label.padEnd(14)} ${FENS[i][0].padEnd(9)} d=${depth} nodes=${String(nodes).padStart(9)}  time=${dt.toFixed(3).padStart(6)}s  ${mnps.toFixed(2).padStart(6)} M/s  cp=${score}`,
+      `${label.padEnd(14)} ${FENS[i][0].padEnd(9)} d=${depth} nodes=${String(nodes).padStart(10)}  time=${dt.toFixed(3).padStart(6)}s  ${mnps.toFixed(2).padStart(6)} M/s  cp=${score}`,
     );
   }
   console.log(
-    `${label.padEnd(14)} TOTAL     d=${depth} nodes=${String(totalNodes).padStart(9)}  time=${totalSec.toFixed(3).padStart(6)}s  ${(totalNodes / Math.max(totalSec, 1e-6) / 1e6).toFixed(2).padStart(6)} M/s`,
+    `${label.padEnd(14)} TOTAL     d=${depth} nodes=${String(totalNodes).padStart(10)}  time=${totalSec.toFixed(3).padStart(6)}s  ${(totalNodes / Math.max(totalSec, 1e-6) / 1e6).toFixed(2).padStart(6)} M/s`,
   );
 }
 
@@ -134,24 +137,24 @@ function benchTsSearch(nnuePath: string, depth: number): void {
     totalSec += dt;
     const mnps = res.nodes / Math.max(dt, 1e-6) / 1e6;
     console.log(
-      `ts-v3-nnue     ${name.padEnd(9)} d=${depth} nodes=${String(res.nodes).padStart(9)}  time=${dt.toFixed(3).padStart(6)}s  ${mnps.toFixed(2).padStart(6)} M/s  best=${res.bestMoveUci}`,
+      `ts-v3-nnue     ${name.padEnd(9)} d=${depth} nodes=${String(res.nodes).padStart(10)}  time=${dt.toFixed(3).padStart(6)}s  ${mnps.toFixed(2).padStart(6)} M/s  best=${res.bestMoveUci}`,
     );
   }
   console.log(
-    `ts-v3-nnue     TOTAL     d=${depth} nodes=${String(totalNodes).padStart(9)}  time=${totalSec.toFixed(3).padStart(6)}s  ${(totalNodes / Math.max(totalSec, 1e-6) / 1e6).toFixed(2).padStart(6)} M/s`,
+    `ts-v3-nnue     TOTAL     d=${depth} nodes=${String(totalNodes).padStart(10)}  time=${totalSec.toFixed(3).padStart(6)}s  ${(totalNodes / Math.max(totalSec, 1e-6) / 1e6).toFixed(2).padStart(6)} M/s`,
   );
 }
 
 async function main() {
   const nativeBin = process.argv[2];
   const nnuePath = process.argv[3];
-  const depth = Number(process.argv[4] ?? '11');
+  const depth = Number(process.argv[4] ?? '12');
   const wasmSpecs = process.argv.slice(5);
 
   verifyParity(nativeBin, nnuePath);
 
   const nnueBytes = readFileSync(nnuePath);
-  console.log(`=== 2. Full-Engine Search NPS: Rust WASM Tiers (depth=${depth}, NNUE=${nnuePath}) ===`);
+  console.log(`=== 2. Clean Full-Engine Search NPS: Rust WASM Tiers (depth=${depth}, warmed up, TT-clear excluded) ===`);
   for (const spec of wasmSpecs) {
     const [label, path] = spec.split('=');
     await benchWasmSearch(label, path, nnueBytes, depth);

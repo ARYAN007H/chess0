@@ -1,4 +1,4 @@
-name: Rust Engine M2.2 — Full Search, NNUE Parity, WASM Tax & SPRT vs TS
+name: Rust Engine M2.2 — Full Search, NNUE Parity, WASM Tax & SPRT
 
 on:
   push:
@@ -22,6 +22,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -46,14 +48,22 @@ jobs:
           rustc --version
           bun --version
 
-      - name: Build Native + 3 Stripped/wasm-opt WASM Tiers
-        working-directory: rust/chess0-rs
+      - name: Build Native Head + Base (3aa4140) + 3 Stripped/wasm-opt WASM Tiers
         run: |
           mkdir -p /tmp/chess0-bins
 
-          RUSTFLAGS="-C target-cpu=native" cargo build --release --bin chess0-cli
-          cp target/release/chess0-cli /tmp/chess0-bins/chess0-rs
+          # Build Head (optimized M2.2)
+          (cd rust/chess0-rs && RUSTFLAGS="-C target-cpu=native" cargo build --release --bin chess0-cli)
+          cp rust/chess0-rs/target/release/chess0-cli /tmp/chess0-bins/chess0-rs-head
 
+          # Build Base (3aa4140) in temporary worktree for apples-to-apples NPS & SPRT
+          git worktree add /tmp/m2-base 3aa4140
+          (cd /tmp/m2-base/rust/chess0-rs && RUSTFLAGS="-C target-cpu=native" cargo build --release --bin chess0-cli)
+          cp /tmp/m2-base/rust/chess0-rs/target/release/chess0-cli /tmp/chess0-bins/chess0-rs-base
+          git worktree remove --force /tmp/m2-base
+
+          # Build 3 WASM tiers (zero-init .bss + stripped + wasm-opt -O4)
+          cd rust/chess0-rs
           RUSTFLAGS="-C strip=symbols" cargo build --release --target wasm32-unknown-unknown --lib
           wasm-opt -O4 \
             --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int \
@@ -72,23 +82,26 @@ jobs:
             --strip-debug --strip-producers \
             target/wasm32-unknown-unknown/release/chess0_rs.wasm -o /tmp/chess0-bins/chess0-relaxed.wasm
 
-          echo "=== M2.2 WASM Full Engine Sizes ==="
+          echo "=== M2.2-opt WASM Full Engine Sizes (Zero-Init .bss Fix) ==="
           for f in /tmp/chess0-bins/*.wasm; do
             echo "$(basename "$f"): raw=$(wc -c < "$f") B, gzip=$(gzip -c "$f" | wc -c) B"
           done
 
-      - name: Perft + Native Search Benchmark (NNUE & PeSTO)
+      - name: Native Search Speed Comparison (Base 3aa4140 vs Optimized Head, depth=12)
         run: |
-          /tmp/chess0-bins/chess0-rs perft
-          /tmp/chess0-bins/chess0-rs bench 11 --nnue public/nnue-v1.bin
-          /tmp/chess0-bins/chess0-rs bench 11 --no-nnue
+          echo "--- BASE (3aa4140) ---"
+          /tmp/chess0-bins/chess0-rs-base bench 12 --nnue public/nnue-v1.bin
+          echo ""
+          echo "--- HEAD (M2.2-opt: NNZ bitmask + AVX2 + per-pair lazy acc + 5-way TT + MaybeUninit) ---"
+          /tmp/chess0-bins/chess0-rs-head bench 12 --nnue public/nnue-v1.bin
+          /tmp/chess0-bins/chess0-rs-head bench 12 --no-nnue
 
-      - name: Bit-Exact NNUE Parity + Browser Tax Table (Native vs WASM vs TS)
+      - name: Bit-Exact NNUE Parity + Clean Browser Tax Table (WASM vs TS, depth=12)
         run: |
           bun run scripts/bench-rust-m2.ts \
-            /tmp/chess0-bins/chess0-rs \
+            /tmp/chess0-bins/chess0-rs-head \
             public/nnue-v1.bin \
-            11 \
+            12 \
             wasm-scalar=/tmp/chess0-bins/chess0-scalar.wasm \
             wasm-simd128=/tmp/chess0-bins/chess0-simd128.wasm \
             wasm-relaxed=/tmp/chess0-bins/chess0-relaxed.wasm
@@ -119,27 +132,26 @@ jobs:
           gh repo clone official-stockfish/books /tmp/books -- --depth 1
           unzip -o /tmp/books/8moves_v3.pgn.zip -d /tmp/book
 
-      - name: Pentanomial SPRT — Rust chess0-rs vs TypeScript v3 (SAME public/nnue-v1.bin!)
+      - name: Pentanomial SPRT — M2.2-opt vs M2.2-base (3aa4140) on identical NNUE
         run: |
           TC="${{ inputs.tc || '5+0.05' }}"
           ROUNDS="${{ inputs.rounds || '150' }}"
-          BUN_BIN="$(which bun)"
 
-          cat > /tmp/run-rust.sh <<EOF
+          cat > /tmp/run-head.sh <<EOF
           #!/usr/bin/env bash
           cd "$PWD"
-          exec /tmp/chess0-bins/chess0-rs --nnue public/nnue-v1.bin
+          exec /tmp/chess0-bins/chess0-rs-head --nnue public/nnue-v1.bin
           EOF
-          cat > /tmp/run-ts.sh <<EOF
+          cat > /tmp/run-base.sh <<EOF
           #!/usr/bin/env bash
           cd "$PWD"
-          exec "$BUN_BIN" run scripts/uci.ts --nnue public/nnue-v1.bin
+          exec /tmp/chess0-bins/chess0-rs-base --nnue public/nnue-v1.bin
           EOF
-          chmod +x /tmp/run-rust.sh /tmp/run-ts.sh
+          chmod +x /tmp/run-head.sh /tmp/run-base.sh
 
           ~/.local/bin/fastchess \
-            -engine cmd=/tmp/run-rust.sh name=Chess0-Rust \
-            -engine cmd=/tmp/run-ts.sh name=Chess0-TS \
+            -engine cmd=/tmp/run-head.sh name=Rust-Opt \
+            -engine cmd=/tmp/run-base.sh name=Rust-Base \
             -each tc="$TC" timemargin=200 \
             -openings file=/tmp/book/8moves_v3.pgn format=pgn order=random \
             -rounds "$ROUNDS" -repeat \
@@ -147,5 +159,5 @@ jobs:
             -recover \
             -draw movenumber=40 movecount=8 score=10 \
             -resign movecount=4 score=700 \
-            -sprt elo0=0 elo1=50 alpha=0.05 beta=0.05 \
+            -sprt elo0=0 elo1=15 alpha=0.05 beta=0.05 \
             -ratinginterval 20

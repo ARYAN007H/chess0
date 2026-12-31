@@ -36,7 +36,6 @@ impl<T> SyncCell<T> {
     }
 }
 
-/// 4 MiB upload buffer for zero-copy JS -> WASM NNUE weight loading.
 pub const MAX_NNUE_FILE_BYTES: usize = 4 * 1024 * 1024;
 static NNUE_UPLOAD_BUF: SyncCell<[u8; MAX_NNUE_FILE_BYTES]> =
     SyncCell::new([0u8; MAX_NNUE_FILE_BYTES]);
@@ -48,6 +47,12 @@ static LAST_SEARCH_MOVE: SyncCell<u32> = SyncCell::new(0);
 pub extern "C" fn wasm_init() {
     init_attacks();
     engine_mut().init();
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_reset_engine() {
+    init_attacks();
+    engine_mut().new_game();
 }
 
 #[no_mangle]
@@ -99,7 +104,6 @@ pub extern "C" fn wasm_perft_kiwipete(depth: u32, bulk: u32) -> u64 {
     }
 }
 
-/// Evaluates one of 3 standard benchmark positions (0=startpos, 1=kiwipete, 2=endgame) in white POV cp.
 #[no_mangle]
 pub extern "C" fn wasm_eval_bench_pos(pos_id: u32) -> i32 {
     init_attacks();
@@ -112,11 +116,9 @@ pub extern "C" fn wasm_eval_bench_pos(pos_id: u32) -> i32 {
     eval_nnue_white_pov(&b)
 }
 
-/// Searches benchmark position `pos_id` (0=startpos, 1=kiwipete, 2=endgame) to fixed `depth`.
-/// Returns node count; read score/move via wasm_last_score() / wasm_last_move().
+/// Pure search call (TT clear excluded from timer! Call wasm_reset_engine() before timing).
 #[no_mangle]
 pub extern "C" fn wasm_bench_search_depth(pos_id: u32, depth: i32) -> u64 {
-    init_attacks();
     let fen = match pos_id {
         0 => Board::STARTPOS_FEN,
         1 => "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
@@ -124,7 +126,6 @@ pub extern "C" fn wasm_bench_search_depth(pos_id: u32, depth: i32) -> u64 {
     };
     let mut b = Board::from_fen(fen);
     let eng = engine_mut();
-    eng.new_game();
     let res = eng.search(
         &mut b,
         SearchLimits {

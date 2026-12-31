@@ -67,7 +67,7 @@ fn run_bench(depth: i32, use_nnue: bool) {
     ];
     let eng = engine_mut();
     let mut total_nodes = 0u64;
-    let t_all = Instant::now();
+    let mut total_dt = 0.0f64;
     println!(
         "=== Native Rust Search Bench (eval={}, depth={}) ===",
         if use_nnue && nnue_loaded() { "NNUE" } else { "PeSTO" },
@@ -89,6 +89,7 @@ fn run_bench(depth: i32, use_nnue: bool) {
             |_| {},
         );
         let dt = t0.elapsed().as_secs_f64();
+        total_dt += dt;
         let nps = (res.nodes as f64 / dt.max(1e-6)) / 1e6;
         total_nodes += res.nodes;
         println!(
@@ -103,12 +104,11 @@ fn run_bench(depth: i32, use_nnue: bool) {
             move_to_uci(res.best_move)
         );
     }
-    let dt_all = t_all.elapsed().as_secs_f64();
     println!(
         "TOTAL      nodes={:>10} time={:>6.3}s  {:>6.2} M/s",
         total_nodes,
-        dt_all,
-        (total_nodes as f64 / dt_all.max(1e-6)) / 1e6
+        total_dt,
+        (total_nodes as f64 / total_dt.max(1e-6)) / 1e6
     );
 }
 
@@ -143,7 +143,7 @@ fn run_nnue_parity(path: &str) {
         let mut delta = chess0_rs::board::NnueDelta::default();
         b.make_undo_delta(mv, Some(&mut delta));
         eng.acc.entries[ply + 1].delta = delta;
-        eng.acc.entries[ply + 1].computed = false;
+        eng.acc.entries[ply + 1].computed_pair = [false, false];
 
         // Deliberately skip calling eval on odd plies to test multi-ply lazy resolution!
         if ply % 2 == 1 {
