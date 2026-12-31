@@ -647,31 +647,34 @@ fn extract_nnz_mask_64(chunk: &[i16]) -> u64 {
             mask |= m << i;
             i += 8;
         }
-        return mask;
+        mask
     }
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    unsafe {
-        use core::arch::x86_64::*;
-        if len == 64 {
-            let p = chunk.as_ptr();
-            let zero = _mm256_setzero_si256();
-            let c0 = _mm256_cmpgt_epi16(_mm256_loadu_si256(p.add(0) as *const __m256i), zero);
-            let c1 = _mm256_cmpgt_epi16(_mm256_loadu_si256(p.add(16) as *const __m256i), zero);
-            let c2 = _mm256_cmpgt_epi16(_mm256_loadu_si256(p.add(32) as *const __m256i), zero);
-            let c3 = _mm256_cmpgt_epi16(_mm256_loadu_si256(p.add(48) as *const __m256i), zero);
-            let p01 = _mm256_permute4x64_epi64(_mm256_packs_epi16(c0, c1), 0xD8);
-            let p23 = _mm256_permute4x64_epi64(_mm256_packs_epi16(c2, c3), 0xD8);
-            let lo = _mm256_movemask_epi8(p01) as u32 as u64;
-            let hi = _mm256_movemask_epi8(p23) as u32 as u64;
-            return lo | (hi << 32);
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        unsafe {
+            use core::arch::x86_64::*;
+            if len == 64 {
+                let p = chunk.as_ptr();
+                let zero = _mm256_setzero_si256();
+                let c0 = _mm256_cmpgt_epi16(_mm256_loadu_si256(p.add(0) as *const __m256i), zero);
+                let c1 = _mm256_cmpgt_epi16(_mm256_loadu_si256(p.add(16) as *const __m256i), zero);
+                let c2 = _mm256_cmpgt_epi16(_mm256_loadu_si256(p.add(32) as *const __m256i), zero);
+                let c3 = _mm256_cmpgt_epi16(_mm256_loadu_si256(p.add(48) as *const __m256i), zero);
+                let p01 = _mm256_permute4x64_epi64(_mm256_packs_epi16(c0, c1), 0xD8);
+                let p23 = _mm256_permute4x64_epi64(_mm256_packs_epi16(c2, c3), 0xD8);
+                let lo = _mm256_movemask_epi8(p01) as u32 as u64;
+                let hi = _mm256_movemask_epi8(p23) as u32 as u64;
+                return lo | (hi << 32);
+            }
         }
+        let mut mask = 0u64;
+        for i in 0..len {
+            let v = unsafe { *chunk.get_unchecked(i) };
+            mask |= ((v > 0) as u64) << i;
+        }
+        mask
     }
-    let mut mask = 0u64;
-    for i in 0..len {
-        let v = unsafe { *chunk.get_unchecked(i) };
-        mask |= ((v > 0) as u64) << i;
-    }
-    mask
 }
 
 #[inline(always)]

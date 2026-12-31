@@ -1,9 +1,6 @@
 name: Rust Engine M2.2 — Full Search, NNUE Parity, WASM Tax & SPRT
 
 on:
-  push:
-    branches:
-      - 'feat/rust-engine-m2'
   workflow_dispatch:
     inputs:
       tc:
