@@ -59,7 +59,9 @@ jobs:
 
           # 3. Emit native .s assembly for llvm-mca roofline analysis
           RUSTFLAGS="-C target-cpu=native" cargo rustc --release --lib -- --emit=asm
-          cp target/release/deps/chess0_rs-*.s /tmp/chess0-bins/chess0_rs.s
+          ASM_SRC=$(find target/release -name '*.s' -print -quit)
+          echo "Emitting llvm-mca assembly: $ASM_SRC"
+          cp "$ASM_SRC" /tmp/chess0-bins/chess0_rs.s
 
           # 4. WASM Scalar (no_std, stripped, wasm-opt -O4)
           RUSTFLAGS="-C strip=symbols" cargo build --release --target wasm32-unknown-unknown --lib
