@@ -5,6 +5,7 @@
  */
 
 import type { MultiPvLine } from './engine/search';
+import type { EngineBackend } from './engine/rustWasm';
 
 export interface EngineScore {
   scoreCp?: number;
@@ -64,12 +65,25 @@ export class EngineClient {
         case 'ready':
           this.readyResolve();
           break;
-        case 'nnue':
-          this.nnueResolve(Boolean(msg.active));
-          // Test/observability hook: the worker realm is unreachable from the page.
-          (window as unknown as { __chess0Nnue?: boolean }).__chess0Nnue = Boolean(msg.active);
-          console.info(`[chess0] NNUE ${msg.active ? 'active' : 'unavailable — hand eval'}`);
+        case 'nnue': {
+          const active = Boolean(msg.active);
+          const backend: EngineBackend = (msg.backend as EngineBackend | undefined) ?? 'typescript';
+          this.nnueResolve(active);
+          // Test/observability hooks: the worker realm is unreachable from the page.
+          const hooks = window as unknown as {
+            __chess0Nnue?: boolean;
+            __chess0Backend?: EngineBackend;
+          };
+          hooks.__chess0Nnue = active;
+          hooks.__chess0Backend = backend;
+          window.dispatchEvent(
+            new CustomEvent('chess0:backend', { detail: { active, backend } }),
+          );
+          console.info(
+            `[chess0] NNUE ${active ? 'active' : 'unavailable — hand eval'} · backend: ${backend}`,
+          );
           break;
+        }
         case 'moved':
         case 'error':
           if (msg.type === 'error') console.error('[chess0 worker]', msg.message);

@@ -102,11 +102,31 @@ pub struct SearchResult {
     pub pv_len: usize,
 }
 
+#[derive(Copy, Clone)]
+pub struct MultiPvEntry {
+    pub score: i32,
+    pub pv: [Move; MAX_PLY],
+    pub pv_len: usize,
+}
+
+impl MultiPvEntry {
+    pub const fn empty() -> Self {
+        Self {
+            score: 0,
+            pv: [Move::NULL; MAX_PLY],
+            pv_len: 0,
+        }
+    }
+}
+
 pub struct EngineState {
     pub tt: TranspositionTable,
     pub acc: AccStack,
     pub lmr: [[i32; 64]; 64],
     pub lmr_init: bool,
+
+    pub root_excluded: [Move; 4],
+    pub root_excluded_len: usize,
 
     pub history: [[[i16; 64]; 64]; 2],
     pub cont_hist: [[i16; 384]; 384],
@@ -144,6 +164,8 @@ static ENGINE: SyncCell<EngineState> = SyncCell::new(EngineState {
     acc: AccStack::zeroed(),
     lmr: [[0; 64]; 64],
     lmr_init: false,
+    root_excluded: [Move::NULL; 4],
+    root_excluded_len: 0,
     history: [[[0; 64]; 64]; 2],
     cont_hist: [[0; 384]; 384],
     cap_hist: [[0; 6]; 768],
@@ -228,6 +250,16 @@ impl EngineState {
             Some(f) => f(),
             None => 0,
         }
+    }
+
+    #[inline(always)]
+    fn is_root_excluded(&self, mv: Move) -> bool {
+        for i in 0..self.root_excluded_len {
+            if self.root_excluded[i] == mv {
+                return true;
+            }
+        }
+        false
     }
 
     #[inline(always)]
@@ -851,7 +883,7 @@ impl EngineState {
 
         // Stage 0: TT move first (skips gen_legal completely on TT cutoffs!)
         let mut tried_tt = Move::NULL;
-        if tt_move != Move::NULL && tt_move != excluded_mv && b.is_legal_tt_move(tt_move) {
+        if tt_move != Move::NULL && tt_move != excluded_mv && (!is_root || !self.is_root_excluded(tt_move)) && b.is_legal_tt_move(tt_move) {
             tried_tt = tt_move;
 
             let mut ext = 0i32;
@@ -960,7 +992,7 @@ impl EngineState {
                         Self::gravity_update(&mut self.cap_hist[(us * 6 + pc) * 64 + to][cap_pc], bonus);
                     }
 
-                    if excluded_mv == Move::NULL {
+                    if excluded_mv == Move::NULL && (!is_root || self.root_excluded_len == 0) {
                         let mut store_s = best_score;
                         if store_s > MATE_BOUND {
                             store_s += ply as i32;
@@ -1002,7 +1034,7 @@ impl EngineState {
 
         for i in 0..list.len {
             let (mv, m_score) = Self::pick_best(&mut list, &mut scores, i);
-            if mv == tried_tt || mv == excluded_mv {
+            if mv == tried_tt || mv == excluded_mv || (is_root && self.is_root_excluded(mv)) {
                 continue;
             }
 
@@ -1183,7 +1215,7 @@ impl EngineState {
             };
         }
 
-        if excluded_mv == Move::NULL {
+        if excluded_mv == Move::NULL && (!is_root || self.root_excluded_len == 0) {
             let mut store_s = best_score;
             if store_s > MATE_BOUND {
                 store_s += ply as i32;
@@ -1252,6 +1284,8 @@ impl EngineState {
         self.nodes = 0;
         self.seldepth = 0;
         self.stopped = false;
+        self.root_excluded = [Move::NULL; 4];
+        self.root_excluded_len = 0;
         self.excluded = [Move::NULL; MAX_PLY];
         self.ply_move = [Move::NULL; MAX_PLY];
         self.ply_pt1 = [0; MAX_PLY];
@@ -1379,5 +1413,195 @@ impl EngineState {
             pv: best_pv,
             pv_len: best_pv_len,
         }
+    }
+
+    /// Multi-PV iterative deepening (1..=4 lines). When `multi_pv <= 1`, delegates to `search`.
+    /// Writes completed lines sorted by score into `out_lines[0..count]` and returns `(SearchResult, count)`.
+    pub fn search_multipv<F>(
+        &mut self,
+        b: &mut Board,
+        limits: SearchLimits,
+        multi_pv: usize,
+        now_fn: Option<fn() -> u64>,
+        out_lines: &mut [MultiPvEntry; 4],
+        mut on_line: F,
+    ) -> (SearchResult, usize)
+    where
+        F: FnMut(usize, &SearchInfo),
+    {
+        self.root_excluded = [Move::NULL; 4];
+        self.root_excluded_len = 0;
+
+        if multi_pv <= 1 {
+            let res = self.search(b, limits, now_fn, |info| on_line(0, info));
+            out_lines[0] = MultiPvEntry {
+                score: res.score,
+                pv: res.pv,
+                pv_len: res.pv_len,
+            };
+            let cnt = if res.best_move != Move::NULL { 1 } else { 0 };
+            return (res, cnt);
+        }
+
+        self.init();
+        self.tt.next_age();
+        self.now_fn = now_fn;
+        let start_ms = self.now_ms();
+        self.hard_deadline_ms = if limits.hard_ms > 0 {
+            start_ms.saturating_add(limits.hard_ms).max(1)
+        } else {
+            0
+        };
+        let soft_deadline_ms = if limits.soft_ms > 0 {
+            start_ms.saturating_add(limits.soft_ms).max(1)
+        } else {
+            0
+        };
+        self.max_nodes = limits.max_nodes;
+        self.nodes = 0;
+        self.seldepth = 0;
+        self.stopped = false;
+        self.excluded = [Move::NULL; MAX_PLY];
+        self.ply_move = [Move::NULL; MAX_PLY];
+        self.ply_pt1 = [0; MAX_PLY];
+        self.killers = [[Move::NULL; 2]; MAX_PLY];
+
+        for c in 0..2 {
+            for f in 0..64 {
+                for t in 0..64 {
+                    self.history[c][f][t] >>= 1;
+                }
+            }
+            for i in 0..CORR_SIZE {
+                self.pawn_corr[c][i] /= 2;
+                self.np_corr[c][0][i] /= 2;
+                self.np_corr[c][1][i] /= 2;
+            }
+        }
+
+        self.acc.reset_root(b);
+
+        let mut root_list = MoveList::new();
+        gen_legal(b, &mut root_list);
+        if root_list.len == 0 {
+            return (
+                SearchResult {
+                    best_move: Move::NULL,
+                    score: 0,
+                    depth: 0,
+                    seldepth: 0,
+                    nodes: 0,
+                    time_ms: 0,
+                    pv: [Move::NULL; MAX_PLY],
+                    pv_len: 0,
+                },
+                0,
+            );
+        }
+
+        let k = multi_pv.min(4).min(root_list.len);
+        for i in 0..k {
+            out_lines[i] = MultiPvEntry::empty();
+            out_lines[i].pv[0] = root_list.get(i);
+            out_lines[i].pv_len = 1;
+        }
+
+        let mut completed_depth = 0i32;
+        let max_depth = if limits.max_depth > 0 {
+            limits.max_depth.min(MAX_PLY as i32 - 4)
+        } else {
+            MAX_PLY as i32 - 4
+        };
+
+        for depth in 1..=max_depth {
+            self.root_depth = depth;
+            self.seldepth = 0;
+            self.root_excluded = [Move::NULL; 4];
+            self.root_excluded_len = 0;
+
+            let mut iter_lines = [MultiPvEntry::empty(); 4];
+            let mut iter_done = 0usize;
+
+            for rank in 0..k {
+                let score = self.negamax::<true>(b, depth, -INF, INF, 0, true, false);
+                if self.stopped {
+                    break;
+                }
+                if self.pv_len[0] == 0 || self.pv_table[0][0] == Move::NULL {
+                    break;
+                }
+                let mv = self.pv_table[0][0];
+                let len = self.pv_len[0];
+                iter_lines[rank].score = score;
+                iter_lines[rank].pv_len = len;
+                iter_lines[rank].pv[..len].copy_from_slice(&self.pv_table[0][..len]);
+                self.root_excluded[rank] = mv;
+                self.root_excluded_len = rank + 1;
+                iter_done = rank + 1;
+            }
+
+            self.root_excluded = [Move::NULL; 4];
+            self.root_excluded_len = 0;
+
+            if self.stopped && iter_done < k {
+                // Keep completed rank-0 improvement if we finished at least line #1 at depth 1
+                if completed_depth == 0 && iter_done > 0 {
+                    for i in 0..iter_done {
+                        out_lines[i] = iter_lines[i];
+                    }
+                    completed_depth = depth;
+                }
+                break;
+            }
+
+            // Sort completed lines descending by score
+            for i in 0..iter_done {
+                for j in (i + 1)..iter_done {
+                    if iter_lines[j].score > iter_lines[i].score {
+                        iter_lines.swap(i, j);
+                    }
+                }
+            }
+            for i in 0..iter_done {
+                out_lines[i] = iter_lines[i];
+            }
+            completed_depth = depth;
+
+            let elapsed = self.now_ms().saturating_sub(start_ms);
+            for rank in 0..iter_done {
+                let info = SearchInfo {
+                    depth,
+                    seldepth: self.seldepth,
+                    score: out_lines[rank].score,
+                    nodes: self.nodes,
+                    time_ms: elapsed,
+                    pv: out_lines[rank].pv,
+                    pv_len: out_lines[rank].pv_len,
+                };
+                on_line(rank, &info);
+            }
+
+            if root_list.len == 1 && depth >= 4 && limits.max_depth == 0 {
+                break;
+            }
+            if out_lines[0].score.abs() > MATE_BOUND && depth >= 4 && limits.max_depth == 0 {
+                break;
+            }
+            if soft_deadline_ms != 0 && self.now_ms() >= soft_deadline_ms {
+                break;
+            }
+        }
+
+        let res = SearchResult {
+            best_move: out_lines[0].pv[0],
+            score: out_lines[0].score,
+            depth: completed_depth,
+            seldepth: self.seldepth,
+            nodes: self.nodes,
+            time_ms: self.now_ms().saturating_sub(start_ms),
+            pv: out_lines[0].pv,
+            pv_len: out_lines[0].pv_len,
+        };
+        (res, k)
     }
 }

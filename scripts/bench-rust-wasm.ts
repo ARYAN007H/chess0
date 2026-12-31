@@ -30,7 +30,12 @@ function tsPerft(pos: Position, depth: number): number {
 
 async function benchWasm(label: string, path: string): Promise<void> {
   const bytes = readFileSync(path);
-  const { instance } = await WebAssembly.instantiate(bytes, {});
+  const { instance } = await WebAssembly.instantiate(bytes, {
+    env: {
+      js_now_ms: () => performance.now(),
+      js_on_info: () => {},
+    },
+  });
   const ex = instance.exports as unknown as WasmExports;
   ex.wasm_init();
 

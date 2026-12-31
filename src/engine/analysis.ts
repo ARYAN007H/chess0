@@ -40,7 +40,7 @@ export const CLASSIFICATION_META: Record<MoveClassification, ClassificationMeta>
     symbol: '📖',
     colorClass: 'text-amber-700 dark:text-amber-300',
     badgeBg: '#a88865',
-    description: 'Established Grandmaster opening theory move.',
+    description: 'Established opening theory move.',
   },
   brilliant: {
     label: 'Brilliant',

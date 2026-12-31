@@ -77,7 +77,12 @@ function verifyParity(nativeBin: string, nnuePath: string): void {
 }
 
 async function benchWasmSearch(label: string, wasmPath: string, nnueBytes: Uint8Array, depth: number): Promise<void> {
-  const { instance } = await WebAssembly.instantiate(readFileSync(wasmPath), {});
+  const { instance } = await WebAssembly.instantiate(readFileSync(wasmPath), {
+    env: {
+      js_now_ms: () => performance.now(),
+      js_on_info: () => {},
+    },
+  });
   const ex = instance.exports as unknown as WasmExports;
   ex.wasm_init();
 

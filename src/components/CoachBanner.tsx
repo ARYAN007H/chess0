@@ -115,7 +115,7 @@ function CoachAvatarSvg({ mood }: { mood: CoachMood }) {
         className="absolute -top-1 -right-1 flex h-5 min-w-5 items-center justify-center rounded-full px-1 font-mono text-2xs font-black text-white shadow ring-2 ring-sunken"
         style={{ backgroundColor: accent }}
       >
-        {mood === 'excited' ? '!!' : mood === 'warning' ? '?' : mood === 'locked' ? '🔒' : 'GM'}
+        {mood === 'excited' ? '!!' : mood === 'warning' ? '?' : mood === 'locked' ? '🔒' : 'C'}
       </span>
     </div>
   );
@@ -147,7 +147,7 @@ export function CoachBanner({ message, ttsEnabled, onToggleTts }: CoachBannerPro
         <div className="relative flex items-center justify-between gap-1.5">
           <div className="flex min-w-0 items-center gap-1.5">
             <span className="text-2xs font-black tracking-wider text-ink-3 uppercase">
-              GM Coach Viktor
+              Coach
             </span>
             {message.badgeText && (
               <span

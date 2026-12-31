@@ -5,12 +5,12 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta
       name="description"
-      content="Chess0 v3 — Grandmaster-grade TypeScript chess workbench with 3-line Multi-PV search, real-time move classification, and opening explorer."
+      content="Chess0 — a local-first chess workbench powered by a Rust WebAssembly SIMD engine, NNUE evaluation, 3-line Multi-PV search, real-time move classification, and opening explorer."
     />
-    <meta property="og:title" content="Chess0 v3 — Grandmaster Chess Engine & Analysis Workbench" />
+    <meta property="og:title" content="Chess0 — Rust WASM & NNUE Chess Workbench" />
     <meta
       property="og:description"
-      content="Play and analyze with Chess0 v3: 3-line Multi-PV search, real-time move classification, accuracy metrics, and Grandmaster opening repertoire."
+      content="Play and analyze with Chess0: Rust WASM SIMD engine, NNUE evaluation, 3-line Multi-PV search, move classification, accuracy metrics, and opening explorer."
     />
     <meta name="theme-color" content="#262420" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -23,7 +23,7 @@
       rel="icon"
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2321201d'/%3E%3Ctext x='32' y='46' font-size='40' text-anchor='middle' fill='%2381b64c'%3E%E2%99%9E%3C/text%3E%3C/svg%3E"
     />
-    <title>Chess0 v3 — Grandmaster Chess Engine & Analysis Workbench</title>
+    <title>Chess0 — Rust WASM & NNUE Chess Engine & Analysis Workbench</title>
     <script>
       (function () {
         var t;
@@ -34,6 +34,10 @@
           t = 'dark';
         }
         document.documentElement.classList.toggle('dark', t === 'dark');
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) {
+          meta.setAttribute('content', t === 'dark' ? '#262420' : '#f2f0ea');
+        }
       })();
     </script>
   </head>

@@ -110,7 +110,7 @@ export function LearnCenter({
 
             {(showTip || lessonStatus === 'wrong') && lessonStatus !== 'completed' && (
               <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-700 dark:text-amber-200">
-                <strong className="font-extrabold">💡 Coach Viktor’s Tip:</strong>{' '}
+                <strong className="font-extrabold">💡 Coach Tip:</strong>{' '}
                 {currentStep.coachTip}
               </div>
             )}

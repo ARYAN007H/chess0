@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { MouseEvent as ReactMouseEvent } from 'react';
 import { useChessGame } from './useChessGame';
 import type { Level, Side } from './useChessGame';
 import { defaultThreadCount } from './enginePool';
@@ -29,17 +30,17 @@ type WorkbenchTab = 'arena' | 'puzzles' | 'academy' | 'analysis' | 'openings' | 
 function shortLevel(level: Level): string {
   switch (level) {
     case 'random':
-      return 'Random · 400 Elo';
+      return 'Random';
     case 'beginner':
-      return 'Beginner · 850 Elo';
+      return 'Beginner · Depth 2';
     case 'intermediate':
-      return 'Club · 1350 Elo';
+      return 'Club · Depth 4';
     case 'full':
-      return 'v1 Classic · 1850 Elo';
+      return 'Classic · TS v1';
     case 'v2':
-      return 'v2 Positional · 2300 Elo';
+      return 'Positional · TS v2';
     case 'v3':
-      return 'v3 Champion · NNUE';
+      return 'Rust WASM + NNUE';
   }
 }
 
@@ -100,17 +101,19 @@ export default function App() {
     if (!el) return;
     const updateSize = () => {
       const isDesktop = window.innerWidth >= 1024;
-      const rightDockW = window.innerWidth >= 1280 ? 430 : 395;
+      const rightDockW =
+        window.innerWidth >= 1536 ? 440 : window.innerWidth >= 1280 ? 412 : 372;
       const leftNavW = 176;
       const stageW = isDesktop
         ? Math.min(el.clientWidth, window.innerWidth - leftNavW - rightDockW)
         : el.clientWidth;
-      // Subtract horizontal padding (32px) + EvalBar & gap (36px) + breathing room (12px) = 80px
-      const availW = Math.max(260, stageW - 80);
+      const stageH = window.innerHeight;
+      // Subtract stage padding + EvalBar & gap + breathing room = 64px
+      const availW = Math.max(260, stageW - 64);
       const availH = isDesktop
-        ? Math.max(280, window.innerHeight - 118)
-        : Math.max(280, window.innerHeight - 200);
-      const next = Math.floor(Math.min(availW, availH, 640));
+        ? Math.max(280, stageH - 112)
+        : Math.max(280, stageH - 196);
+      const next = Math.floor(Math.min(availW, availH, 760));
       setBoardWidth(next);
     };
     updateSize();
@@ -135,6 +138,50 @@ export default function App() {
   const handleToggleTts = (on: boolean) => {
     setTtsEnabled(on);
     coachVoice.setEnabled(on);
+  };
+
+  const handleToggleTheme = (e: ReactMouseEvent<HTMLButtonElement>) => {
+    const next = game.theme === 'dark' ? 'light' : 'dark';
+    const reduceMotion =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const doc = document as unknown as {
+      startViewTransition?: (update: () => void | Promise<void>) => {
+        ready: Promise<void>;
+      };
+    };
+    if (reduceMotion || typeof doc.startViewTransition !== 'function') {
+      game.setTheme(next);
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const maxRadius = Math.hypot(
+      Math.max(cx, window.innerWidth - cx),
+      Math.max(cy, window.innerHeight - cy),
+    );
+    const transition = doc.startViewTransition(() => {
+      document.documentElement.classList.toggle('dark', next === 'dark');
+      game.setTheme(next);
+    });
+    transition.ready
+      .then(() => {
+        document.documentElement.animate(
+          {
+            clipPath: [
+              `circle(0px at ${cx}px ${cy}px)`,
+              `circle(${maxRadius}px at ${cx}px ${cy}px)`,
+            ],
+          },
+          {
+            duration: 360,
+            easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+            pseudoElement: '::view-transition-new(root)',
+          },
+        );
+      })
+      .catch(() => {});
   };
 
   const handleNavSelect = (tab: WorkbenchTab) => {
@@ -191,7 +238,7 @@ export default function App() {
         : `Puzzle Opponent (${game.activePuzzle.rating})`;
     }
     if (game.mode === 'academy') {
-      return side === game.playerSide ? 'Student (You)' : 'GM Coach Viktor';
+      return side === game.playerSide ? 'Student (You)' : 'Coach';
     }
     if (game.mode === 'pvp') {
       if (game.pvpSubMode === 'online' && game.roomState) {
@@ -203,7 +250,7 @@ export default function App() {
     }
     const lvl = game.levels[side];
     const engineTitle =
-      lvl === 'v3' ? 'Chess0 v3 GM' : lvl === 'v2' ? 'Chess0 v2' : 'Chess0';
+      lvl === 'v3' ? 'Chess0 (Rust)' : lvl === 'v2' ? 'Chess0 v2' : 'Chess0';
     if (game.mode === 'analysis') return side === 'white' ? 'White' : 'Black';
     if (game.mode === 'eve') return `${engineTitle} (${side === 'white' ? 'W' : 'B'})`;
     return side === game.playerSide
@@ -231,7 +278,7 @@ export default function App() {
     if (game.mode === 'analysis') return 'Sandbox';
     if (game.mode === 'eve') return shortLevel(game.levels[side]);
     if (side === game.playerSide) {
-      return game.botPlayStyle === 'comp' ? 'Rated · No Hints' : 'Learn Mode';
+      return game.botPlayStyle === 'comp' ? 'No Hints' : 'Learn Mode';
     }
     return shortLevel(game.levels[side]);
   };
@@ -336,7 +383,7 @@ export default function App() {
         mood: 'neutral',
         headline: `Find the best move for ${game.activePuzzle.sideToSolve === 'white' ? 'White' : 'Black'}.`,
         body: 'Calculate forcing checks, captures, and tactical threats before making your move. Need a nudge? Click Hint below.',
-        badgeText: `Rated ${game.activePuzzle.rating}`,
+        badgeText: `Rating ${game.activePuzzle.rating}`,
         badgeColor: '#5c5953',
       };
     }
@@ -376,9 +423,9 @@ export default function App() {
         headline:
           game.mode === 'pvp'
             ? 'Live Multiplayer · Fair-Play Active'
-            : `Competitive Rated Game (${game.compElo} Elo)`,
-        body: 'Coach suggestions and evaluation bars are hidden during rated play. Full 3-line Game Review unlocks as soon as the match finishes.',
-        badgeText: 'Rated',
+            : `Competitive Match (Local rating ${game.compElo})`,
+        body: 'Hints, arrows, and evaluation bars are hidden during this match. Full 3-line review unlocks when the match ends.',
+        badgeText: 'No hints',
         badgeColor: '#5c5953',
       };
     }
@@ -419,7 +466,7 @@ export default function App() {
 
     return {
       mood: 'neutral',
-      headline: "Hi, I'm Coach Viktor! Ready to play or train?",
+      headline: "Hi, I'm Coach! Ready to play or train?",
       body: topSug
         ? `Recommended opening move: 1. ${topSug.san} — ${topSug.explanation}`
         : `Choose a classical opening move on the board, or explore ${PUZZLE_LIBRARY.length} Puzzles and ${TOTAL_ACADEMY_LESSONS} Lessons.`,
@@ -469,8 +516,8 @@ export default function App() {
 
   return (
     <div className="flex min-h-screen flex-col bg-bg text-ink lg:h-screen lg:flex-row lg:overflow-hidden">
-      {/* Left Vertical Chess.com Studio Sidebar (#21201d) */}
-      <aside className="flex shrink-0 flex-row items-center justify-between border-b border-black/20 bg-chrome px-3 py-2 text-chrome-ink lg:w-44 lg:flex-col lg:items-stretch lg:justify-between lg:border-b-0 lg:border-r lg:border-black/30 lg:px-2.5 lg:py-3">
+      {/* Left Vertical Studio Sidebar */}
+      <aside className="flex shrink-0 flex-row items-center justify-between border-b border-chrome-line bg-chrome px-3 py-2 text-chrome-ink lg:w-44 lg:flex-col lg:items-stretch lg:justify-between lg:border-b-0 lg:border-r lg:border-chrome-line lg:px-2.5 lg:py-3">
         <div className="flex items-center gap-3 lg:flex-col lg:items-stretch lg:gap-4">
           {/* Chess0 Wordmark */}
           <button
@@ -484,11 +531,11 @@ export default function App() {
               </svg>
             </span>
             <div>
-              <div className="text-base font-black leading-none tracking-tight text-white">
+              <div className="text-base font-black leading-none tracking-tight text-chrome-ink">
                 Chess<span className="text-accent">0</span>
               </div>
               <div className="hidden text-2xs font-bold text-chrome-ink-3 lg:block">
-                v3 Grandmaster
+                Rust · WASM · NNUE
               </div>
             </div>
           </button>
@@ -508,7 +555,7 @@ export default function App() {
                   className={`flex items-center justify-between rounded-lg px-2.5 py-2 text-xs font-extrabold transition ${
                     active
                       ? 'bg-accent text-on-accent shadow-card'
-                      : 'text-chrome-ink hover:bg-white/5 hover:text-white'
+                      : 'text-chrome-ink hover:bg-chrome-raised hover:text-ink'
                   }`}
                 >
                   <span className="flex items-center gap-2.5">
@@ -520,7 +567,7 @@ export default function App() {
                       className={`hidden rounded px-1.5 py-0.5 font-mono text-[10px] font-extrabold lg:inline ${
                         active
                           ? 'bg-black/25 text-white'
-                          : 'bg-white/10 text-chrome-accent'
+                          : 'bg-chrome-raised text-chrome-accent'
                       }`}
                     >
                       {item.badge}
@@ -533,7 +580,7 @@ export default function App() {
         </div>
 
         {/* Bottom Actions */}
-        <div className="flex items-center gap-1.5 lg:flex-col lg:items-stretch lg:gap-2 lg:border-t lg:border-white/10 lg:pt-3">
+        <div className="flex items-center gap-1.5 lg:flex-col lg:items-stretch lg:gap-2 lg:border-t lg:border-chrome-line lg:pt-3">
           <button
             type="button"
             data-start="true"
@@ -543,31 +590,43 @@ export default function App() {
                 game.createInviteRoom('white');
               }
             }}
-            className="whitespace-nowrap rounded-lg bg-chrome-raised px-2.5 py-2 text-xs font-extrabold text-white transition hover:bg-chrome-raised-hover"
+            className="whitespace-nowrap rounded-lg border border-chrome-line bg-chrome-raised px-2.5 py-2 text-xs font-extrabold text-chrome-ink transition hover:bg-chrome-raised-hover"
           >
             Invite Friend
+          </button>
+
+          <button
+            type="button"
+            onClick={handleToggleTheme}
+            title={game.theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+            aria-label={game.theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+            className="rounded-lg border border-chrome-line bg-chrome-raised px-2.5 py-2 text-xs font-bold text-chrome-ink transition hover:bg-chrome-raised-hover lg:hidden"
+          >
+            {game.theme === 'dark' ? '☀' : '☾'}
           </button>
 
           <div className="hidden grid-cols-2 gap-1.5 lg:grid">
             <button
               type="button"
               onClick={() => game.setSoundOn(!game.soundOn)}
-              className="rounded-md bg-chrome-raised px-2 py-1.5 text-2xs font-bold text-chrome-ink transition hover:bg-chrome-raised-hover hover:text-white"
+              className="rounded-md bg-chrome-raised px-2 py-1.5 text-2xs font-bold text-chrome-ink transition hover:bg-chrome-raised-hover hover:text-ink"
             >
               {game.soundOn ? 'Sound On' : 'Muted'}
             </button>
             <button
               type="button"
-              onClick={() => game.setTheme(game.theme === 'dark' ? 'light' : 'dark')}
-              className="rounded-md bg-chrome-raised px-2 py-1.5 text-2xs font-bold text-chrome-ink transition hover:bg-chrome-raised-hover hover:text-white"
+              onClick={handleToggleTheme}
+              title={game.theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+              aria-label={game.theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+              className="rounded-md bg-chrome-raised px-2 py-1.5 text-2xs font-bold text-chrome-ink transition hover:bg-chrome-raised-hover hover:text-ink"
             >
-              {game.theme === 'dark' ? 'Light UI' : 'Dark UI'}
+              {game.theme === 'dark' ? '☀ Light' : '☾ Dark'}
             </button>
             <button
               type="button"
               onClick={() => game.setSearchThreads(game.searchThreads >= 4 ? 1 : game.searchThreads + 1)}
               title="Engine worker threads (multi-core search fan-out)"
-              className="rounded-md bg-chrome-raised px-2 py-1.5 text-2xs font-bold text-chrome-ink transition hover:bg-chrome-raised-hover hover:text-white"
+              className="rounded-md bg-chrome-raised px-2 py-1.5 text-2xs font-bold text-chrome-ink transition hover:bg-chrome-raised-hover hover:text-ink"
             >
               Threads ×{game.searchThreads}
             </button>
@@ -577,7 +636,7 @@ export default function App() {
                 game.setSearchThreads(defaultThreadCount());
               }}
               title="Reset search threads to the recommended count for this machine"
-              className="rounded-md bg-chrome-raised px-2 py-1.5 text-2xs font-bold text-chrome-ink transition hover:bg-chrome-raised-hover hover:text-white"
+              className="rounded-md bg-chrome-raised px-2 py-1.5 text-2xs font-bold text-chrome-ink transition hover:bg-chrome-raised-hover hover:text-ink"
             >
               Auto
             </button>
@@ -585,7 +644,7 @@ export default function App() {
         </div>
       </aside>
 
-      {/* Center Stage + Right Unified Chess.com Dock */}
+      {/* Center Stage + Right Unified Dock */}
       <main className="flex min-w-0 flex-1 flex-col lg:h-full lg:flex-row lg:overflow-hidden">
         {/* Center Column: Measured Square Board Stage */}
         <section
@@ -673,8 +732,8 @@ export default function App() {
           </div>
         </section>
 
-        {/* Right Column: Unified Chess.com Full-Height Studio Dock (#262522) */}
-        <section className="flex w-full shrink-0 flex-col border-t border-line bg-surface lg:h-full lg:w-[395px] lg:border-l lg:border-t-0 xl:w-[430px]">
+        {/* Right Column: Unified Full-Height Studio Dock */}
+        <section className="flex w-full shrink-0 flex-col border-t border-line bg-surface lg:h-full lg:w-[372px] lg:border-l lg:border-t-0 xl:w-[412px] 2xl:w-[440px]">
           {/* Top Coach Viktor Speech Bubble Header */}
           <CoachBanner
             message={coachMessage}
@@ -753,9 +812,9 @@ export default function App() {
               (game.isAssistanceHidden ? (
                 <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-xs text-ink-2">
                   <strong className="block font-extrabold text-amber-700 dark:text-amber-300">
-                    Game Review Locked During Active Rated Match
+                    Game Review Locked During Active Match
                   </strong>
-                  Finish or resign the current competitive match to unlock the Evaluation Graph, Accuracy %, and Move Coach breakdown.
+                  Finish or resign the current match to unlock the Evaluation Graph, Accuracy %, and Move Coach breakdown.
                 </div>
               ) : (
                 <AnalysisPanel
@@ -778,9 +837,9 @@ export default function App() {
               (game.isAssistanceHidden ? (
                 <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-xs text-ink-2">
                   <strong className="block font-extrabold text-amber-700 dark:text-amber-300">
-                    Opening Explorer Locked During Active Rated Match
+                    Opening Explorer Locked During Active Match
                   </strong>
-                  Switch to Coach Mode or finish the current match to browse master continuations.
+                  Switch to Coach Mode or finish the current match to browse the opening book.
                 </div>
               ) : (
                 <OpeningExplorer

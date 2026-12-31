@@ -100,7 +100,7 @@ function buildStepsFromOpeningLines(
         prompt: `Play the theoretical ${line.name} continuation (${fromSq} → ${toSq}) for ${sideLabel}. ${line.note}`,
         correctUci: [targetUci],
         coachTip: `In the ${line.name} (${line.eco}), move the piece on ${fromSq} to ${toSq} to fight for central squares and piece coordination.`,
-        successNote: `Correct! ${targetUci} is the established Grandmaster main line in the ${line.name}.`,
+        successNote: `Correct! ${targetUci} is the established main line in the ${line.name}.`,
       });
 
       makeMove(pos, matchedMove);
@@ -386,13 +386,13 @@ function buildFullAcademyCurriculum(): AcademyModule[] {
     {
       id: 'course-16-gm-masterpieces',
       category: 'Endgame Mastery',
-      title: '15. Immortal Grandmaster Masterpieces & Deep Combinations',
+      title: '15. Immortal Classics & Deep Combinations',
       difficulty: 'Master',
       summary: 'Replay the greatest sacrificial finishes of Morphy, Philidor, Légal, Boden, and Kasparov.',
       steps: buildStepsFromThemes(
         ['Queen Sacrifice', 'Smothered Mate', 'Discovered Attack', 'Royal Fork', 'Arabian Mate'],
         28,
-        'Grandmaster Combination',
+        'Classic Combination',
       ),
     },
   ];

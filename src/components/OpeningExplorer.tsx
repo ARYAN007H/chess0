@@ -61,7 +61,7 @@ export function OpeningExplorer({
         {(
           [
             ['explorer', 'Book Moves'],
-            ['repertoire', 'GM Repertoire'],
+            ['repertoire', 'Repertoire'],
             ['tactics', 'Test Positions'],
           ] as const
         ).map(([id, label]) => (
@@ -80,7 +80,7 @@ export function OpeningExplorer({
         <div className="space-y-2">
           {continuations.length === 0 ? (
             <div className="rounded-lg border border-dashed border-line p-4 text-center text-xs text-ink-3">
-              Position is beyond the Grandmaster opening book. Chess0 v3 calculates novel lines from scratch using 3-line Multi-PV search.
+              Position is outside the bundled opening book. Chess0 calculates from scratch using 3-line Multi-PV search.
             </div>
           ) : (
             <div className="space-y-1.5">

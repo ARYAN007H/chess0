@@ -10,7 +10,7 @@ interface PromotionDialogProps {
 
 export function PromotionDialog({ side, onChoose }: PromotionDialogProps) {
   return (
-    <div className="animate-fade absolute inset-0 z-30 flex items-center justify-center bg-black/50 backdrop-blur-[2px]">
+    <div className="animate-fade absolute inset-0 z-30 flex items-center justify-center bg-black/60">
       <div className="animate-pop rounded-2xl border border-line bg-surface p-4 shadow-board">
         <p className="micro-label mb-3 text-center">Promote to</p>
         <div className="flex gap-2">
