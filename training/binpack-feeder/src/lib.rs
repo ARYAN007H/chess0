@@ -95,7 +95,6 @@ pub struct Feeder {
     kept: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     handles: Vec<JoinHandle<()>>,
-    inp: u16,
 }
 
 fn halfk_bucket_mirror(king_sq: usize, persp_white: bool, king_buckets: usize) -> (usize, bool) {
@@ -542,7 +541,6 @@ pub extern "C" fn feeder_create(
         kept,
         stop,
         handles,
-        inp: cfg.inp,
     };
     Box::into_raw(Box::new(feeder))
 }
