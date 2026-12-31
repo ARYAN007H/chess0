@@ -1,0 +1,70 @@
+name: NNUE Candidate Gate
+
+# Plays the shipped champion against ungated Kaggle nets.
+# Candidate binaries live on the nnue-candidates prerelease, not in git.
+
+on:
+  push:
+    paths:
+      - '.github/workflows/nnue-gate.yml'
+  workflow_dispatch:
+    inputs:
+      pairs:
+        description: 'Paired games (x2) per candidate'
+        default: '20'
+      movetime:
+        description: 'Movetime per move in ms'
+        default: '250'
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - run: bun install --frozen-lockfile
+
+      - name: Download candidate nets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p data/candidates
+          gh release download nnue-candidates --repo "$GITHUB_REPOSITORY" --dir data/candidates
+          cp public/nnue-v1.bin data/nnue-v1.bin
+          ls -la data/candidates data/nnue-v1.bin
+
+      - name: Champion vs 32-wide 280M fine-tune
+        run: |
+          bunx tsx scripts/match.ts --a v3nnue --b v3nnue2 \
+            --nnue2 data/candidates/nnue-v20-280m-12ep-ft9sf.bin \
+            --pairs "${{ inputs.pairs || '20' }}" \
+            --movetime "${{ inputs.movetime || '250' }}"
+
+      - name: Champion vs 64-wide SF fine-tune
+        run: |
+          bunx tsx scripts/match.ts --a v3nnue --b v3nnue2 \
+            --nnue2 data/candidates/nnue-v21-64w-ft9sf.bin \
+            --pairs "${{ inputs.pairs || '20' }}" \
+            --movetime "${{ inputs.movetime || '250' }}"
+
+      - name: Champion vs 64-wide 280M
+        run: |
+          bunx tsx scripts/match.ts --a v3nnue --b v3nnue2 \
+            --nnue2 data/candidates/nnue-v15-64w-280m-14ep.bin \
+            --pairs "${{ inputs.pairs || '20' }}" \
+            --movetime "${{ inputs.movetime || '250' }}"
+
+      - name: Champion vs 128-wide 280M
+        run: |
+          bunx tsx scripts/match.ts --a v3nnue --b v3nnue2 \
+            --nnue2 data/candidates/nnue-v30-128w-280m-6ep.bin \
+            --pairs "${{ inputs.pairs || '20' }}" \
+            --movetime "${{ inputs.movetime || '250' }}"

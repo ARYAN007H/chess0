@@ -99,7 +99,7 @@ check evasions. Verified against the 6 standard perft positions plus a
 | --- | --- |
 | `search.ts` | Iterative deepening, negamax + PVS, quiescence with check evasions & delta pruning, MVV-LVA + killers + history, TT, null-move, LMR, check extension |
 | `searchV2.ts` | Aspiration windows, counter-moves, reverse futility / futility pruning, SEE-based pruning |
-| `searchV3.ts` | 2M-entry TT probed in search *and* qsearch (TT-scored eval refinement), singular extensions, continuation/countermove/capture history with gravity, SEE-classified ordering, razoring, ProbCut, late-move pruning, history-modulated LMR, adaptive time management |
+| `searchV3.ts` | 4M-entry TT probed in search and qsearch, singular extensions, continuation/countermove/capture history, pawn-hash correction history, SEE ordering, razoring, ProbCut, late-move pruning, history pruning, quiet SEE pruning, history-modulated LMR, adaptive time management |
 
 `bookV3.ts` implements the **hybrid opening book**: at the root, book theory
 is evaluated *alongside* the full search and the engine deviates when it
@@ -108,16 +108,22 @@ calculates a stronger novelty. It also powers the UI opening explorer
 
 ### NNUE inference (`nnue.ts`)
 
-- Architecture: `768×32×2 → 32 → 1`, fully quantized — int16 layer-1 weights
-  (QA=1024), int8 layers 2–3 (QB=64), ClippedReLU activations, SCALE=400.
-- Input is 768 features from the **side-to-move perspective** (own pieces
-  0–5, opponent 6–11), trained as **two independent views**, so layer 1
-  keeps four H1-wide accumulators per ply on the position stack —
-  slot layout `[V0W | V0B | V1W | V1B]` (white/black placements under both
-  weight tables). Updates are per-move deltas; eval time reads two slots.
-- The little-endian network file includes its dimensions and quantization
-  parameters in the header. The loader supports `C0NNUE01` (ClippedReLU) and
-  `C0NNUE02` (Squared ClippedReLU) and validates the header before use.
+- The site network is `768×64×2 → 32 → 1`, fully quantized, with SCReLU on
+  layer 1 (`C0NNUE02`, QA=400, QB=64, SCALE=400). The loader reads H1, H2,
+  and the input width from the file header, so a 32-wide or 128-wide net of
+  the same format can load without a code change.
+- Piece-square inputs are 768 features: 12 piece types × 64 squares, from
+  each side's perspective. `C0NNUE03` selects 8-bucket HalfK inputs (6144),
+  where the feature also depends on the king square. A king move rebuilds
+  that side's accumulators.
+- Layer 1 keeps four H1-wide accumulators per ply, slot layout
+  `[V0W | V0B | V1W | V1B]`. Updates are per-move deltas; eval reads two slots.
+- The little-endian header carries magic, dimensions, and quantization
+  parameters. Supported magics are `C0NNUE01` (ClippedReLU), `C0NNUE02`
+  (Squared ClippedReLU), and `C0NNUE03` (HalfK Squared ClippedReLU).
+- Layer-2/3 inference uses a WASM SIMD kernel when the dimensions fit.
+  Layer-1 accumulator deltas use the same kernel when the rebuilt module is
+  present, and otherwise stay on the TypeScript path. Both paths are bit-exact.
 - The feature extraction and every quantization step are **mirrored
   bit-for-bit in `training/nnue_train.py`**. `scripts/nnue-verify.ts` prints
   TypeScript reference evaluations for comparison with the trainer output;

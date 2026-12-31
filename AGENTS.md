@@ -44,6 +44,10 @@ The engine invariants are documented in [ARCHITECTURE.md](ARCHITECTURE.md): no D
 | Workflow | Purpose | Caution |
 | --- | --- | --- |
 | `deploy.yml` | Build and publish the GitHub Pages site from `main` | Runs automatically on pushes to `main` |
+| `ci.yml` | Typecheck, unit tests, and strict puzzle verification | Runs on pushes and pull requests |
+| `perft.yml` | Move-generation gate, including start-position perft(6) | Runs on engine changes |
+| `nnue-wasm.yml` | Rebuild the NNUE WASM SIMD kernel | Runs when the kernel sources change |
+| `nnue-gate.yml` | Match candidate networks against the site champion | Uses Actions time |
 | `tune.yml` | Run evaluation tuning and match gates | Uses Actions time; maintainer-directed |
 | `nnue-data.yml` | Generate and merge self-play NNUE data | Uses Actions time and creates artifacts |
 | `nnue-sf-labels.yml` | Relabel NNUE positions with Stockfish | Can be a long-running CPU workflow |

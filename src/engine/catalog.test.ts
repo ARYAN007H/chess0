@@ -7,8 +7,7 @@ import { chessNotationToSpeech } from '../coachTts';
 import { materialStatus } from '../components/PlayerCard';
 
 test('PUZZLE_LIBRARY contains only verified legal tactical puzzles', () => {
-  // 150 handcrafted, engine-verified puzzles (batches 01-03). Batches 04-10
-  // are still empty stubs, so the floor stays at 150 until they are authored.
+  // 150 handcrafted puzzles from batches 01-03, plus batch 04 as it lands.
   assert.ok(
     PUZZLE_LIBRARY.length >= 150,
     `Expected >= 150 puzzles, got ${PUZZLE_LIBRARY.length}`,

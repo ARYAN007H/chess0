@@ -53,13 +53,24 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 IN = 768
+FEATURES = "ps"  # "ps" = 768 piece-square | "halfk8" = 8-bucket HalfK (6144)
 QB = 64
 SCALE = 400
 ACT = "crelu"  # "crelu" (v1, QA=1024) | "screlu" (v2, QA=400) — set by main()
 QA = 1024
 
 MAGIC = {"crelu": b"C0NNUE01", "screlu": b"C0NNUE02"}
+MAGIC_HALFK = b"C0NNUE03"
 QA_BY_ACT = {"crelu": 1024, "screlu": 400}
+
+
+def set_features(name: str):
+    """Select the input set. HalfK writes C0NNUE03 and 6144-wide L1 rows."""
+    global FEATURES, IN
+    if name not in ("ps", "halfk8"):
+        raise SystemExit(f"unknown --features {name}")
+    FEATURES = name
+    IN = 6144 if name == "halfk8" else 768
 
 
 def set_activation(act: str):
@@ -165,6 +176,28 @@ def fen_row_to_codes(fen: str):
     return codes, stm
 
 
+def _king_sq64(codes: np.ndarray, white: bool) -> int:
+    target = 5 if white else 11
+    hits = np.flatnonzero(codes == target)
+    if hits.size != 1:
+        raise ValueError("position must contain exactly one king of each color")
+    return int(hits[0])
+
+
+def _halfk_feature(code: int, sq64: int, perspective_white: bool, king_sq64: int) -> int:
+    """8-bucket HalfK id. Mirrors src/engine/nnue.ts halfKFeature."""
+    typ = code % 6
+    own = (code < 6) == perspective_white
+    oriented = sq64 if perspective_white else (sq64 ^ 56)
+    king = king_sq64 if perspective_white else (king_sq64 ^ 56)
+    mirror = (king & 7) >= 4
+    if mirror:
+        oriented ^= 7
+        king ^= 7
+    bucket = (4 if (king >> 3) >= 4 else 0) + (king & 7)
+    return bucket * 768 + (typ if own else typ + 6) * 64 + oriented
+
+
 def _features_from_codes(codes: np.ndarray, stm: int):
     """Both views' feature ids + validity for one position (packed 32 slots)."""
     sq = np.arange(64, dtype=np.int64)
@@ -173,10 +206,25 @@ def _features_from_codes(codes: np.ndarray, stm: int):
     valid = codes < 12
     type_ = codes % 6
     own_a = is_white == (stm == 0)
-    featA64 = (np.where(own_a, type_, type_ + 6) * 64 + sqA).astype(np.int16)
-    featB64 = (np.where(own_a, type_ + 6, type_) * 64 + (sqA ^ 56)).astype(np.int16)
-    featA64[~valid] = 0
-    featB64[~valid] = 0
+    if FEATURES == "halfk8":
+        wk = _king_sq64(codes, True)
+        bk = _king_sq64(codes, False)
+        stm_white = stm == 0
+        featA64 = np.zeros(64, np.int16)
+        featB64 = np.zeros(64, np.int16)
+        for s in range(64):
+            code = int(codes[s])
+            if code >= 12:
+                continue
+            # View A is the side to move; view B is the opponent. This matches
+            # eval, which reads V0 from the stm perspective and V1 from the other.
+            featA64[s] = _halfk_feature(code, s, stm_white, wk if stm_white else bk)
+            featB64[s] = _halfk_feature(code, s, not stm_white, bk if stm_white else wk)
+    else:
+        featA64 = (np.where(own_a, type_, type_ + 6) * 64 + sqA).astype(np.int16)
+        featB64 = (np.where(own_a, type_ + 6, type_) * 64 + (sqA ^ 56)).astype(np.int16)
+        featA64[~valid] = 0
+        featB64[~valid] = 0
     featA, maskA = pack32(featA64[None], valid[None])
     featB, _ = pack32(featB64[None], valid[None])
     return featA[0], featB[0], maskA[0]
@@ -612,7 +660,11 @@ def shuffle_stage(srcs: list[str], out_dir: str, block_rows: int = 1 << 22, seed
         if not os.path.isfile(man_path):
             raise ValueError(f"{d}: no manifest.json (is this a --decode-only chunk dir?)")
         with open(man_path) as f:
-            sizes.append(int(json.load(f)["positions"]))
+            man = json.load(f)
+        chunk_features = man.get("features", "ps")
+        if chunk_features != FEATURES:
+            raise ValueError(f"{d}: manifest features {chunk_features} != trainer features {FEATURES}")
+        sizes.append(int(man["positions"]))
     # validate on-disk sizes BEFORE opening outputs (same contract as
     # load_predecoded) — a short raw would otherwise die inside np.memmap with
     # the outputs already truncated, a long raw would be silently truncated
@@ -670,6 +722,9 @@ def load_predecoded(dirs):
         if not os.path.isfile(man_path):
             raise ValueError(f"{d}: no manifest.json (is this a --decode-only chunk dir?)")
         man = json.load(open(man_path))
+        chunk_features = man.get("features", "ps")
+        if chunk_features != FEATURES:
+            raise ValueError(f"{d}: manifest features {chunk_features} != trainer features {FEATURES}")
         n = int(man["positions"])
         expect = {"fa": (np.int16, (n, 32)), "fb": (np.int16, (n, 32)),
                   "m": (np.uint8, (n, 32)), "l": (np.float32, (n,))}
@@ -773,6 +828,7 @@ class SmallNNUE(nn.Module):
     def __init__(self, h1: int = 32, h2: int = 32, act: str = "crelu"):
         super().__init__()
         self.h1, self.h2, self.act = h1, h2, act
+        self.inp = IN
         self.w1 = nn.Parameter(torch.zeros(2, h1, IN))
         self.b1 = nn.Parameter(torch.zeros(2, h1))
         self.w2 = nn.Parameter(torch.zeros(2 * h1, h2))
@@ -818,6 +874,8 @@ def main():
     ap.add_argument("--seed", type=int, default=12345, help="torch seed (numpy split is already seeded)")
     ap.add_argument("--h1", type=int, default=32, help="layer-1 width (TS reads H1 from the file header)")
     ap.add_argument("--h2", type=int, default=32, help="layer-2 width")
+    ap.add_argument("--features", choices=("ps", "halfk8"), default="ps",
+                    help="ps = 768 piece-square inputs; halfk8 = 8-bucket HalfK (6144)")
     ap.add_argument("--workers", type=int, default=0, help="parallel parquet decode workers (0 = auto, 1 = sequential)")
     ap.add_argument("--scratch-dir", default="", help="directory for decode scratch files (default: system temp)")
     ap.add_argument("--clip-grad", type=float, default=1.0, help="gradient L2 norm clip (0 = off)")
@@ -849,10 +907,14 @@ def main():
         raise SystemExit("pass either --data or --predecoded, not both")
     if args.scratch_dir:
         os.makedirs(args.scratch_dir, exist_ok=True)  # mkdtemp(dir=...) won't create it
+    set_features(args.features)
     set_activation(args.activation)
+    if args.features == "halfk8" and args.activation != "screlu":
+        raise SystemExit("halfk8 nets use screlu / C0NNUE03")
     torch.manual_seed(args.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    print(f"device: {device}  net: 768x{args.h1}x2 -> {args.h2} -> 1  act: {ACT} (QA={QA}, magic {MAGIC[ACT].decode()})")
+    magic = MAGIC_HALFK.decode() if FEATURES == "halfk8" else MAGIC[ACT].decode()
+    print(f"device: {device}  net: {IN}x{args.h1}x2 -> {args.h2} -> 1  act: {ACT} (QA={QA}, magic {magic})")
 
     staged_sorted = False
     if args.shuffle_stage:
@@ -899,6 +961,7 @@ def main():
         json.dump({
             "positions": n, "min_depth": args.min_depth,
             "shard": args.shard, "shards": args.shards,
+            "features": FEATURES, "input": IN,
             "files": ["fa.raw", "fb.raw", "m.raw", "l.raw"],
         }, open(os.path.join(sdir, "manifest.json"), "w"))
         print(f"decode-only: manifest written to {sdir} ({n} positions)")
@@ -1072,7 +1135,7 @@ def quantize_and_save(model: SmallNNUE, out: str):
     w1_fm = np.transpose(w1q, (0, 2, 1))  # (2, IN, h1)
 
     blob = bytearray()
-    blob += MAGIC[act]
+    blob += MAGIC_HALFK if FEATURES == "halfk8" else MAGIC[act]
     blob += int(IN).to_bytes(4, "little")
     blob += int(h1).to_bytes(4, "little")
     blob += int(h2).to_bytes(4, "little")
@@ -1090,7 +1153,8 @@ def quantize_and_save(model: SmallNNUE, out: str):
     with open(tmp, "wb") as f:
         f.write(blob)
     os.replace(tmp, out)  # atomic: a killed run can't leave a half-written net
-    print(f"quantized net -> {out} ({len(blob) / 1024:.0f}KB, magic {MAGIC[act].decode()}, QA={qa})")
+    magic = MAGIC_HALFK if FEATURES == "halfk8" else MAGIC[act]
+    print(f"quantized net -> {out} ({len(blob) / 1024:.0f}KB, magic {magic.decode()}, QA={qa})")
     return w1_fm, b1q, w2q, w3q, act, qa
 
 
@@ -1123,16 +1187,18 @@ def load_quantized_bin(path):
     """Parse the written weight file back (round-trip) — a layout/offset bug
     in the serializer cannot pass the reference evals unnoticed."""
     raw = open(path, "rb").read()
-    if raw[:8] not in (b"C0NNUE01", b"C0NNUE02"):
+    if raw[:8] not in (b"C0NNUE01", b"C0NNUE02", b"C0NNUE03"):
         raise ValueError(f"{path}: bad magic")
-    act = "screlu" if raw[:8] == b"C0NNUE02" else "crelu"
+    act = "crelu" if raw[:8] == b"C0NNUE01" else "screlu"
+    inp = int.from_bytes(raw[8:12], "little")
+    set_features("halfk8" if raw[:8] == b"C0NNUE03" or inp == 6144 else "ps")
     h1 = int.from_bytes(raw[12:16], "little")
     h2 = int.from_bytes(raw[16:20], "little")
     qa = int.from_bytes(raw[20:22], "little", signed=True)
     qb = int.from_bytes(raw[22:24], "little", signed=True)
     scale = int.from_bytes(raw[24:26], "little", signed=True)
-    if (act, qa, qb, scale) != (ACT, QA, QB, SCALE) or not (1 <= h1 <= 8192 and 1 <= h2 <= 8192):
-        raise ValueError(f"{path}: bad header act={act} h1={h1} h2={h2} qa={qa} qb={qb} scale={scale}")
+    if inp != IN or (act, qa, qb, scale) != (ACT, QA, QB, SCALE) or not (1 <= h1 <= 8192 and 1 <= h2 <= 8192):
+        raise ValueError(f"{path}: bad header act={act} in={inp} h1={h1} h2={h2} qa={qa} qb={qb} scale={scale}")
     expected = 26 + 2 * IN * h1 * 2 + 2 * h1 * 2 + 2 * h1 * h2 + h2
     if len(raw) != expected:
         raise ValueError(f"{path}: size {len(raw)} != expected {expected} for h1={h1} h2={h2}")

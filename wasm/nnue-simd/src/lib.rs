@@ -33,6 +33,7 @@ use core::arch::wasm32::*;
 // The SIMD path caps dimensions; larger nets use the JS fallback in nnue.ts.
 const MAX_H1: usize = 256;
 const MAX_H2: usize = 256;
+const MAX_IN: usize = 6144;
 const QB: i32 = 64;
 
 #[repr(align(16))]
@@ -53,6 +54,12 @@ static mut ACT2: A16<i32, { 2 * MAX_H1 }> = A16([0; 2 * MAX_H1]);
 // per-lane SIMD sums (each ≤ (2·h1/16)·125·qa² = 6.4e8 ✓ i32) are reduced
 // horizontally in i64 and stored here as i64.
 static mut L2OUT: [i64; MAX_H2] = [0; MAX_H2];
+// Layer-1 weights, pre-widened to i32, view-major then feature-major rows.
+static mut W1: A16<i32, { 2 * MAX_IN * MAX_H1 }> = A16([0; 2 * MAX_IN * MAX_H1]);
+// Scratch for one ply's four H1-wide accumulators.
+static mut DELTA: A16<i32, { 4 * MAX_H1 }> = A16([0; 4 * MAX_H1]);
+static mut INPUT: usize = 768;
+static mut L1_READY: bool = false;
 
 #[panic_handler]
 fn ph(_: &core::panic::PanicInfo<'_>) -> ! {
@@ -212,4 +219,69 @@ pub unsafe extern "C" fn eval_l23() -> i32 {
         y += (*w3.add(j) as i32) * l2;
     }
     y
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn w1_ptr() -> *mut i32 {
+    let p: *mut A16<i32, { 2 * MAX_IN * MAX_H1 }> = &raw mut W1;
+    (*p).0.as_mut_ptr()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn delta_ptr() -> *mut i32 {
+    let p: *mut A16<i32, { 4 * MAX_H1 }> = &raw mut DELTA;
+    (*p).0.as_mut_ptr()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn set_input(input: i32) -> i32 {
+    let input = input as usize;
+    if input != 768 && input != 6144 {
+        L1_READY = false;
+        return -1;
+    }
+    INPUT = input;
+    L1_READY = true;
+    0
+}
+
+/// Apply ± four feature rows to the four accumulators in DELTA.
+/// Row offsets are feature indices, not byte offsets.
+#[no_mangle]
+pub unsafe extern "C" fn acc_delta(f0: i32, f1: i32, f2: i32, f3: i32, sign: i32) -> i32 {
+    if !L1_READY || H1 == 0 {
+        return -1;
+    }
+    let h1 = H1;
+    let input = INPUT;
+    let feats = [f0 as usize, f1 as usize, f2 as usize, f3 as usize];
+    if feats.iter().any(|&f| f >= input) {
+        return -1;
+    }
+    let w1: *const i32 = (&raw const W1) as *const i32;
+    let delta: *mut i32 = (&raw mut DELTA) as *mut i32;
+    // View 0 rows for white/black perspective, then view 1.
+    let rows = [
+        feats[0],
+        feats[1],
+        input + feats[2],
+        input + feats[3],
+    ];
+    for slot in 0..4 {
+        let acc = delta.add(slot * h1);
+        let row = w1.add(rows[slot] * h1);
+        let mut i = 0;
+        while i < h1 {
+            let a = v128_load(acc.add(i) as *const v128);
+            let w = v128_load(row.add(i) as *const v128);
+            let next = if sign >= 0 {
+                i32x4_add(a, w)
+            } else {
+                i32x4_sub(a, w)
+            };
+            v128_store(acc.add(i) as *mut v128, next);
+            i += 4;
+        }
+    }
+    0
 }

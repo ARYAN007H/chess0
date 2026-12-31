@@ -191,7 +191,7 @@ export function CoachBanner({ message, ttsEnabled, onToggleTts }: CoachBannerPro
           {message.headline}
         </div>
 
-        <p className="relative mt-0.5 line-clamp-2 text-xs leading-snug font-medium text-ink-2">
+        <p className="relative mt-0.5 text-xs leading-snug font-medium text-ink-2">
           {message.body}
         </p>
 
