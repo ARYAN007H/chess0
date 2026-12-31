@@ -37,6 +37,7 @@ import struct
 import subprocess
 import threading
 import time
+import datetime
 from typing import List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -992,7 +993,7 @@ def main():
     n_gpus = torch.cuda.device_count() if use_cuda else 0
     if WORLD_SIZE > 1:
         torch.cuda.set_device(LOCAL_RANK)
-        dist.init_process_group("nccl")
+        dist.init_process_group("nccl", timeout=datetime.timedelta(minutes=30))
         dev = torch.device(f"cuda:{LOCAL_RANK}")
     else:
         dev = torch.device("cuda:0" if use_cuda else "cpu")
@@ -1139,6 +1140,13 @@ def main():
         per_rank_batch = max(1, args.batch // WORLD_SIZE) if WORLD_SIZE > 1 else args.batch
         feeder_threads = max(1, args.feeder_threads // WORLD_SIZE) if WORLD_SIZE > 1 else args.feeder_threads
 
+        def ddp_any_flag(flag: bool) -> bool:
+            if WORLD_SIZE <= 1:
+                return flag
+            t = torch.tensor([1 if flag else 0], dtype=torch.int32, device=dev)
+            dist.all_reduce(t, op=dist.ReduceOp.MAX)
+            return int(t.item()) != 0
+
         def run_paths(paths: List[str]) -> bool:
             nonlocal step, positions_seen, super_seen
             seed = (args.seed + RANK * 10007) if WORLD_SIZE > 1 else (args.seed + step)
@@ -1151,11 +1159,29 @@ def main():
                 t0 = time.perf_counter()
                 loss_sum = 0.0
                 seen = 0
-                for fu, ft, ob, yb, wb in pref:
-                    if time.perf_counter() >= deadline:
-                        return False
-                    if target and positions_seen >= target:
-                        return False
+                it = iter(pref)
+                while True:
+                    batch = next(it, None)
+                    stop_now = (time.perf_counter() >= deadline) or (
+                        bool(target) and positions_seen >= target
+                    )
+                    if WORLD_SIZE > 1:
+                        flags = torch.tensor(
+                            [0 if (batch is not None and not stop_now) else 1, 1 if stop_now else 0],
+                            dtype=torch.int32,
+                            device=dev,
+                        )
+                        dist.all_reduce(flags, op=dist.ReduceOp.MAX)
+                        if int(flags[1].item()) != 0:
+                            return False
+                        if int(flags[0].item()) != 0:
+                            break
+                    else:
+                        if stop_now:
+                            return False
+                        if batch is None:
+                            break
+                    fu, ft, ob, yb, wb = batch
                     loss_v, bs = train_step(fu, ft, ob, yb, wb, step, total_steps)
                     step += 1
                     global_bs = bs * WORLD_SIZE
@@ -1169,7 +1195,7 @@ def main():
                         if is_main:
                             print(
                                 f"superbatch | pos {positions_seen:,} | loss {loss_sum / max(1, seen):.6f} | "
-                                f"lr {current_lr(step, total_steps):.2e} | {seen / dt:,.0f} pos/s | "
+                                f"lr {current_lr(step, total_steps):.2e} | {(seen * WORLD_SIZE) / dt:,.0f} pos/s | "
                                 f"feeder raw={raw:,} kept={kept:,}"
                             )
                         save_checkpoint(step, positions_seen)
@@ -1190,7 +1216,7 @@ def main():
             pass_idx = start_pass_idx
             first_pass = True
             while ok and (target <= 0 or positions_seen < target):
-                if time.perf_counter() >= deadline:
+                if ddp_any_flag(time.perf_counter() >= deadline):
                     ok = False
                     break
                 begin = start_shard_idx if first_pass else 0
@@ -1198,7 +1224,7 @@ def main():
                 stream_cursor["pass_idx"] = pass_idx
                 for shard_idx in range(begin, len(hf_urls)):
                     stream_cursor["shard_idx"] = shard_idx
-                    if time.perf_counter() >= deadline:
+                    if ddp_any_flag(time.perf_counter() >= deadline):
                         ok = False
                         break
                     if target and positions_seen >= target:
