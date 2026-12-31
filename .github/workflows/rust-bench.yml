@@ -3,7 +3,7 @@ name: Rust Engine M1 — Perft & Hardware Roofline Bench
 on:
   push:
     branches:
-      - 'feat/rust-engine-*'
+      - 'feat/rust-engine-m1'
     paths:
       - 'rust/**'
       - 'scripts/bench-rust-wasm.ts'

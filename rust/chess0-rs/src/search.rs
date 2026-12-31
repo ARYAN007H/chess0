@@ -375,7 +375,7 @@ impl EngineState {
                 let cap_pc = if m.flags() == FLAG_EP {
                     PAWN as usize
                 } else if is_cap {
-                    unsafe { *b.mailbox.get_unchecked(to) } as usize
+                    (unsafe { *b.mailbox.get_unchecked(to) }) as usize
                 } else {
                     PAWN as usize
                 };

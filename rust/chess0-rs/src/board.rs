@@ -243,7 +243,7 @@ impl Board {
             return 0 >= threshold;
         }
 
-        let mut next_victim = if mv.is_promo() {
+        let next_victim = if mv.is_promo() {
             mv.promo_piece()
         } else {
             unsafe { *self.mailbox.get_unchecked(from) }
@@ -557,9 +557,8 @@ impl Board {
         } else {
             let mut rem_len = 1u8;
             let mut add_len = 1u8;
-            let mut rem0 = (us as u8, pc, from as u8);
+            let rem0 = (us as u8, pc, from as u8);
             let mut rem1 = (0u8, 0u8, NO_SQ);
-            let mut add0 = (us as u8, pc, to as u8);
             let mut add1 = (0u8, 0u8, NO_SQ);
 
             if pc == PAWN || mv.is_capture() {
@@ -603,7 +602,7 @@ impl Board {
             }
 
             let placed = if mv.is_promo() { mv.promo_piece() } else { pc };
-            add0 = (us as u8, placed, to as u8);
+            let add0 = (us as u8, placed, to as u8);
             unsafe {
                 *self.pieces.get_unchecked_mut(pc as usize) ^= from_bit;
                 *self.pieces.get_unchecked_mut(placed as usize) ^= to_bit;
