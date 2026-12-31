@@ -122,7 +122,9 @@ const HISTORY_MAX = 16384;
 // difference between search scores and raw eval on the same pawn skeleton.
 const CORR_BITS = 14;
 const CORR_SIZE = 1 << CORR_BITS;
-const corrHist = new Int16Array(2 * CORR_SIZE);
+const CORR_GRAIN = 256;
+const CORR_MAX = 256 * CORR_GRAIN;
+const corrHist = new Int32Array(2 * CORR_SIZE);
 
 let nodes = 0;
 let seldepth = 0;
@@ -196,13 +198,15 @@ function corrIndex(pos: Position): number {
 }
 
 function corrAt(pos: Position): number {
-  return corrHist[corrIndex(pos)];
+  return (corrHist[corrIndex(pos)] / CORR_GRAIN) | 0;
 }
 
-function updateCorr(pos: Position, delta: number): void {
+function updateCorr(pos: Position, diff: number, depth: number): void {
   const idx = corrIndex(pos);
-  const next = corrHist[idx] + (delta >> 3);
-  corrHist[idx] = next > 256 ? 256 : next < -256 ? -256 : next;
+  const weight = depth + 1 < 16 ? depth + 1 : 16;
+  const clamped = diff > 512 ? 512 : diff < -512 ? -512 : diff;
+  const next = corrHist[idx] + clamped * weight;
+  corrHist[idx] = next > CORR_MAX ? CORR_MAX : next < -CORR_MAX ? -CORR_MAX : next;
 }
 
 function isRepetition(pos: Position): boolean {
@@ -565,7 +569,7 @@ function search(
   }
 
   // Internal Iterative Reduction (IIR)
-  if (depth >= 4 && ttMove === 0 && excludedMove === 0) {
+  if (!isRoot && depth >= 4 && ttMove === 0 && excludedMove === 0) {
     depth--;
   }
 
@@ -598,11 +602,11 @@ function search(
     const promo = movePromo(move);
     const isQuiet = captured === 0 && promo === 0;
 
-    // Forward pruning on late moves (only after at least 1 legal move has been searched)
-    if (!isRoot && !checked && legalCount > 0 && bestScore > -MATE_BOUND) {
+    // Forward pruning on late moves (non-PV only, after at least 1 legal move)
+    if (!isPv && !isRoot && !checked && legalCount > 0 && bestScore > -MATE_BOUND) {
       if (isQuiet) {
         // Late Move Pruning (LMP)
-        if (!isPv && depth <= 4) {
+        if (depth <= 4) {
           const lmpLimit = improving ? LMP_COUNTS[depth] : (LMP_COUNTS[depth] >> 1) + 2;
           if (quietCount >= lmpLimit && scores[i] < 1 << 24) {
             prunedAny = true;
@@ -615,7 +619,7 @@ function search(
           continue;
         }
         // History pruning: late quiets with a strongly negative history rarely raise alpha.
-        if (!isPv && depth <= 3 && scores[i] < -2048 * depth) {
+        if (depth <= 3 && scores[i] < -2048 * depth) {
           prunedAny = true;
           continue;
         }
@@ -690,10 +694,12 @@ function search(
 
         if (isPv) reduce--;
         if (!improving) reduce++;
-        if (scores[i] >= (1 << 25) - 2) reduce--; // killer or countermove
-        // History modulation
-        const histMod = (scores[i] / 6000) | 0;
-        reduce -= histMod;
+        if (scores[i] >= (1 << 25) - 2) {
+          reduce--; // killer or countermove
+        } else {
+          const histMod = (scores[i] / 6000) | 0;
+          reduce -= histMod;
+        }
 
         if (reduce > newDepth - 1) reduce = newDepth - 1;
         if (reduce < 0) reduce = 0;
@@ -760,8 +766,19 @@ function search(
     ttStore(idx, pos.hashHi, bestMove, storeScore, depth, flag);
   }
 
-  if (!checked && excludedMove === 0 && Math.abs(bestScore) < MATE_BOUND && Math.abs(staticEval) < MATE_BOUND) {
-    updateCorr(pos, bestScore - staticEval);
+  const bestIsQuiet = bestMove === 0 || (moveCaptured(bestMove) === 0 && movePromo(bestMove) === 0);
+  const corrBoundOk =
+    !(bestScore >= beta && bestScore <= staticEval) &&
+    !(bestScore <= alphaOrig && bestScore >= staticEval);
+  if (
+    !checked &&
+    excludedMove === 0 &&
+    bestIsQuiet &&
+    corrBoundOk &&
+    Math.abs(bestScore) < MATE_BOUND &&
+    Math.abs(staticEval) < MATE_BOUND
+  ) {
+    updateCorr(pos, bestScore - staticEval, depth);
   }
 
   return bestScore;
