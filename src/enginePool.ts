@@ -29,7 +29,7 @@ export class EnginePoolClient {
 
   constructor(threads: number) {
     const n = Math.max(1, Math.min(8, threads | 0));
-    for (let i = 0; i < n; i++) this.workers.push(new EngineClient());
+    for (let i = 0; i < n; i++) this.workers.push(new EngineClient(i));
     this.readyPromise = Promise.all(this.workers.map((w) => w.waitReady())).then(() => undefined);
   }
 

@@ -3,14 +3,33 @@ use chess0_rs::board::Board;
 use chess0_rs::movegen::gen_legal;
 use chess0_rs::nnue::{clear_nnue, eval_nnue_white_pov, load_nnue_bytes, nnue_loaded};
 use chess0_rs::perft::{perft_bulk, perft_nobulk_undo, CPW_SUITE};
-use chess0_rs::search::{engine_mut, EngineState, SearchLimits, MATE, MATE_BOUND};
+use chess0_rs::search::{engine_mut, EngineState, SearchLimits, MATE, MATE_BOUND, MAX_PLY};
+use chess0_rs::tt::SHARED_TT;
 use chess0_rs::types::{Move, MoveList, NONE, WHITE};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
 use std::time::Instant;
+
+static UCI_STOP: AtomicBool = AtomicBool::new(false);
+static SEARCH_HANDLE: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+fn uci_should_stop() -> bool {
+    UCI_STOP.load(Ordering::Relaxed)
+}
+
+fn stop_and_join_search() {
+    UCI_STOP.store(true, Ordering::Release);
+    if let Ok(mut slot) = SEARCH_HANDLE.lock() {
+        if let Some(handle) = slot.take() {
+            let _ = handle.join();
+        }
+    }
+}
 
 trait EngineBoxed {
     fn new_boxed() -> Box<Self>;
@@ -257,6 +276,9 @@ fn play_datagen_game(eng: &mut EngineState, rng: &mut SplitMix64, limits: Search
 
 fn datagen_worker(games: usize, seed: u64, limits: SearchLimits) -> Vec<u8> {
     let mut eng = EngineState::new_boxed();
+    // Helper-style id so concurrent new_game() calls never wipe SHARED_TT.
+    eng.thread_id = 1;
+    eng.external_stop = None;
     let mut rng = SplitMix64::new(seed);
     let mut out = Vec::new();
     for _ in 0..games {
@@ -291,6 +313,7 @@ fn run_datagen(args: &[String], use_nnue: bool, eval_file: &str) {
         SearchLimits { max_depth: 0, soft_ms: 0, hard_ms: 0, max_nodes: nodes }
     };
 
+    SHARED_TT.clear();
     let t0 = Instant::now();
     let workers = threads.min(games);
     let mut per_thread = vec![0usize; workers];
@@ -505,10 +528,14 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
     }
 
     let eng = engine_mut();
+    eng.thread_id = 0;
+    eng.external_stop = Some(uci_should_stop);
     eng.new_game();
 
     let mut board = Board::from_fen(Board::STARTPOS_FEN);
     let mut game_hashes: Vec<u64> = vec![board.hash];
+    let mut threads = 1usize;
+    let mut move_overhead = 20u64;
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -528,6 +555,11 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                 let _ = writeln!(stdout, "id name Chess0-rs M2.2");
                 let _ = writeln!(stdout, "id author Aryan Chaudhary");
                 let _ = writeln!(stdout, "option name Hash type spin default 32 min 32 max 32");
+                let _ = writeln!(stdout, "option name Threads type spin default 1 min 1 max 64");
+                let _ = writeln!(
+                    stdout,
+                    "option name MoveOverhead type spin default 20 min 0 max 2000"
+                );
                 let _ = writeln!(
                     stdout,
                     "option name UseNNUE type check default {}",
@@ -538,6 +570,7 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                 let _ = stdout.flush();
             }
             "setoption" => {
+                stop_and_join_search();
                 if let (Some(ni), Some(vi)) = (
                     tokens.iter().position(|&t| t == "name"),
                     tokens.iter().position(|&t| t == "value"),
@@ -559,6 +592,10 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                             if use_nnue && !try_load_nnue(&eval_file) {
                                 clear_nnue();
                             }
+                        } else if name == "threads" {
+                            threads = val.parse::<usize>().unwrap_or(1).clamp(1, 64);
+                        } else if name == "moveoverhead" {
+                            move_overhead = val.parse::<u64>().unwrap_or(20).min(2000);
                         }
                     }
                 }
@@ -568,12 +605,17 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                 let _ = stdout.flush();
             }
             "ucinewgame" => {
+                stop_and_join_search();
+                let eng = engine_mut();
+                eng.thread_id = 0;
+                eng.external_stop = Some(uci_should_stop);
                 eng.new_game();
                 board = Board::from_fen(Board::STARTPOS_FEN);
                 game_hashes.clear();
                 game_hashes.push(board.hash);
             }
             "position" => {
+                stop_and_join_search();
                 let mut idx = 1usize;
                 if idx < tokens.len() && tokens[idx] == "startpos" {
                     board = Board::from_fen(Board::STARTPOS_FEN);
@@ -602,6 +644,9 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                 }
             }
             "go" => {
+                stop_and_join_search();
+                UCI_STOP.store(false, Ordering::Release);
+
                 let mut depth = 0i32;
                 let mut movetime = 0u64;
                 let mut wtime: Option<u64> = None;
@@ -610,6 +655,7 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                 let mut binc = 0u64;
                 let mut movestogo = 0u64;
                 let mut max_nodes = 0u64;
+                let mut infinite = false;
 
                 let mut i = 1usize;
                 while i < tokens.len() {
@@ -646,48 +692,70 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                             i += 1;
                             max_nodes = tokens[i].parse().unwrap_or(0);
                         }
+                        "infinite" => {
+                            infinite = true;
+                        }
                         _ => {}
                     }
                     i += 1;
                 }
 
-                let (soft_ms, hard_ms) = if movetime > 0 {
-                    (movetime.saturating_mul(75) / 100, movetime)
+                let clock_mode = wtime.is_some() || btime.is_some();
+                let (soft_ms, hard_ms, max_depth) = if infinite {
+                    (0, 0, MAX_PLY as i32 - 4)
+                } else if movetime > 0 {
+                    (movetime, movetime, depth)
                 } else if depth > 0 || max_nodes > 0 {
-                    (0, 0)
-                } else {
+                    (0, 0, depth)
+                } else if clock_mode {
                     let my_time = if board.stm as usize == WHITE { wtime } else { btime };
                     let my_inc = if board.stm as usize == WHITE { winc } else { binc };
-                    if let Some(t) = my_time {
-                        let overhead = 20u64;
-                        let safe_max = t.saturating_sub(overhead).max(10);
-                        let div = if movestogo > 0 { (movestogo + 2).min(40) } else { 32 };
-                        let soft = (t / div + (my_inc * 3) / 4).min(safe_max).max(10);
-                        let hard = (soft * 3).min(t / 3).min(safe_max).max(soft);
-                        (soft, hard)
-                    } else {
-                        (3000, 5000)
-                    }
-                };
-
-                // Pass history up to (but not including) current root hash
-                let hist_prefix = if game_hashes.len() > 1 {
-                    &game_hashes[..game_hashes.len() - 1]
+                    let t = my_time.unwrap_or(0);
+                    let safe_max = t.saturating_sub(move_overhead).max(10);
+                    let div = if movestogo > 0 { (movestogo + 2).min(40) } else { 32 };
+                    let soft = (t / div + (my_inc * 3) / 4).min(safe_max).max(10);
+                    let hard = (soft * 3).min(t / 3).min(safe_max).max(soft);
+                    (soft, hard, depth)
                 } else {
-                    &[]
+                    (3000, 5000, depth)
                 };
-                eng.set_game_history(hist_prefix);
 
-                let res = eng.search(
-                    &mut board,
-                    SearchLimits {
-                        max_depth: depth,
-                        soft_ms,
-                        hard_ms,
-                        max_nodes,
-                    },
-                    Some(now_ms),
-                    |info| {
+                let hist_prefix: Vec<u64> = if game_hashes.len() > 1 {
+                    game_hashes[..game_hashes.len() - 1].to_vec()
+                } else {
+                    Vec::new()
+                };
+                let search_board = board;
+                let limits = SearchLimits {
+                    max_depth,
+                    soft_ms,
+                    hard_ms,
+                    max_nodes,
+                };
+                let helper_count = threads.saturating_sub(1);
+
+                let handle = thread::spawn(move || {
+                    let mut helper_handles = Vec::with_capacity(helper_count);
+                    for tid in 1..=helper_count {
+                        let hist = hist_prefix.clone();
+                        helper_handles.push(thread::spawn(move || {
+                            let mut helper = EngineState::new_boxed();
+                            helper.thread_id = tid as u16;
+                            helper.external_stop = Some(uci_should_stop);
+                            helper.init();
+                            helper.set_game_history(&hist);
+                            let mut hb = search_board;
+                            let _ = helper.search(&mut hb, limits, Some(now_ms), |_| {});
+                            helper.nodes
+                        }));
+                    }
+
+                    let eng = engine_mut();
+                    eng.thread_id = 0;
+                    eng.external_stop = Some(uci_should_stop);
+                    eng.set_game_history(&hist_prefix);
+                    let mut mb = search_board;
+                    let res = eng.search(&mut mb, limits, Some(now_ms), |info| {
                         let nps = if info.time_ms > 0 {
                             (info.nodes * 1000) / info.time_ms
                         } else {
@@ -697,8 +765,9 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                             .iter()
                             .map(|&m| move_to_uci(m))
                             .collect();
+                        let mut out = io::stdout();
                         let _ = writeln!(
-                            stdout,
+                            out,
                             "info depth {} seldepth {} multipv 1 score {} nodes {} nps {} time {} pv {}",
                             info.depth,
                             info.seldepth,
@@ -708,17 +777,36 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                             info.time_ms,
                             pv_str.join(" ")
                         );
-                        let _ = stdout.flush();
-                    },
-                );
+                        let _ = out.flush();
+                    });
 
-                let _ = writeln!(stdout, "bestmove {}", move_to_uci(res.best_move));
-                let _ = stdout.flush();
+                    UCI_STOP.store(true, Ordering::Release);
+                    let mut total_nodes = res.nodes;
+                    for h in helper_handles {
+                        total_nodes = total_nodes.saturating_add(h.join().unwrap_or(0));
+                    }
+                    let _ = total_nodes;
+
+                    let mut out = io::stdout();
+                    let _ = writeln!(out, "bestmove {}", move_to_uci(res.best_move));
+                    let _ = out.flush();
+                });
+
+                if let Ok(mut slot) = SEARCH_HANDLE.lock() {
+                    *slot = Some(handle);
+                }
             }
-            "quit" => break,
+            "stop" => {
+                UCI_STOP.store(true, Ordering::Release);
+            }
+            "quit" => {
+                stop_and_join_search();
+                break;
+            }
             _ => {}
         }
     }
+    stop_and_join_search();
 }
 
 fn main() {

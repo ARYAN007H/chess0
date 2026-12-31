@@ -1,6 +1,6 @@
 //! High-Speed Modern Alpha-Beta Search (#![no_std] + 100% .bss zero-initialized):
 //! - Zero-init ScoreBuf & QuietBuf (eliminates ~1.2 KiB stack memset per node)
-//! - 5-way 64B cache-line-aligned TT with static_eval caching & hardware prefetch
+//! - Shared lockless 4-way XOR-keyed atomic TT (32 MiB) with static_eval caching
 //! - TT-first staged move picking (skips gen_legal on TT cutoffs)
 //! - HalfK32 + 64-slot Finny Tables + Lazy i16 SIMD NNUE
 //! - 5-Table + Continuation Correction History (Pawn + W/B Non-Pawn + Minor + Major + Cont)
@@ -11,7 +11,7 @@ use crate::board::{Board, NnueDelta, SEE_VAL};
 use crate::eval::eval_pesto_stm;
 use crate::movegen::{gen_captures, gen_legal};
 use crate::nnue::{nnue_loaded, AccStack, MAX_ACC_PLY};
-use crate::tt::{TranspositionTable, BOUND_EXACT, BOUND_LOWER, BOUND_UPPER};
+use crate::tt::{SHARED_TT, BOUND_EXACT, BOUND_LOWER, BOUND_UPPER};
 use crate::types::*;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
@@ -20,6 +20,8 @@ pub const MAX_PLY: usize = 96;
 pub const INF: i32 = 30000;
 pub const MATE: i32 = 29000;
 pub const MATE_BOUND: i32 = 28000;
+pub const HASH_HIST_CAP: usize = 2048;
+const HASH_HIST_KEEP: usize = 512;
 
 const CORR_BITS: usize = 14;
 const CORR_SIZE: usize = 1 << CORR_BITS;
@@ -120,7 +122,6 @@ impl MultiPvEntry {
 }
 
 pub struct EngineState {
-    pub tt: TranspositionTable,
     pub acc: AccStack,
     pub lmr: [[i32; 64]; 64],
     pub lmr_init: bool,
@@ -148,7 +149,7 @@ pub struct EngineState {
     pub pv_table: [[Move; MAX_PLY]; MAX_PLY],
     pub pv_len: [usize; MAX_PLY],
 
-    pub hash_hist: [u64; 1024],
+    pub hash_hist: [u64; HASH_HIST_CAP],
     pub game_ply: usize,
 
     pub nodes: u64,
@@ -159,11 +160,13 @@ pub struct EngineState {
     pub hard_deadline_ms: u64,
     pub max_nodes: u64,
     pub now_fn: Option<fn() -> u64>,
+    /// 0 = main thread, 1..N = Lazy SMP helpers
+    pub thread_id: u16,
+    pub external_stop: Option<fn() -> bool>,
 }
 
 /// 100% all-zero static initializer -> 0 bytes in .wasm binary!
 static ENGINE: SyncCell<EngineState> = SyncCell::new(EngineState {
-    tt: TranspositionTable::zeroed(),
     acc: AccStack::zeroed(),
     lmr: [[0; 64]; 64],
     lmr_init: false,
@@ -185,7 +188,7 @@ static ENGINE: SyncCell<EngineState> = SyncCell::new(EngineState {
     ply_pt1: [0; MAX_PLY],
     pv_table: [[Move::NULL; MAX_PLY]; MAX_PLY],
     pv_len: [0; MAX_PLY],
-    hash_hist: [0; 1024],
+    hash_hist: [0; HASH_HIST_CAP],
     game_ply: 0,
     nodes: 0,
     seldepth: 0,
@@ -194,6 +197,8 @@ static ENGINE: SyncCell<EngineState> = SyncCell::new(EngineState {
     hard_deadline_ms: 0,
     max_nodes: 0,
     now_fn: None,
+    thread_id: 0,
+    external_stop: None,
 });
 
 #[inline(always)]
@@ -223,15 +228,24 @@ impl EngineState {
                 self.lmr[d][m] = r as i32;
             }
         }
-        if self.tt.age == 0 {
-            self.tt.age = 1;
+        if SHARED_TT.age.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+            SHARED_TT
+                .age
+                .store(1, core::sync::atomic::Ordering::Relaxed);
         }
         self.lmr_init = true;
     }
 
     pub fn new_game(&mut self) {
         self.init();
-        self.tt.clear();
+        // Native Lazy SMP shares one TT: only the main thread may wipe it.
+        // WASM workers each own a private module instance / TT, so every worker clears.
+        #[cfg(target_arch = "wasm32")]
+        SHARED_TT.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.thread_id == 0 {
+            SHARED_TT.clear();
+        }
         unsafe {
             core::ptr::write_bytes(&mut self.history as *mut _, 0, 1);
             core::ptr::write_bytes(&mut self.cont_hist as *mut _, 0, 1);
@@ -248,9 +262,32 @@ impl EngineState {
     }
 
     pub fn set_game_history(&mut self, hashes: &[u64]) {
-        let n = if hashes.len() > 900 { 900 } else { hashes.len() };
-        self.hash_hist[..n].copy_from_slice(&hashes[..n]);
-        self.game_ply = n;
+        if hashes.len() <= HASH_HIST_CAP {
+            let n = hashes.len();
+            self.hash_hist[..n].copy_from_slice(hashes);
+            self.game_ply = n;
+        } else {
+            self.hash_hist[..HASH_HIST_KEEP]
+                .copy_from_slice(&hashes[hashes.len() - HASH_HIST_KEEP..]);
+            self.game_ply = HASH_HIST_KEEP;
+        }
+    }
+
+    #[inline(always)]
+    fn record_hash(&mut self, ply: usize, hash: u64) -> usize {
+        let mut idx = self.game_ply + ply;
+        if idx >= HASH_HIST_CAP {
+            self.hash_hist
+                .copy_within(HASH_HIST_CAP - HASH_HIST_KEEP..HASH_HIST_CAP, 0);
+            let drop = HASH_HIST_CAP - HASH_HIST_KEEP;
+            self.game_ply = self.game_ply.saturating_sub(drop);
+            idx = self.game_ply + ply;
+            if idx >= HASH_HIST_CAP {
+                idx = HASH_HIST_CAP - 1;
+            }
+        }
+        self.hash_hist[idx] = hash;
+        idx
     }
 
     #[inline(always)]
@@ -273,15 +310,24 @@ impl EngineState {
 
     #[inline(always)]
     fn check_limits(&mut self) -> bool {
-        if self.max_nodes != 0 && self.nodes >= self.max_nodes {
-            self.stopped = true;
-            return true;
-        }
-        if (self.nodes & 2047) == 0 && self.hard_deadline_ms != 0 {
-            if self.now_ms() >= self.hard_deadline_ms {
+        if (self.nodes & 1023) == 0 {
+            if let Some(cb) = self.external_stop {
+                if cb() {
+                    self.stopped = true;
+                    return true;
+                }
+            }
+            if self.max_nodes != 0 && self.nodes >= self.max_nodes {
                 self.stopped = true;
                 return true;
             }
+            if self.hard_deadline_ms != 0 && self.now_ms() >= self.hard_deadline_ms {
+                self.stopped = true;
+                return true;
+            }
+        } else if self.max_nodes != 0 && self.nodes >= self.max_nodes {
+            self.stopped = true;
+            return true;
         }
         false
     }
@@ -579,7 +625,7 @@ impl EngineState {
         let mut tt_move = Move::NULL;
         let mut tt_has_eval = false;
         let mut tt_eval = 0i16;
-        if let Some(tte) = self.tt.probe(b.hash) {
+        if let Some(tte) = SHARED_TT.probe(b.hash, ply as i32) {
             tt_move = Move(tte.mv);
             tt_has_eval = tte.has_eval();
             tt_eval = tte.static_eval;
@@ -657,7 +703,7 @@ impl EngineState {
 
             let mut delta = NnueDelta::default();
             let undo = b.make_undo_delta(mv, Some(&mut delta));
-            self.tt.prefetch(b.hash);
+            SHARED_TT.prefetch(b.hash);
             if next_ply < MAX_ACC_PLY {
                 self.acc.entries[next_ply].delta = delta;
                 self.acc.entries[next_ply].computed_pair = [false, false];
@@ -693,7 +739,7 @@ impl EngineState {
         } else {
             BOUND_UPPER
         };
-        self.tt.store(
+        SHARED_TT.store(
             b.hash,
             best_move,
             store_s.clamp(-31000, 31000) as i16,
@@ -735,10 +781,7 @@ impl EngineState {
 
         let is_root = ply == 0;
         let excluded_mv = self.excluded[ply];
-        let hist_idx = self.game_ply + ply;
-        if hist_idx < self.hash_hist.len() {
-            self.hash_hist[hist_idx] = b.hash;
-        }
+        let hist_idx = self.record_hash(ply, b.hash);
 
         if !is_root {
             if b.halfmove >= 100
@@ -779,7 +822,7 @@ impl EngineState {
         let mut tt_eval = 0i16;
 
         if excluded_mv == Move::NULL {
-            if let Some(tte) = self.tt.probe(b.hash) {
+            if let Some(tte) = SHARED_TT.probe(b.hash, ply as i32) {
                 tt_hit = true;
                 tt_move = Move(tte.mv);
                 tt_depth = tte.depth as i32;
@@ -877,7 +920,7 @@ impl EngineState {
                 self.ply_move[ply] = Move::NULL;
                 self.ply_pt1[ply] = 0;
                 let (oh, oep) = b.make_null();
-                self.tt.prefetch(b.hash);
+                SHARED_TT.prefetch(b.hash);
                 let next_ply = ply + 1;
                 if next_ply < MAX_ACC_PLY {
                     self.acc.entries[next_ply].delta = NnueDelta::default();
@@ -919,7 +962,7 @@ impl EngineState {
                     self.ply_pt1[ply] = (pc * 64 + m.to() + 1) as u16;
                     let mut delta = NnueDelta::default();
                     let undo = b.make_undo_delta(m, Some(&mut delta));
-                    self.tt.prefetch(b.hash);
+                    SHARED_TT.prefetch(b.hash);
                     if next_ply < MAX_ACC_PLY {
                         self.acc.entries[next_ply].delta = delta;
                         self.acc.entries[next_ply].computed_pair = [false, false];
@@ -1026,7 +1069,7 @@ impl EngineState {
 
             let mut delta = NnueDelta::default();
             let undo = b.make_undo_delta(tt_move, Some(&mut delta));
-            self.tt.prefetch(b.hash);
+            SHARED_TT.prefetch(b.hash);
             if next_ply < MAX_ACC_PLY {
                 self.acc.entries[next_ply].delta = delta;
                 self.acc.entries[next_ply].computed_pair = [false, false];
@@ -1089,7 +1132,7 @@ impl EngineState {
                         } else if store_s < -MATE_BOUND {
                             store_s -= ply as i32;
                         }
-                        self.tt.store(
+                        SHARED_TT.store(
                             b.hash,
                             best_move,
                             store_s.clamp(-31000, 31000) as i16,
@@ -1175,7 +1218,7 @@ impl EngineState {
 
             let mut delta = NnueDelta::default();
             let undo = b.make_undo_delta(mv, Some(&mut delta));
-            self.tt.prefetch(b.hash);
+            SHARED_TT.prefetch(b.hash);
             if next_ply < MAX_ACC_PLY {
                 self.acc.entries[next_ply].delta = delta;
                 self.acc.entries[next_ply].computed_pair = [false, false];
@@ -1343,7 +1386,7 @@ impl EngineState {
             } else {
                 BOUND_UPPER
             };
-            self.tt.store(
+            SHARED_TT.store(
                 b.hash,
                 best_move,
                 store_s.clamp(-31000, 31000) as i16,
@@ -1381,7 +1424,12 @@ impl EngineState {
         F: FnMut(&SearchInfo),
     {
         self.init();
-        self.tt.next_age();
+        #[cfg(target_arch = "wasm32")]
+        SHARED_TT.new_search();
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.thread_id == 0 {
+            SHARED_TT.new_search();
+        }
         self.now_fn = now_fn;
         let start_ms = self.now_ms();
         self.hard_deadline_ms = if limits.hard_ms > 0 {
@@ -1465,10 +1513,16 @@ impl EngineState {
         };
 
         for depth in 1..=max_depth {
+            if self.thread_id > 0 && depth >= 4 && ((depth as u16 + self.thread_id) % 3 == 0) {
+                continue;
+            }
             self.root_depth = depth;
             self.seldepth = 0;
 
             let mut delta = 18i32;
+            if self.thread_id > 0 {
+                delta += (self.thread_id as i32 & 3) * 6;
+            }
             let (mut alpha, mut beta) = if depth >= 5 && best_score.abs() < MATE_BOUND {
                 (best_score - delta, best_score + delta)
             } else {
@@ -1520,7 +1574,9 @@ impl EngineState {
                 pv: best_pv,
                 pv_len: best_pv_len,
             };
-            on_info(&info);
+            if self.thread_id == 0 {
+                on_info(&info);
+            }
 
             if root_list.len == 1 && depth >= 4 && limits.max_depth == 0 {
                 break;
@@ -1574,7 +1630,12 @@ impl EngineState {
         }
 
         self.init();
-        self.tt.next_age();
+        #[cfg(target_arch = "wasm32")]
+        SHARED_TT.new_search();
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.thread_id == 0 {
+            SHARED_TT.new_search();
+        }
         self.now_fn = now_fn;
         let start_ms = self.now_ms();
         self.hard_deadline_ms = if limits.hard_ms > 0 {
@@ -1660,6 +1721,9 @@ impl EngineState {
         };
 
         for depth in 1..=max_depth {
+            if self.thread_id > 0 && depth >= 4 && ((depth as u16 + self.thread_id) % 3 == 0) {
+                continue;
+            }
             self.root_depth = depth;
             self.seldepth = 0;
             self.root_excluded = [Move::NULL; 4];
@@ -1714,17 +1778,19 @@ impl EngineState {
             completed_depth = depth;
 
             let elapsed = self.now_ms().saturating_sub(start_ms);
-            for rank in 0..iter_done {
-                let info = SearchInfo {
-                    depth,
-                    seldepth: self.seldepth,
-                    score: out_lines[rank].score,
-                    nodes: self.nodes,
-                    time_ms: elapsed,
-                    pv: out_lines[rank].pv,
-                    pv_len: out_lines[rank].pv_len,
-                };
-                on_line(rank, &info);
+            if self.thread_id == 0 {
+                for rank in 0..iter_done {
+                    let info = SearchInfo {
+                        depth,
+                        seldepth: self.seldepth,
+                        score: out_lines[rank].score,
+                        nodes: self.nodes,
+                        time_ms: elapsed,
+                        pv: out_lines[rank].pv,
+                        pv_len: out_lines[rank].pv_len,
+                    };
+                    on_line(rank, &info);
+                }
             }
 
             if root_list.len == 1 && depth >= 4 && limits.max_depth == 0 {
@@ -1748,6 +1814,14 @@ impl EngineState {
             pv: out_lines[0].pv,
             pv_len: out_lines[0].pv_len,
         };
-        (res, k)
+        let mut completed_k = 0usize;
+        for i in 0..k {
+            if out_lines[i].pv_len > 0 && out_lines[i].pv[0] != Move::NULL {
+                completed_k += 1;
+            } else {
+                break;
+            }
+        }
+        (res, completed_k)
     }
 }

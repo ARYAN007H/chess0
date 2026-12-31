@@ -81,6 +81,7 @@ async function benchWasmSearch(label: string, wasmPath: string, nnueBytes: Uint8
     env: {
       js_now_ms: () => performance.now(),
       js_on_info: () => {},
+      js_should_stop: () => 0,
     },
   });
   const ex = instance.exports as unknown as WasmExports;

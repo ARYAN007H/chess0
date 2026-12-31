@@ -51,8 +51,9 @@ export class EngineClient {
   readonly nnuePromise: Promise<boolean>;
   private nnueResolve!: (active: boolean) => void;
 
-  constructor() {
+  constructor(threadId = 0) {
     this.worker = new Worker(new URL('./engine/worker.ts', import.meta.url), { type: 'module' });
+    this.worker.postMessage({ type: 'setThread', threadId });
     this.readyPromise = new Promise((resolve) => {
       this.readyResolve = resolve;
     });

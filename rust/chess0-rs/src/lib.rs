@@ -40,11 +40,17 @@ extern "C" {
         pv_len: u32,
         rank: i32,
     );
+    fn js_should_stop() -> u32;
 }
 
 #[cfg(target_arch = "wasm32")]
 fn wasm_now_ms() -> u64 {
     unsafe { js_now_ms() as u64 }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn wasm_should_stop() -> bool {
+    unsafe { js_should_stop() != 0 }
 }
 
 struct SyncCell<T>(UnsafeCell<T>);
@@ -81,8 +87,10 @@ static WORKER_BOARD: SyncCell<Board> = SyncCell::new(Board {
     halfmove: 0,
     _pad2: 0,
 });
-static WORKER_HASHES: SyncCell<[u64; 1024]> = SyncCell::new([0; 1024]);
+static WORKER_HASHES: SyncCell<[u64; 2048]> = SyncCell::new([0; 2048]);
 static WORKER_HASH_LEN: SyncCell<usize> = SyncCell::new(0);
+const WORKER_HIST: usize = 2048;
+const WORKER_HIST_KEEP: usize = 512;
 
 static LAST_SEARCH_NODES: SyncCell<u64> = SyncCell::new(0);
 static LAST_SEARCH_SCORE: SyncCell<i32> = SyncCell::new(0);
@@ -97,13 +105,23 @@ static LAST_MULTIPV_COUNT: SyncCell<usize> = SyncCell::new(0);
 #[no_mangle]
 pub extern "C" fn wasm_init() {
     init_attacks();
-    engine_mut().init();
+    let eng = engine_mut();
+    eng.init();
+    #[cfg(target_arch = "wasm32")]
+    {
+        eng.external_stop = Some(wasm_should_stop);
+    }
     unsafe {
         let b = Board::from_fen(Board::STARTPOS_FEN);
         *WORKER_BOARD.get() = b;
         (*WORKER_HASHES.get())[0] = b.hash;
         *WORKER_HASH_LEN.get() = 1;
     }
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_set_thread_id(tid: u32) {
+    engine_mut().thread_id = tid.min(u16::MAX as u32) as u16;
 }
 
 #[no_mangle]
@@ -179,11 +197,14 @@ pub extern "C" fn wasm_apply_uci(len: usize) -> i32 {
         if mlen == len && &mbuf[..mlen] == uci {
             b.make_undo(m);
             unsafe {
-                let hlen = *WORKER_HASH_LEN.get();
-                if hlen < 1024 {
-                    (*WORKER_HASHES.get())[hlen] = b.hash;
-                    *WORKER_HASH_LEN.get() = hlen + 1;
+                let mut hlen = *WORKER_HASH_LEN.get();
+                if hlen >= WORKER_HIST {
+                    let hashes = &mut *WORKER_HASHES.get();
+                    hashes.copy_within(WORKER_HIST - WORKER_HIST_KEEP..WORKER_HIST, 0);
+                    hlen = WORKER_HIST_KEEP;
                 }
+                (*WORKER_HASHES.get())[hlen] = b.hash;
+                *WORKER_HASH_LEN.get() = hlen + 1;
             }
             return 1;
         }
@@ -197,6 +218,10 @@ pub extern "C" fn wasm_apply_uci(len: usize) -> i32 {
 pub extern "C" fn wasm_search(max_depth: i32, movetime_ms: u32, multi_pv: u32) -> u64 {
     init_attacks();
     let eng = engine_mut();
+    #[cfg(target_arch = "wasm32")]
+    {
+        eng.external_stop = Some(wasm_should_stop);
+    }
     let b = unsafe { &mut *WORKER_BOARD.get() };
     let hlen = unsafe { *WORKER_HASH_LEN.get() };
     let hist = unsafe { core::slice::from_raw_parts(WORKER_HASHES.get() as *const u64, hlen) };

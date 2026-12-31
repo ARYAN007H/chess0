@@ -27,7 +27,7 @@ let baseFen = engine.fen();
 let historyUcis: string[] = [];
 
 export interface WorkerRequest {
-  type: 'reset' | 'move' | 'undo' | 'search';
+  type: 'reset' | 'move' | 'undo' | 'search' | 'setThread';
   id?: number;
   fen?: string;
   uci?: string;
@@ -37,11 +37,15 @@ export interface WorkerRequest {
   variant?: 'v1' | 'v2' | 'v3';
   multiPv?: number;
   intent?: 'move' | 'eval';
+  threadId?: number;
 }
+
+let workerThreadId = 0;
 
 async function initRuntime(): Promise<void> {
   try {
     rust = await RustWasmEngine.load(BASE_URL);
+    rust?.setThreadId(workerThreadId);
   } catch (err) {
     console.warn(
       '[chess0 worker] Rust WASM load failed:',
@@ -103,6 +107,11 @@ function postBestMove(
 async function handleMessage(msg: WorkerRequest): Promise<void> {
   try {
     switch (msg.type) {
+      case 'setThread': {
+        workerThreadId = Math.max(0, Math.floor(msg.threadId ?? 0));
+        rust?.setThreadId(workerThreadId);
+        break;
+      }
       case 'reset': {
         engine.reset(msg.fen);
         baseFen = engine.fen();

@@ -34,6 +34,7 @@ async function benchWasm(label: string, path: string): Promise<void> {
     env: {
       js_now_ms: () => performance.now(),
       js_on_info: () => {},
+      js_should_stop: () => 0,
     },
   });
   const ex = instance.exports as unknown as WasmExports;

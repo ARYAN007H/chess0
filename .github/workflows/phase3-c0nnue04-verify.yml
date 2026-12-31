@@ -151,7 +151,7 @@ jobs:
                 ["wasm-scalar",  "/tmp/p3-bins/chess0-scalar.wasm"],
               ]) {
                 const { instance } = await WebAssembly.instantiate(readFileSync(path), {
-                  env: { js_now_ms: () => performance.now(), js_on_info: () => {} },
+                  env: { js_now_ms: () => performance.now(), js_on_info: () => {}, js_should_stop: () => 0 },
                 });
                 const ex = instance.exports as any;
                 ex.wasm_init();

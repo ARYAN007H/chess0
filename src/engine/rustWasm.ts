@@ -50,7 +50,7 @@ export function supportsWasmSimd128(): boolean {
 }
 
 const MAX_IO_BYTES = 4096;
-const MAX_NNUE_BYTES = 4 * 1024 * 1024;
+const MAX_NNUE_BYTES = 26 * 1024 * 1024;
 const MAX_PV_PLY = 96;
 // Rust search.rs uses MATE = 29000 and MATE_BOUND = 28000.
 const RUST_MATE = 29000;
@@ -60,6 +60,7 @@ const PROMO_CHARS = ['n', 'b', 'r', 'q'] as const;
 interface WasmExports {
   memory: WebAssembly.Memory;
   wasm_init: () => void;
+  wasm_set_thread_id: (tid: number) => void;
   wasm_reset_engine: () => void;
   wasm_nnue_buf_ptr: () => number;
   wasm_io_buf_ptr: () => number;
@@ -192,6 +193,7 @@ export class RustWasmEngine {
         const imports = {
           env: {
             js_now_ms: () => performance.now(),
+            js_should_stop: () => 0,
             js_on_info: (
               depth: number,
               seldepth: number,
@@ -220,6 +222,9 @@ export class RustWasmEngine {
         if (!ex.memory) throw new Error('missing wasm memory export');
         ref = new RustWasmEngine(ex, candidate.backend);
         ref.ex.wasm_init();
+        if (typeof ref.ex.wasm_set_thread_id === 'function') {
+          ref.ex.wasm_set_thread_id(0);
+        }
         return ref;
       } catch (err) {
         lastErr = err;
@@ -263,6 +268,12 @@ export class RustWasmEngine {
 
   resetSearchState(): void {
     this.ex.wasm_reset_engine();
+  }
+
+  setThreadId(tid: number): void {
+    if (typeof this.ex.wasm_set_thread_id === 'function') {
+      this.ex.wasm_set_thread_id(tid >>> 0);
+    }
   }
 
   setFen(fen: string): boolean {
