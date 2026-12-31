@@ -1,0 +1,105 @@
+name: Rust Engine M1 — Perft & Hardware Roofline Bench
+
+on:
+  push:
+    branches:
+      - 'feat/rust-engine-*'
+    paths:
+      - 'rust/**'
+      - 'scripts/bench-rust-wasm.ts'
+      - '.github/workflows/rust-bench.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - run: bun install --frozen-lockfile
+
+      - name: CPU & Environment Info
+        run: |
+          echo "=== CPU ==="
+          lscpu | grep -E "Model name|CPU\(s\)|MHz|Flags" || true
+          rustc --version
+          bun --version
+
+      - name: Build Native (baseline & target-cpu=native) + 3 WASM Tiers
+        working-directory: rust/chess0-rs
+        run: |
+          mkdir -p /tmp/chess0-bins
+
+          # 1. Native x86_64 baseline
+          cargo build --release --bin chess0-cli
+          cp target/release/chess0-cli /tmp/chess0-bins/chess0-native-base
+
+          # 2. Native x86_64 target-cpu=native (BMI1/BMI2/POPCNT)
+          RUSTFLAGS="-C target-cpu=native" cargo build --release --bin chess0-cli
+          cp target/release/chess0-cli /tmp/chess0-bins/chess0-native-cpu
+
+          # 3. WASM Scalar (no SIMD)
+          RUSTFLAGS="" cargo build --release --target wasm32-unknown-unknown --lib
+          cp target/wasm32-unknown-unknown/release/chess0_rs.wasm /tmp/chess0-bins/chess0-scalar.wasm
+
+          # 4. WASM SIMD128
+          RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-unknown-unknown --lib
+          cp target/wasm32-unknown-unknown/release/chess0_rs.wasm /tmp/chess0-bins/chess0-simd128.wasm
+
+          # 5. WASM Relaxed SIMD
+          RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd" cargo build --release --target wasm32-unknown-unknown --lib
+          cp target/wasm32-unknown-unknown/release/chess0_rs.wasm /tmp/chess0-bins/chess0-relaxed.wasm
+
+          echo "=== Binary Sizes (raw & gzip) ==="
+          ls -lh /tmp/chess0-bins/
+          for f in /tmp/chess0-bins/*.wasm; do
+            gz=$(gzip -c "$f" | wc -c)
+            raw=$(wc -c < "$f")
+            echo "$(basename "$f"): raw=${raw} B, gzip=${gz} B"
+          done
+
+      - name: Native Perft Suite & Heavy Benchmarks
+        run: |
+          echo "=== Native x86_64 (baseline) ==="
+          /tmp/chess0-bins/chess0-native-base bench
+          echo ""
+          echo "=== Native x86_64 (-C target-cpu=native) ==="
+          /tmp/chess0-bins/chess0-native-cpu bench
+
+      - name: WASM vs TypeScript Perft Benchmarks (Bun)
+        run: |
+          bun run scripts/bench-rust-wasm.ts \
+            wasm-scalar=/tmp/chess0-bins/chess0-scalar.wasm \
+            wasm-simd128=/tmp/chess0-bins/chess0-simd128.wasm \
+            wasm-relaxed=/tmp/chess0-bins/chess0-relaxed.wasm
+
+      - name: Hardware Counter & Instruction Audit (Roofline Proof Data)
+        run: |
+          echo "=== Native Disassembly Stats (make_move, unmake_move, gen_legal) ==="
+          for fn in make_move unmake_move gen_legal perft_nobulk; do
+            sym=$(nm --defined-only /tmp/chess0-bins/chess0-native-cpu | grep "$fn" | head -n 1 | awk '{print $3}')
+            if [ -n "$sym" ]; then
+              cnt=$(objdump -d --disassemble="$sym" /tmp/chess0-bins/chess0-native-cpu | grep -E '^\s+[0-9a-f]+:' | wc -l)
+              echo "$fn ($sym): $cnt x86_64 instructions"
+            fi
+          done
+
+          echo "=== perf stat (if PMU enabled on runner) ==="
+          if command -v perf >/dev/null 2>&1; then
+            perf stat -e cycles,instructions,branches,branch-misses,L1-dcache-loads,L1-dcache-load-misses \
+              /tmp/chess0-bins/chess0-native-cpu perft6-nobulk 2>&1 || true
+          else
+            echo "perf not installed on runner"
+          fi
