@@ -3,7 +3,7 @@
 Chess0 Phase 3 — High-Throughput C0NNUE04 Trainer (Kaggle 2xT4 & Multi-GPU Ready)
 
 Architecture: C0NNUE04
-  - Input:  768 (Piece-Square) OR 6144 (HalfK8: 8 king buckets x horizontal mirror)
+  - Input:  768 (Piece-Square) OR 6144/12288/24576 (HalfK8/16/32)
   - L1:     Shared-perspective Feature Transformer (IN -> H1, i16 quantized at QA=255)
             Only 2 accumulators per ply (us / them) instead of 4.
   - Act:    SCReLU: clamp(acc, 0, 1)^2
@@ -20,20 +20,24 @@ Performance innovations over legacy training/nnue_train.py:
   5. Quantization-aware post-step weight clamping (zero post-hoc clipping shock).
   6. Supports NDD1 (.bin from Rust `chess0-cli datagen`), Lichess .parquet, and
      --predecoded chunk dirs (fa.raw / fb.raw / m.raw / l.raw).
+  7. Optional Rust libchess0_feeder.so streaming of .binpack / .binpack.zst / NDD1
+     and Hugging Face 9B shard download.
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 import glob
 import json
 import math
 import os
 import queue
 import struct
+import subprocess
 import threading
 import time
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -49,6 +53,24 @@ SCALE = 400
 W1_CLIP = 7.5
 B1_CLIP = 7.5
 W2_CLIP = 127.0 / QB  # 1.984375
+
+FEATURE_INP = {
+    "ps": 768,
+    "halfk8": 6144,
+    "halfk16": 12288,
+    "halfk32": 24576,
+}
+INP_FEATURES = {v: k for k, v in FEATURE_INP.items()}
+
+HF_TEST80_9B = [
+    "https://huggingface.co/datasets/linrock/test80-2024/resolve/main/test80-2024-01-jan-2tb7p.min-v2.v6.binpack.zst",
+    "https://huggingface.co/datasets/linrock/test80-2024/resolve/main/test80-2024-02-feb-2tb7p.min-v2.v6.binpack.zst",
+    "https://huggingface.co/datasets/linrock/test80-2024/resolve/main/test80-2024-03-mar-2tb7p.min-v2.v6.binpack.zst",
+    "https://huggingface.co/datasets/linrock/test80-2024/resolve/main/test80-2024-04-apr-2tb7p.min-v2.v6.binpack.zst",
+    "https://huggingface.co/datasets/linrock/test80-2024/resolve/main/test80-2024-05-may-2tb7p.min-v2.v6.binpack.zst",
+    "https://huggingface.co/datasets/linrock/test80-2024/resolve/main/test80-2024-06-jun-2tb7p.min-v2.v6.binpack.zst",
+    "https://huggingface.co/datasets/official-stockfish/master-binpacks/resolve/main/fishpack32.binpack",
+]
 
 PIECE_CHAR_MAP = {
     "P": 0, "N": 1, "B": 2, "R": 3, "Q": 4, "K": 5,
@@ -90,6 +112,25 @@ def fen_to_codes(fen: str) -> Tuple[Optional[np.ndarray], int]:
     return codes, stm
 
 
+def halfk_bucket_mirror(king_sq: np.ndarray, persp_white: bool, king_buckets: int):
+    """Vectorized mirror of rust/chess0-rs/src/nnue.rs halfk_bucket_mirror."""
+    if king_buckets <= 1:
+        zeros = np.zeros_like(king_sq)
+        return zeros, np.zeros(king_sq.shape[0], dtype=bool)
+    king = king_sq if persp_white else (king_sq ^ 56)
+    mirror = (king & 7) >= 4
+    king_m = np.where(mirror, king ^ 7, king)
+    file = king_m & 7
+    rank = king_m >> 3
+    if king_buckets == 32:
+        bucket = rank * 4 + file
+    elif king_buckets == 16:
+        bucket = (rank >> 1) * 4 + file
+    else:
+        bucket = np.where(rank >= 4, 4, 0) + file
+    return bucket.astype(np.int32), mirror
+
+
 def codes_batch_to_features(
     codes: np.ndarray,
     stm: np.ndarray,
@@ -98,46 +139,36 @@ def codes_batch_to_features(
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Vectorized NDD1/FEN batch decoder -> (feat_us[N,32], feat_them[N,32], out_bucket[N]).
-    Unused slots are padded with PAD_IDX = IN (768 or 6144).
+    Unused slots are padded with PAD_IDX = IN.
     """
     n = codes.shape[0]
-    inp = 6144 if features == "halfk8" else 768
+    inp = FEATURE_INP[features]
+    king_buckets = inp // 768
     sq = np.arange(64, dtype=np.int32)[None, :]  # (1, 64)
     valid = codes < 12
     is_white = codes < 6
     pc = (codes % 6).astype(np.int32)
 
-    # White perspective (persp_white = True) & Black perspective (persp_white = False)
     if features == "ps":
         f_white = np.where(is_white, pc, pc + 6) * 64 + sq
         f_black = np.where(~is_white, pc, pc + 6) * 64 + (sq ^ 56)
     else:
-        # Locate White king (code == 5) and Black king (code == 11)
-        wk = np.argmax(codes == 5, axis=1).astype(np.int32)   # (N,)
-        bk = np.argmax(codes == 11, axis=1).astype(np.int32)  # (N,)
+        wk = np.argmax(codes == 5, axis=1).astype(np.int32)
+        bk = np.argmax(codes == 11, axis=1).astype(np.int32)
 
-        wk_ori = wk
-        w_mir = (wk_ori & 7) >= 4
-        wk_m = np.where(w_mir, wk_ori ^ 7, wk_ori)
-        w_bkt = np.where((wk_m >> 3) >= 4, 4, 0) + (wk_m & 7)
+        w_bkt, w_mir = halfk_bucket_mirror(wk, True, king_buckets)
         sq_w = np.where(w_mir[:, None], sq ^ 7, sq)
         f_white = w_bkt[:, None] * 768 + np.where(is_white, pc, pc + 6) * 64 + sq_w
 
-        bk_ori = bk ^ 56
-        b_mir = (bk_ori & 7) >= 4
-        bk_m = np.where(b_mir, bk_ori ^ 7, bk_ori)
-        b_bkt = np.where((bk_m >> 3) >= 4, 4, 0) + (bk_m & 7)
+        b_bkt, b_mir = halfk_bucket_mirror(bk, False, king_buckets)
         sq_b = sq ^ 56
         sq_b = np.where(b_mir[:, None], sq_b ^ 7, sq_b)
         f_black = b_bkt[:, None] * 768 + np.where(~is_white, pc, pc + 6) * 64 + sq_b
 
-    # STM-oriented perspectives: us = f_white if stm==0 else f_black
     stm_b = (stm == 1)[:, None]
     f_us_all = np.where(stm_b, f_black, f_white)
     f_th_all = np.where(stm_b, f_white, f_black)
 
-    # Pack active indices into fixed (N, 32) arrays padded with PAD_IDX = inp
-    # Fast vectorized pack via argsort on (~valid)
     order = np.argsort(~valid, axis=1, kind="stable")[:, :32]
     rows = np.arange(n)[:, None]
     v32 = valid[rows, order]
@@ -196,7 +227,6 @@ def load_ndd1(paths: List[str], features: str, buckets: int, max_positions: int 
             feat_them[pos : pos + m] = ft
             out_bkt[pos : pos + m] = ob
             cp[pos : pos + m] = recs[:, 33:35].copy().view("<i2").reshape(m).astype(np.float32)
-            # NDD1 result byte: 0=loss, 1=draw, 2=win -> float WDL in {0.0, 0.5, 1.0}
             wdl[pos : pos + m] = recs[:, 35].astype(np.float32) * 0.5
             pos += m
 
@@ -270,12 +300,36 @@ def load_parquet(pattern: str, features: str, buckets: int, min_depth: int, max_
     )
 
 
+class ChunkedArray:
+    """Zero-copy view over a list of per-chunk arrays (no np.concatenate)."""
+
+    def __init__(self, parts: List[np.ndarray]):
+        self.parts = parts
+        self.sizes = np.array([len(p) for p in parts], dtype=np.int64)
+        self.offsets = np.concatenate([[0], np.cumsum(self.sizes)])
+        self.n = int(self.offsets[-1])
+
+    def __len__(self) -> int:
+        return self.n
+
+    def take(self, idx: np.ndarray) -> np.ndarray:
+        idx = np.asarray(idx)
+        out = np.empty((len(idx),) + self.parts[0].shape[1:], dtype=self.parts[0].dtype)
+        chunk_ids = np.searchsorted(self.offsets, idx, side="right") - 1
+        for c in np.unique(chunk_ids):
+            mask = chunk_ids == c
+            local = idx[mask] - self.offsets[c]
+            out[mask] = self.parts[int(c)][local]
+        return out
+
+
 def load_predecoded_dirs(dirs: List[str], features: str, buckets: int, max_positions: int = 0):
     """
     Loads existing --decode-only memmap dirs (fa.raw, fb.raw, m.raw, l.raw)
-    produced by training/nnue_train.py without re-decoding Parquet!
+    produced by training/nnue_train.py without re-decoding Parquet.
+    Returns chunked arrays so large corpora never need np.concatenate.
     """
-    inp = 6144 if features == "halfk8" else 768
+    inp = FEATURE_INP[features]
     us_parts, th_parts, bkt_parts, cp_parts = [], [], [], []
     total = 0
 
@@ -297,7 +351,6 @@ def load_predecoded_dirs(dirs: List[str], features: str, buckets: int, max_posit
         mk = np.memmap(os.path.join(d, "m.raw"), np.uint8, mode="r", shape=(meta["positions"], 32))[:n]
         lb = np.memmap(os.path.join(d, "l.raw"), np.float32, mode="r", shape=(meta["positions"],))[:n]
 
-        # Convert masked slots to PAD_IDX = inp
         fu = np.where(mk != 0, fa, inp).astype(np.uint16)
         ft = np.where(mk != 0, fb, inp).astype(np.uint16)
         pcs = mk.sum(axis=1).astype(np.int32)
@@ -310,26 +363,59 @@ def load_predecoded_dirs(dirs: List[str], features: str, buckets: int, max_posit
 
     print(f"loaded predecoded: {total:,} positions from {len(dirs)} dir(s)")
     return (
-        np.concatenate(us_parts),
-        np.concatenate(th_parts),
-        np.concatenate(bkt_parts),
-        np.concatenate(cp_parts),
+        ChunkedArray(us_parts),
+        ChunkedArray(th_parts),
+        ChunkedArray(bkt_parts),
+        ChunkedArray(cp_parts),
         None,
         False,
     )
+
+
+ArrayLike = Union[np.ndarray, ChunkedArray]
+
+
+def take_rows(arr: ArrayLike, idx: np.ndarray) -> np.ndarray:
+    if isinstance(arr, ChunkedArray):
+        return arr.take(idx)
+    return arr[idx]
 
 
 # ---------------------------------------------------------------------------
 # Model: C0NNUE04 (Shared Perspective + Fused EmbeddingBag + Output Buckets)
 # ---------------------------------------------------------------------------
 
+def build_factorizer_luts(inp: int) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    king_buckets = inp // 768
+    ps = torch.empty(inp + 1, dtype=torch.long)
+    ps[:inp] = torch.arange(inp, dtype=torch.long) % 768
+    ps[inp] = 768
+    hk8 = None
+    if king_buckets >= 16:
+        hk8 = torch.empty(inp + 1, dtype=torch.long)
+        feat = torch.arange(inp, dtype=torch.long)
+        bucket = feat // 768
+        rem = feat % 768
+        file = bucket & 3
+        if king_buckets == 32:
+            rank = bucket >> 2
+            hk8_b = torch.where(rank >= 4, 4, 0) + file
+        else:
+            rank_pair = bucket >> 2
+            hk8_b = torch.where(rank_pair >= 2, 4, 0) + file
+        hk8[:inp] = hk8_b * 768 + rem
+        hk8[inp] = 6144
+    return ps, hk8
+
+
 class C0NNUE04(nn.Module):
-    def __init__(self, inp: int, h1: int, buckets: int = 8):
+    def __init__(self, inp: int, h1: int, buckets: int = 8, factorizer: bool = False):
         super().__init__()
         self.inp = inp
         self.h1 = h1
         self.buckets = buckets
-        # Row `inp` is permanent zero padding for unused piece slots
+        self.king_buckets = inp // 768
+        self.factorizer = bool(factorizer) and self.king_buckets >= 8
         self.emb = nn.EmbeddingBag(inp + 1, h1, mode="sum", padding_idx=inp)
         self.b1 = nn.Parameter(torch.zeros(h1))
         self.w2 = nn.Parameter(torch.zeros(buckets, 2 * h1))
@@ -342,26 +428,93 @@ class C0NNUE04(nn.Module):
             nn.init.normal_(self.w2, std=1.0 / math.sqrt(2 * h1))
             nn.init.zeros_(self.b2)
 
+        if self.factorizer:
+            self.emb_ps = nn.EmbeddingBag(769, h1, mode="sum", padding_idx=768)
+            with torch.no_grad():
+                nn.init.normal_(self.emb_ps.weight, std=0.5 / math.sqrt(768))
+                self.emb_ps.weight[768].zero_()
+            ps_lut, hk8_lut = build_factorizer_luts(inp)
+            self.register_buffer("ps_lut", ps_lut)
+            if self.king_buckets >= 16 and hk8_lut is not None:
+                self.emb_hk8 = nn.EmbeddingBag(6145, h1, mode="sum", padding_idx=6144)
+                with torch.no_grad():
+                    nn.init.normal_(self.emb_hk8.weight, std=0.5 / math.sqrt(6144))
+                    self.emb_hk8.weight[6144].zero_()
+                self.register_buffer("hk8_lut", hk8_lut)
+
+    def _n_factor_tables(self) -> int:
+        n = 1
+        if self.factorizer:
+            n += 1
+            if hasattr(self, "emb_hk8"):
+                n += 1
+        return n
+
+    def _accumulate(self, idx: torch.Tensor) -> torch.Tensor:
+        acc = self.emb(idx)
+        if self.factorizer:
+            acc = acc + self.emb_ps(self.ps_lut[idx])
+            if hasattr(self, "emb_hk8"):
+                acc = acc + self.emb_hk8(self.hk8_lut[idx])
+        return acc + self.b1
+
     @torch.no_grad()
     def clamp_weights_(self):
-        self.emb.weight.clamp_(-W1_CLIP, W1_CLIP)
+        share = W1_CLIP / float(self._n_factor_tables())
+        self.emb.weight.clamp_(-share, share)
         self.emb.weight[self.inp].zero_()
+        if self.factorizer:
+            self.emb_ps.weight.clamp_(-share, share)
+            self.emb_ps.weight[768].zero_()
+            if hasattr(self, "emb_hk8"):
+                self.emb_hk8.weight.clamp_(-share, share)
+                self.emb_hk8.weight[6144].zero_()
         self.b1.clamp_(-B1_CLIP, B1_CLIP)
         self.w2.clamp_(-W2_CLIP, W2_CLIP)
 
+    def folded_w1(self) -> torch.Tensor:
+        w = self.emb.weight[: self.inp]
+        if self.factorizer:
+            w = w + self.emb_ps.weight[self.ps_lut[: self.inp]]
+            if hasattr(self, "emb_hk8"):
+                w = w + self.emb_hk8.weight[self.hk8_lut[: self.inp]]
+        return w
+
     def forward(self, idx_us: torch.Tensor, idx_them: torch.Tensor, bucket: torch.Tensor) -> torch.Tensor:
-        acc_us = self.emb(idx_us) + self.b1
-        acc_them = self.emb(idx_them) + self.b1
+        acc_us = self._accumulate(idx_us)
+        acc_them = self._accumulate(idx_them)
 
         act_us = acc_us.clamp(0.0, 1.0)
         act_us = act_us * act_us
         act_them = acc_them.clamp(0.0, 1.0)
         act_them = act_them * act_them
 
-        h = torch.cat([act_us, act_them], dim=1)  # (B, 2*H1)
-        w = self.w2[bucket]                       # (B, 2*H1)
-        b = self.b2[bucket]                       # (B,)
+        h = torch.cat([act_us, act_them], dim=1)
+        w = self.w2[bucket]
+        b = self.b2[bucket]
         return (h * w).sum(dim=1) + b
+
+
+class WeightEMA:
+    def __init__(self, model: nn.Module, decay: float):
+        self.decay = decay
+        self.shadow = {k: v.detach().clone() for k, v in model.state_dict().items()}
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        if self.decay <= 0.0:
+            return
+        for k, v in model.state_dict().items():
+            self.shadow[k].mul_(self.decay).add_(v.detach(), alpha=1.0 - self.decay)
+
+    def copy_to(self, model: nn.Module) -> None:
+        model.load_state_dict(self.shadow, strict=True)
+
+    def state_dict(self):
+        return {k: v.detach().cpu().clone() for k, v in self.shadow.items()}
+
+    def load_state_dict(self, state, device) -> None:
+        self.shadow = {k: v.detach().to(device).clone() for k, v in state.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -371,10 +524,10 @@ class C0NNUE04(nn.Module):
 class AsyncBatchIter:
     def __init__(
         self,
-        feat_us: np.ndarray,
-        feat_them: np.ndarray,
-        out_bkt: np.ndarray,
-        cp: np.ndarray,
+        feat_us: ArrayLike,
+        feat_them: ArrayLike,
+        out_bkt: ArrayLike,
+        cp: ArrayLike,
         wdl: Optional[np.ndarray],
         indices: np.ndarray,
         batch_size: int,
@@ -404,10 +557,10 @@ class AsyncBatchIter:
             try:
                 for b in range(n_batches):
                     sl = idx[b * self.batch_size : (b + 1) * self.batch_size]
-                    fu = torch.from_numpy(self.feat_us[sl].astype(np.int64))
-                    ft = torch.from_numpy(self.feat_them[sl].astype(np.int64))
-                    ob = torch.from_numpy(self.out_bkt[sl].astype(np.int64))
-                    yb = torch.from_numpy(self.cp[sl])
+                    fu = torch.from_numpy(take_rows(self.feat_us, sl).astype(np.int64))
+                    ft = torch.from_numpy(take_rows(self.feat_them, sl).astype(np.int64))
+                    ob = torch.from_numpy(take_rows(self.out_bkt, sl).astype(np.int64))
+                    yb = torch.from_numpy(np.asarray(take_rows(self.cp, sl), dtype=np.float32))
                     wb = torch.from_numpy(self.wdl[sl]) if self.wdl is not None else None
                     if self.pin_memory:
                         fu = fu.pin_memory()
@@ -436,7 +589,7 @@ class AsyncBatchIter:
 
 def quantize_and_save_v4(model: C0NNUE04, out_path: str) -> None:
     model.clamp_weights_()
-    w1 = model.emb.weight[: model.inp].detach().cpu().float().numpy()
+    w1 = model.folded_w1().detach().cpu().float().numpy()
     b1 = model.b1.detach().cpu().float().numpy()
     w2 = model.w2.detach().cpu().float().numpy()
     b2 = model.b2.detach().cpu().float().numpy()
@@ -447,7 +600,6 @@ def quantize_and_save_v4(model: C0NNUE04, out_path: str) -> None:
 
     w1q = np.clip(np.round(w1 * QA), -32767, 32767).astype("<i2")
     b1q = np.clip(np.round(b1 * QA), -32767, 32767).astype("<i2")
-    # Strict [-127, 127] clamp guarantees 255 * 127 = 32,385 <= i16::MAX in SIMD dot!
     w2q = np.clip(np.round(w2 * QB), -127, 127).astype("<i2")
     b2q = np.round(b2 * (QA * QB)).astype("<i4")
 
@@ -494,7 +646,9 @@ def load_v4_bin(path: str):
 def eval_v4_int_white_pov(bin_path: str, fen: str) -> int:
     """Bit-exact Python mirror of rust/chess0-rs/src/nnue.rs eval_v4_bucket."""
     inp, h1, buckets, qa, qb, scale, w1, b1, w2, b2 = load_v4_bin(bin_path)
-    features = "halfk8" if inp == 6144 else "ps"
+    features = INP_FEATURES.get(inp)
+    if features is None:
+        raise SystemExit(f"unsupported C0NNUE04 input size {inp}")
     codes, stm = fen_to_codes(fen)
     assert codes is not None
     fu, ft, ob = codes_batch_to_features(codes[None, :], np.array([stm], dtype=np.uint8), features, buckets)
@@ -528,6 +682,186 @@ def print_parity_table(bin_path: str) -> None:
         print(f"PY_PARITY {cp} | {fen}")
 
 
+def atomic_torch_save(obj, path: str) -> None:
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = path + ".tmp"
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
+def wsd_lr(step: int, total: int, warmup: int, decay_frac: float, lr: float, lr_min: float) -> float:
+    if total <= 0:
+        return lr
+    if step < warmup:
+        return lr * float(step + 1) / float(max(1, warmup))
+    decay_steps = max(1, int(total * decay_frac))
+    decay_start = max(warmup, total - decay_steps)
+    if step < decay_start:
+        return lr
+    t = float(step - decay_start) / float(max(1, total - decay_start))
+    t = min(1.0, max(0.0, t))
+    return lr_min + 0.5 * (lr - lr_min) * (1.0 + math.cos(math.pi * t))
+
+
+def cosine_lr(step: int, total: int, lr: float, lr_min: float) -> float:
+    if total <= 1:
+        return lr
+    t = min(1.0, float(step) / float(total))
+    return lr_min + 0.5 * (lr - lr_min) * (1.0 + math.cos(math.pi * t))
+
+
+def set_lr(opt: torch.optim.Optimizer, lr: float) -> None:
+    for g in opt.param_groups:
+        g["lr"] = lr
+
+
+def adamw_param_groups(model: C0NNUE04, weight_decay: float):
+    decay, nodecay = [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if name.startswith("b1") or name.startswith("b2") or name.endswith(".bias"):
+            nodecay.append(p)
+        else:
+            decay.append(p)
+    return [
+        {"params": decay, "weight_decay": weight_decay},
+        {"params": nodecay, "weight_decay": 0.0},
+    ]
+
+
+def resolve_hf_manifest(spec: str) -> List[str]:
+    spec = spec.strip()
+    if spec == "test80-9b":
+        return list(HF_TEST80_9B)
+    return [u.strip() for u in spec.split(",") if u.strip()]
+
+
+def expand_local_paths(spec: str) -> List[str]:
+    out: List[str] = []
+    for p in [x.strip() for x in spec.split(",") if x.strip()]:
+        m = sorted(glob.glob(p, recursive=True))
+        out.extend(m if m else [p])
+    return out
+
+
+class FeederLib:
+    def __init__(self, path: str):
+        lib = ctypes.CDLL(path)
+        lib.feeder_create.restype = ctypes.c_void_p
+        lib.feeder_create.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint64,
+        ]
+        lib.feeder_next_batch.restype = ctypes.c_uint32
+        lib.feeder_next_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint16),
+            ctypes.POINTER(ctypes.c_uint16),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_int16),
+            ctypes.POINTER(ctypes.c_uint8),
+        ]
+        lib.feeder_stats.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+        ]
+        lib.feeder_destroy.argtypes = [ctypes.c_void_p]
+        self.lib = lib
+
+    def create(self, paths: Sequence[str], king_buckets: int, out_buckets: int, threads: int, reservoir: int, seed: int):
+        csv = ",".join(paths).encode("utf-8")
+        ptr = self.lib.feeder_create(csv, king_buckets, out_buckets, threads, reservoir, seed)
+        if not ptr:
+            raise SystemExit("feeder_create failed")
+        return ptr
+
+    def next_batch(self, ptr, batch: int, fu, ft, ob, cp, wdl) -> int:
+        return int(
+            self.lib.feeder_next_batch(
+                ptr,
+                batch,
+                fu.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                ft.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                ob.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                cp.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)),
+                wdl.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            )
+        )
+
+    def stats(self, ptr) -> Tuple[int, int]:
+        raw = ctypes.c_uint64(0)
+        kept = ctypes.c_uint64(0)
+        self.lib.feeder_stats(ptr, ctypes.byref(raw), ctypes.byref(kept))
+        return int(raw.value), int(kept.value)
+
+    def destroy(self, ptr) -> None:
+        if ptr:
+            self.lib.feeder_destroy(ptr)
+
+
+class FeederBatchPrefetcher:
+    def __init__(self, feeder: FeederLib, ptr, batch: int, pin_memory: bool):
+        self.feeder = feeder
+        self.ptr = ptr
+        self.batch = batch
+        self.pin_memory = pin_memory
+        self.q: queue.Queue = queue.Queue(maxsize=4)
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        fu = np.empty((self.batch, 32), dtype=np.uint16)
+        ft = np.empty((self.batch, 32), dtype=np.uint16)
+        ob = np.empty(self.batch, dtype=np.uint8)
+        cp = np.empty(self.batch, dtype=np.int16)
+        wdl = np.empty(self.batch, dtype=np.uint8)
+        try:
+            while not self.stop.is_set():
+                n = self.feeder.next_batch(self.ptr, self.batch, fu, ft, ob, cp, wdl)
+                if n <= 0:
+                    break
+                t_fu = torch.from_numpy(fu[:n].astype(np.int64).copy())
+                t_ft = torch.from_numpy(ft[:n].astype(np.int64).copy())
+                t_ob = torch.from_numpy(ob[:n].astype(np.int64).copy())
+                t_cp = torch.from_numpy(cp[:n].astype(np.float32).copy())
+                t_wdl = torch.from_numpy(wdl[:n].astype(np.float32).copy() * 0.5)
+                if self.pin_memory:
+                    t_fu = t_fu.pin_memory()
+                    t_ft = t_ft.pin_memory()
+                    t_ob = t_ob.pin_memory()
+                    t_cp = t_cp.pin_memory()
+                    t_wdl = t_wdl.pin_memory()
+                self.q.put((t_fu, t_ft, t_ob, t_cp, t_wdl))
+        finally:
+            self.q.put(None)
+
+    def __iter__(self):
+        while True:
+            item = self.q.get()
+            if item is None:
+                break
+            yield item
+
+    def close(self):
+        self.stop.set()
+        self.thread.join(timeout=5)
+
+
+def download_shard(url: str, dest: str) -> None:
+    os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+    subprocess.check_call(["curl", "-L", "--retry", "5", "-C", "-", "-o", dest, url])
+
+
 # ---------------------------------------------------------------------------
 # Main Training Loop
 # ---------------------------------------------------------------------------
@@ -536,7 +870,7 @@ def main():
     ap = argparse.ArgumentParser(description="Train C0NNUE04 (Kaggle 2xT4 optimized)")
     ap.add_argument("--data", default="", help="NDD1 .bin (comma/glob) or .parquet glob")
     ap.add_argument("--predecoded", default="", help="comma-separated --decode-only chunk dirs")
-    ap.add_argument("--features", choices=("ps", "halfk8"), default="halfk8")
+    ap.add_argument("--features", choices=("ps", "halfk8", "halfk16", "halfk32"), default="halfk8")
     ap.add_argument("--h1", type=int, default=256, help="L1 width (multiple of 16, <= 512)")
     ap.add_argument("--buckets", type=int, default=8, help="Material output buckets (1..8)")
     ap.add_argument("--epochs", type=int, default=40)
@@ -554,69 +888,101 @@ def main():
     ap.add_argument("--out", default="c0nnue04.bin")
     ap.add_argument("--no-amp", action="store_true")
     ap.add_argument("--parity-check", action="store_true", help="Print bit-exact integer parity evals after export")
+    ap.add_argument("--factorizer", dest="factorizer", action="store_true", default=None)
+    ap.add_argument("--no-factorizer", dest="factorizer", action="store_false")
+    ap.add_argument("--loss-power", type=float, default=2.6)
+    ap.add_argument("--weight-decay", type=float, default=0.01)
+    ap.add_argument("--schedule", choices=("wsd", "cosine"), default="wsd")
+    ap.add_argument("--warmup-steps", type=int, default=2000)
+    ap.add_argument("--decay-frac", type=float, default=0.20)
+    ap.add_argument("--ema-decay", type=float, default=0.999)
+    ap.add_argument("--binpack", default="", help="comma/glob local .binpack, .binpack.zst, or NDD1 .bin")
+    ap.add_argument("--hf-manifest", default="", help='HF URLs or preset "test80-9b"')
+    ap.add_argument("--feeder-lib", default="", help="path to libchess0_feeder.so")
+    ap.add_argument("--scratch-dir", default="/kaggle/tmp/hf_shards")
+    ap.add_argument("--total-positions", type=int, default=0)
+    ap.add_argument("--superbatch-size", type=int, default=100_000_000)
+    ap.add_argument("--max-hours", type=float, default=11.2)
+    ap.add_argument("--feeder-threads", type=int, default=4)
+    ap.add_argument("--reservoir", type=int, default=1_048_576)
     args = ap.parse_args()
 
     if args.h1 <= 0 or args.h1 > 512 or (args.h1 % 16) != 0:
         raise SystemExit("--h1 must be a multiple of 16 in [16, 512]")
     if not (1 <= args.buckets <= 8):
         raise SystemExit("--buckets must be in [1, 8]")
+    if args.factorizer is None:
+        args.factorizer = args.features.startswith("halfk")
 
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
 
-    inp = 6144 if args.features == "halfk8" else 768
-    if args.predecoded:
-        dirs = [d.strip() for d in args.predecoded.split(",") if d.strip()]
-        feat_us, feat_them, out_bkt, cp, wdl, has_wdl = load_predecoded_dirs(
-            dirs, args.features, args.buckets, args.max_positions
-        )
-    elif args.data:
-        parts = [p.strip() for p in args.data.split(",") if p.strip()]
-        expanded: List[str] = []
-        for p in parts:
-            m = sorted(glob.glob(p, recursive=True))
-            expanded.extend(m if m else [p])
-        if expanded[0].endswith(".parquet"):
-            feat_us, feat_them, out_bkt, cp, wdl, has_wdl = load_parquet(
-                args.data, args.features, args.buckets, args.min_depth, args.max_positions
-            )
-        else:
-            feat_us, feat_them, out_bkt, cp, wdl, has_wdl = load_ndd1(
-                expanded, args.features, args.buckets, args.max_positions
-            )
-    else:
-        raise SystemExit("pass --data or --predecoded")
+    inp = FEATURE_INP[args.features]
+    streaming = bool(args.binpack or args.hf_manifest)
 
-    n = len(cp)
-    perm = np.random.permutation(n)
-    n_val = max(1, min(200_000, int(n * args.val_frac))) if n >= 20 else 0
-    val_idx = perm[:n_val]
-    trn_idx = perm[n_val:] if n_val > 0 else perm
+    feat_us = feat_them = out_bkt = cp = wdl = None
+    has_wdl = False
+    if not streaming:
+        if args.predecoded:
+            dirs = [d.strip() for d in args.predecoded.split(",") if d.strip()]
+            feat_us, feat_them, out_bkt, cp, wdl, has_wdl = load_predecoded_dirs(
+                dirs, args.features, args.buckets, args.max_positions
+            )
+        elif args.data:
+            parts = [p.strip() for p in args.data.split(",") if p.strip()]
+            expanded: List[str] = []
+            for p in parts:
+                m = sorted(glob.glob(p, recursive=True))
+                expanded.extend(m if m else [p])
+            if expanded[0].endswith(".parquet"):
+                feat_us, feat_them, out_bkt, cp, wdl, has_wdl = load_parquet(
+                    args.data, args.features, args.buckets, args.min_depth, args.max_positions
+                )
+            else:
+                feat_us, feat_them, out_bkt, cp, wdl, has_wdl = load_ndd1(
+                    expanded, args.features, args.buckets, args.max_positions
+                )
+        else:
+            raise SystemExit("pass --data, --predecoded, --binpack, or --hf-manifest")
 
     use_cuda = torch.cuda.is_available()
     n_gpus = torch.cuda.device_count() if use_cuda else 0
     dev = torch.device("cuda:0" if use_cuda else "cpu")
     use_amp = use_cuda and not args.no_amp
 
-    base_model = C0NNUE04(inp=inp, h1=args.h1, buckets=args.buckets).to(dev)
+    base_model = C0NNUE04(
+        inp=inp, h1=args.h1, buckets=args.buckets, factorizer=args.factorizer
+    ).to(dev)
+
+    start_step = 0
+    positions_seen = 0
+    resume_opt = None
+    resume_ema = None
     if args.resume:
-        base_model.load_state_dict(torch.load(args.resume, map_location=dev))
+        ckpt = torch.load(args.resume, map_location=dev)
+        if isinstance(ckpt, dict) and "model" in ckpt:
+            base_model.load_state_dict(ckpt["model"])
+            resume_opt = ckpt.get("opt")
+            resume_ema = ckpt.get("ema")
+            start_step = int(ckpt.get("step", 0))
+            positions_seen = int(ckpt.get("positions_seen", 0))
+        else:
+            base_model.load_state_dict(ckpt)
         print(f"resumed checkpoint: {args.resume}")
 
     model: nn.Module = nn.DataParallel(base_model) if n_gpus > 1 else base_model
-    print(
-        f"C0NNUE04 training: ({inp} -> {args.h1})x2 -> {args.buckets} buckets | "
-        f"device={dev} (gpus={n_gpus}, amp={use_amp}) | "
-        f"train={len(trn_idx):,} val={len(val_idx):,} batch={args.batch} "
-        f"wdl_blend={args.wdl_lambda if has_wdl else 1.0:.2f}"
-    )
 
-    opt = torch.optim.AdamW(base_model.parameters(), lr=args.lr, betas=(0.9, 0.999), weight_decay=0.0)
-    steps_per_epoch = max(1, len(trn_idx) // args.batch)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(
-        opt, T_max=max(1, args.epochs * steps_per_epoch), eta_min=args.lr_min
+    opt = torch.optim.AdamW(
+        adamw_param_groups(base_model, args.weight_decay),
+        lr=args.lr,
+        betas=(0.9, 0.999),
     )
+    if resume_opt is not None:
+        opt.load_state_dict(resume_opt)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    ema = WeightEMA(base_model, args.ema_decay) if args.ema_decay > 0.0 else None
+    if ema is not None and resume_ema is not None:
+        ema.load_state_dict(resume_ema, dev)
 
     def compute_loss(pred: torch.Tensor, yb: torch.Tensor, wb: Optional[torch.Tensor]) -> torch.Tensor:
         p_wdl = torch.sigmoid(pred * (SCALE / args.wdl_scale))
@@ -625,7 +991,156 @@ def main():
             tgt = args.wdl_lambda * t_eval + (1.0 - args.wdl_lambda) * wb
         else:
             tgt = t_eval
-        return F.mse_loss(p_wdl, tgt)
+        if abs(args.loss_power - 2.0) < 1e-12:
+            return F.mse_loss(p_wdl, tgt)
+        return torch.mean(torch.abs(p_wdl - tgt).pow(args.loss_power))
+
+    def current_lr(step: int, total: int) -> float:
+        if args.schedule == "cosine":
+            return cosine_lr(step, total, args.lr, args.lr_min)
+        return wsd_lr(step, total, args.warmup_steps, args.decay_frac, args.lr, args.lr_min)
+
+    def train_step(fu, ft, ob, yb, wb, step, total_steps) -> Tuple[float, int]:
+        fu = fu.to(dev, non_blocking=True)
+        ft = ft.to(dev, non_blocking=True)
+        ob = ob.to(dev, non_blocking=True)
+        yb = yb.to(dev, non_blocking=True)
+        wb_d = wb.to(dev, non_blocking=True) if wb is not None else None
+        set_lr(opt, current_lr(step, total_steps))
+        opt.zero_grad(set_to_none=True)
+        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+            pred = model(fu, ft, ob)
+            loss = compute_loss(pred, yb, wb_d)
+        scaler.scale(loss).backward()
+        scaler.step(opt)
+        scaler.update()
+        base_model.clamp_weights_()
+        if ema is not None and ((step + 1) % 8 == 0):
+            ema.update(base_model)
+        return float(loss.item()), int(fu.size(0))
+
+    def export_weights():
+        if ema is not None:
+            backup = {k: v.detach().clone() for k, v in base_model.state_dict().items()}
+            ema.copy_to(base_model)
+            quantize_and_save_v4(base_model, args.out)
+            base_model.load_state_dict(backup)
+        else:
+            quantize_and_save_v4(base_model, args.out)
+
+    def save_checkpoint(step: int, seen: int) -> None:
+        payload = {
+            "model": {k: v.detach().cpu().clone() for k, v in base_model.state_dict().items()},
+            "ema": ema.state_dict() if ema is not None else None,
+            "opt": opt.state_dict(),
+            "step": step,
+            "positions_seen": seen,
+        }
+        if args.checkpoint:
+            atomic_torch_save(payload, args.checkpoint)
+
+    t_start = time.perf_counter()
+    deadline = t_start + args.max_hours * 3600.0
+
+    if streaming:
+        if not args.feeder_lib:
+            raise SystemExit("streaming mode requires --feeder-lib")
+        feeder = FeederLib(args.feeder_lib)
+        king_buckets = inp // 768
+        local_paths = expand_local_paths(args.binpack) if args.binpack else []
+        hf_urls = resolve_hf_manifest(args.hf_manifest) if args.hf_manifest else []
+        target = args.total_positions if args.total_positions > 0 else 0
+        total_steps = max(1, (target // max(1, args.batch)) if target else 1_000_000)
+        step = start_step
+        super_seen = 0
+        print(
+            f"C0NNUE04 streaming: ({inp} -> {args.h1})x2 -> {args.buckets} buckets | "
+            f"device={dev} (gpus={n_gpus}, amp={use_amp}) | factorizer={args.factorizer}"
+        )
+
+        def run_paths(paths: List[str]) -> bool:
+            nonlocal step, positions_seen, super_seen
+            ptr = feeder.create(
+                paths, king_buckets, args.buckets, args.feeder_threads, args.reservoir, args.seed + step
+            )
+            pref = FeederBatchPrefetcher(feeder, ptr, args.batch, use_cuda)
+            try:
+                model.train()
+                t0 = time.perf_counter()
+                loss_sum = 0.0
+                seen = 0
+                for fu, ft, ob, yb, wb in pref:
+                    if time.perf_counter() >= deadline:
+                        return False
+                    if target and positions_seen >= target:
+                        return False
+                    loss_v, bs = train_step(fu, ft, ob, yb, wb, step, total_steps)
+                    step += 1
+                    positions_seen += bs
+                    super_seen += bs
+                    loss_sum += loss_v * bs
+                    seen += bs
+                    if super_seen >= args.superbatch_size:
+                        dt = max(1e-6, time.perf_counter() - t0)
+                        raw, kept = feeder.stats(ptr)
+                        print(
+                            f"superbatch | pos {positions_seen:,} | loss {loss_sum / max(1, seen):.6f} | "
+                            f"lr {current_lr(step, total_steps):.2e} | {seen / dt:,.0f} pos/s | "
+                            f"feeder raw={raw:,} kept={kept:,}"
+                        )
+                        save_checkpoint(step, positions_seen)
+                        export_weights()
+                        super_seen = 0
+                        t0 = time.perf_counter()
+                        loss_sum = 0.0
+                        seen = 0
+                return True
+            finally:
+                pref.close()
+                feeder.destroy(ptr)
+
+        ok = True
+        if local_paths:
+            ok = run_paths(local_paths)
+        if ok:
+            for url in hf_urls:
+                if time.perf_counter() >= deadline:
+                    break
+                if target and positions_seen >= target:
+                    break
+                name = url.rstrip("/").split("/")[-1]
+                dest = os.path.join(args.scratch_dir, name)
+                print(f"download {url} -> {dest}")
+                download_shard(url, dest)
+                ok = run_paths([dest])
+                try:
+                    os.remove(dest)
+                except OSError:
+                    pass
+                if not ok:
+                    break
+
+        save_checkpoint(step, positions_seen)
+        export_weights()
+        if args.parity_check:
+            print_parity_table(args.out)
+        return
+
+    n = len(cp)
+    perm = np.random.permutation(n)
+    n_val = max(1, min(200_000, int(n * args.val_frac))) if n >= 20 else 0
+    val_idx = perm[:n_val]
+    trn_idx = perm[n_val:] if n_val > 0 else perm
+
+    print(
+        f"C0NNUE04 training: ({inp} -> {args.h1})x2 -> {args.buckets} buckets | "
+        f"device={dev} (gpus={n_gpus}, amp={use_amp}) | "
+        f"train={len(trn_idx):,} val={len(val_idx):,} batch={args.batch} "
+        f"wdl_blend={args.wdl_lambda if has_wdl else 1.0:.2f} factorizer={args.factorizer}"
+    )
+
+    steps_per_epoch = max(1, len(trn_idx) // args.batch)
+    total_steps = max(1, args.epochs * steps_per_epoch)
 
     @torch.no_grad()
     def eval_val() -> float:
@@ -652,7 +1167,7 @@ def main():
         return tot_loss / max(1, tot_n)
 
     best_val = float("inf")
-    best_state = None
+    step = start_step
 
     for epoch in range(1, args.epochs + 1):
         t0 = time.perf_counter()
@@ -663,49 +1178,24 @@ def main():
         for fu, ft, ob, yb, wb in AsyncBatchIter(
             feat_us, feat_them, out_bkt, cp, wdl, trn_idx, args.batch, use_cuda, shuffle=True
         ):
-            fu = fu.to(dev, non_blocking=True)
-            ft = ft.to(dev, non_blocking=True)
-            ob = ob.to(dev, non_blocking=True)
-            yb = yb.to(dev, non_blocking=True)
-            wb_d = wb.to(dev, non_blocking=True) if wb is not None else None
-
-            opt.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                pred = model(fu, ft, ob)
-                loss = compute_loss(pred, yb, wb_d)
-
-            scaler.scale(loss).backward()
-            scaler.step(opt)
-            scaler.update()
-            base_model.clamp_weights_()
-            sched.step()
-
-            bs = fu.size(0)
-            loss_sum += loss.item() * bs
+            loss_v, bs = train_step(fu, ft, ob, yb, wb, step, total_steps)
+            step += 1
+            positions_seen += bs
+            loss_sum += loss_v * bs
             seen += bs
 
         dt = max(1e-6, time.perf_counter() - t0)
         val_l = eval_val()
         if val_l <= best_val:
             best_val = val_l
-            best_state = {k: v.detach().cpu().clone() for k, v in base_model.state_dict().items()}
-            if args.checkpoint:
-                d = os.path.dirname(args.checkpoint)
-                if d:
-                    os.makedirs(d, exist_ok=True)
-                tmp = args.checkpoint + ".tmp"
-                torch.save(best_state, tmp)
-                os.replace(tmp, args.checkpoint)
+            save_checkpoint(step, positions_seen)
 
-        lr_now = sched.get_last_lr()[0]
         print(
             f"epoch {epoch:02d}/{args.epochs} | train {loss_sum / max(1, seen):.6f} | "
-            f"val {val_l:.6f} | lr {lr_now:.2e} | {seen / dt:,.0f} pos/s ({dt:.2f}s)"
+            f"val {val_l:.6f} | lr {current_lr(step, total_steps):.2e} | {seen / dt:,.0f} pos/s ({dt:.2f}s)"
         )
 
-    if best_state is not None:
-        base_model.load_state_dict(best_state)
-    quantize_and_save_v4(base_model, args.out)
+    export_weights()
     if args.parity_check:
         print_parity_table(args.out)
 

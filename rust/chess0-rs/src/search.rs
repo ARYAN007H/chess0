@@ -136,6 +136,9 @@ pub struct EngineState {
 
     pub pawn_corr: [[i32; CORR_SIZE]; 2],
     pub np_corr: [[[i32; CORR_SIZE]; 2]; 2],
+    pub minor_corr: [[i32; CORR_SIZE]; 2],
+    pub major_corr: [[i32; CORR_SIZE]; 2],
+    pub cont_corr: [[i32; 384]; 2],
 
     pub static_eval: [i32; MAX_PLY],
     pub excluded: [Move; MAX_PLY],
@@ -173,6 +176,9 @@ static ENGINE: SyncCell<EngineState> = SyncCell::new(EngineState {
     counter_moves: [[[Move::NULL; 64]; 64]; 2],
     pawn_corr: [[0; CORR_SIZE]; 2],
     np_corr: [[[0; CORR_SIZE]; 2]; 2],
+    minor_corr: [[0; CORR_SIZE]; 2],
+    major_corr: [[0; CORR_SIZE]; 2],
+    cont_corr: [[0; 384]; 2],
     static_eval: [0; MAX_PLY],
     excluded: [Move::NULL; MAX_PLY],
     ply_move: [Move::NULL; MAX_PLY],
@@ -234,6 +240,9 @@ impl EngineState {
             core::ptr::write_bytes(&mut self.counter_moves as *mut _, 0, 1);
             core::ptr::write_bytes(&mut self.pawn_corr as *mut _, 0, 1);
             core::ptr::write_bytes(&mut self.np_corr as *mut _, 0, 1);
+            core::ptr::write_bytes(&mut self.minor_corr as *mut _, 0, 1);
+            core::ptr::write_bytes(&mut self.major_corr as *mut _, 0, 1);
+            core::ptr::write_bytes(&mut self.cont_corr as *mut _, 0, 1);
         }
         self.game_ply = 0;
     }
@@ -292,21 +301,29 @@ impl EngineState {
     }
 
     #[inline(always)]
-    fn corr_at(&self, b: &Board) -> i32 {
+    fn corr_at(&self, b: &Board, ply: usize) -> i32 {
         let us = b.stm as usize;
         let p_idx = (b.pawn_hash as usize) & CORR_MASK;
         let w_idx = (b.non_pawn_hash[WHITE] as usize) & CORR_MASK;
         let b_idx = (b.non_pawn_hash[BLACK] as usize) & CORR_MASK;
-        let sum = unsafe {
+        let mi_idx = (b.minor_hash as usize) & CORR_MASK;
+        let ma_idx = (b.major_hash as usize) & CORR_MASK;
+        let prev1 = if ply >= 1 { self.ply_pt1[ply - 1] as usize } else { 0 };
+        let mut sum = unsafe {
             *self.pawn_corr.get_unchecked(us).get_unchecked(p_idx)
                 + (*self.np_corr.get_unchecked(us).get_unchecked(WHITE).get_unchecked(w_idx) >> 1)
                 + (*self.np_corr.get_unchecked(us).get_unchecked(BLACK).get_unchecked(b_idx) >> 1)
+                + (*self.minor_corr.get_unchecked(us).get_unchecked(mi_idx) >> 1)
+                + (*self.major_corr.get_unchecked(us).get_unchecked(ma_idx) >> 1)
         };
-        (sum / CORR_GRAIN).clamp(-300, 300)
+        if prev1 > 0 {
+            sum += unsafe { *self.cont_corr.get_unchecked(us).get_unchecked(prev1 - 1) } >> 1;
+        }
+        (sum / CORR_GRAIN).clamp(-350, 350)
     }
 
     #[inline(always)]
-    fn update_corr(&mut self, b: &Board, diff: i32, depth: i32) {
+    fn update_corr(&mut self, b: &Board, ply: usize, diff: i32, depth: i32) {
         let us = b.stm as usize;
         let w = (depth + 1).min(16);
         let d = diff.clamp(-512, 512) * w;
@@ -332,6 +349,20 @@ impl EngineState {
                 .get_unchecked_mut(b_idx)
         };
         *be = (*be + d).clamp(-CORR_MAX, CORR_MAX);
+
+        let mi_idx = (b.minor_hash as usize) & CORR_MASK;
+        let mie = unsafe { self.minor_corr.get_unchecked_mut(us).get_unchecked_mut(mi_idx) };
+        *mie = (*mie + d).clamp(-CORR_MAX, CORR_MAX);
+
+        let ma_idx = (b.major_hash as usize) & CORR_MASK;
+        let mae = unsafe { self.major_corr.get_unchecked_mut(us).get_unchecked_mut(ma_idx) };
+        *mae = (*mae + d).clamp(-CORR_MAX, CORR_MAX);
+
+        let prev1 = if ply >= 1 { self.ply_pt1[ply - 1] as usize } else { 0 };
+        if prev1 > 0 {
+            let ce = unsafe { self.cont_corr.get_unchecked_mut(us).get_unchecked_mut(prev1 - 1) };
+            *ce = (*ce + d).clamp(-CORR_MAX, CORR_MAX);
+        }
     }
 
     #[inline(always)]
@@ -403,6 +434,33 @@ impl EngineState {
         }
     }
 
+    #[inline(always)]
+    fn update_cap_histories(
+        &mut self,
+        b: &Board,
+        pc: usize,
+        to: usize,
+        cap_pc: usize,
+        depth: i32,
+        caps: &[MaybeUninit<(u8, u8, u8)>],
+        cap_count: usize,
+    ) {
+        let bonus = (depth * depth * 12).min(1200);
+        let us = b.stm as usize;
+        Self::gravity_update(&mut self.cap_hist[(us * 6 + pc) * 64 + to][cap_pc], bonus);
+        let malus = -bonus;
+        for idx in 0..cap_count {
+            let (cpc, cto, ccap) = unsafe { caps.get_unchecked(idx).assume_init() };
+            if cpc as usize == pc && cto as usize == to && ccap as usize == cap_pc {
+                continue;
+            }
+            Self::gravity_update(
+                &mut self.cap_hist[(us * 6 + cpc as usize) * 64 + cto as usize][ccap as usize],
+                malus,
+            );
+        }
+    }
+
     fn score_moves(
         &self,
         b: &Board,
@@ -423,6 +481,7 @@ impl EngineState {
         };
         let prev1 = if ply >= 1 { self.ply_pt1[ply - 1] as usize } else { 0 };
         let prev2 = if ply >= 2 { self.ply_pt1[ply - 2] as usize } else { 0 };
+        let pawn_threats = b.pawn_attacks_bb(us ^ 1);
 
         for i in 0..list.len {
             let m = list.get(i);
@@ -471,6 +530,16 @@ impl EngineState {
                 }
                 scores.set(i, s);
             }
+
+            if !is_cap && !is_promo && pc != PAWN as usize {
+                let mut s = scores.get(i);
+                if ((pawn_threats >> from) & 1) != 0 && ((pawn_threats >> to) & 1) == 0 {
+                    s += 3500;
+                } else if ((pawn_threats >> to) & 1) != 0 {
+                    s -= 3500;
+                }
+                scores.set(i, s);
+            }
         }
     }
 
@@ -501,7 +570,7 @@ impl EngineState {
             self.seldepth = ply as i32;
         }
         if ply >= MAX_PLY - 1 {
-            return self.eval_raw(b, ply) + self.corr_at(b);
+            return self.eval_raw(b, ply) + self.corr_at(b, ply);
         }
 
         let checked = b.in_check();
@@ -541,7 +610,7 @@ impl EngineState {
             };
             raw_eval = re.clamp(-30000, 30000) as i16;
             has_raw_eval = true;
-            best_score = re + self.corr_at(b);
+            best_score = re + self.corr_at(b, ply);
             if best_score >= beta {
                 return best_score;
             }
@@ -661,7 +730,7 @@ impl EngineState {
         }
 
         if ply >= MAX_PLY - 2 {
-            return self.eval_raw(b, ply) + self.corr_at(b);
+            return self.eval_raw(b, ply) + self.corr_at(b, ply);
         }
 
         let is_root = ply == 0;
@@ -728,6 +797,20 @@ impl EngineState {
                         || (tt_bound == BOUND_LOWER && tt_score >= beta)
                         || (tt_bound == BOUND_UPPER && tt_score <= alpha)
                     {
+                        if tt_bound == BOUND_LOWER
+                            && tt_score >= beta
+                            && tt_move != Move::NULL
+                            && !tt_move.is_capture()
+                            && !tt_move.is_promo()
+                            && b.is_legal_tt_move(tt_move)
+                        {
+                            let us = b.stm as usize;
+                            let bonus = (depth * 10).min(240);
+                            Self::gravity_update(
+                                &mut self.history[us][tt_move.from()][tt_move.to()],
+                                bonus,
+                            );
+                        }
                         return tt_score;
                     }
                 }
@@ -748,7 +831,7 @@ impl EngineState {
             };
             raw_eval = re.clamp(-30000, 30000) as i16;
             has_raw_eval = true;
-            static_eval = re + self.corr_at(b);
+            static_eval = re + self.corr_at(b, ply);
             self.static_eval[ply] = static_eval;
             improving = ply >= 2 && static_eval > self.static_eval[ply - 2];
             eval_score = static_eval;
@@ -879,7 +962,10 @@ impl EngineState {
         let mut moves_searched = 0usize;
         let mut quiets = [MaybeUninit::<Move>::uninit(); 64];
         let mut quiet_count = 0usize;
+        let mut caps = [MaybeUninit::<(u8, u8, u8)>::uninit(); 32];
+        let mut cap_count = 0usize;
         let next_ply = ply + 1;
+        let pawn_threats = b.pawn_attacks_bb((b.stm as usize) ^ 1);
 
         // Stage 0: TT move first (skips gen_legal completely on TT cutoffs!)
         let mut tried_tt = Move::NULL;
@@ -965,6 +1051,12 @@ impl EngineState {
             if is_quiet && quiet_count < 64 {
                 unsafe { quiets.get_unchecked_mut(quiet_count).write(tt_move); }
                 quiet_count += 1;
+            } else if cap_pc < 6 && cap_count < 32 {
+                unsafe {
+                    caps.get_unchecked_mut(cap_count)
+                        .write((pc as u8, to as u8, cap_pc as u8));
+                }
+                cap_count += 1;
             }
 
             best_score = score;
@@ -987,9 +1079,7 @@ impl EngineState {
                         }
                         self.update_quiet_histories(b, tt_move, ply, depth, &quiets, quiet_count);
                     } else if cap_pc < 6 {
-                        let bonus = (depth * depth * 12).min(1200);
-                        let us = b.stm as usize;
-                        Self::gravity_update(&mut self.cap_hist[(us * 6 + pc) * 64 + to][cap_pc], bonus);
+                        self.update_cap_histories(b, pc, to, cap_pc, depth, &caps, cap_count);
                     }
 
                     if excluded_mv == Move::NULL && (!is_root || self.root_excluded_len == 0) {
@@ -1014,7 +1104,7 @@ impl EngineState {
                             && best_score.abs() < MATE_BOUND
                             && static_eval.abs() < MATE_BOUND
                         {
-                            self.update_corr(b, best_score - static_eval, depth);
+                            self.update_corr(b, ply, best_score - static_eval, depth);
                         }
                     }
                     return best_score;
@@ -1095,6 +1185,12 @@ impl EngineState {
             if is_quiet && quiet_count < 64 {
                 unsafe { quiets.get_unchecked_mut(quiet_count).write(mv); }
                 quiet_count += 1;
+            } else if cap_pc < 6 && cap_count < 32 {
+                unsafe {
+                    caps.get_unchecked_mut(cap_count)
+                        .write((pc as u8, to as u8, cap_pc as u8));
+                }
+                cap_count += 1;
             }
 
             let new_depth = depth - 1;
@@ -1129,6 +1225,29 @@ impl EngineState {
                         reduce -= 1;
                     } else {
                         reduce -= m_score / 6000;
+                    }
+                    if pc != PAWN as usize {
+                        if ((pawn_threats >> from) & 1) != 0 && ((pawn_threats >> to) & 1) == 0 {
+                            reduce -= 1;
+                        } else if ((pawn_threats >> to) & 1) != 0 {
+                            reduce += 1;
+                        }
+                    }
+                    reduce = reduce.clamp(0, (new_depth - 1).max(0));
+                } else if !is_quiet && !mv.is_promo() && depth >= 3 && moves_searched > 2 && !checked {
+                    let d = (depth as usize).min(63);
+                    let m_idx = moves_searched.min(63);
+                    let ch = if cap_pc < 6 {
+                        self.cap_hist[(b.stm as usize * 6 + pc) * 64 + to][cap_pc] as i32
+                    } else {
+                        0
+                    };
+                    reduce = (self.lmr[d][m_idx] - 1) + (if m_score < 0 { 1 } else { 0 }) - (ch / 5000);
+                    if IS_PV {
+                        reduce -= 1;
+                    }
+                    if cut_node {
+                        reduce += 1;
                     }
                     reduce = reduce.clamp(0, (new_depth - 1).max(0));
                 }
@@ -1192,12 +1311,7 @@ impl EngineState {
                             }
                             self.update_quiet_histories(b, mv, ply, depth, &quiets, quiet_count);
                         } else if cap_pc < 6 {
-                            let bonus = (depth * depth * 12).min(1200);
-                            let us = b.stm as usize;
-                            Self::gravity_update(
-                                &mut self.cap_hist[(us * 6 + pc) * 64 + to][cap_pc],
-                                bonus,
-                            );
+                            self.update_cap_histories(b, pc, to, cap_pc, depth, &caps, cap_count);
                         }
                         break;
                     }
@@ -1249,7 +1363,7 @@ impl EngineState {
                 && best_score.abs() < MATE_BOUND
                 && static_eval.abs() < MATE_BOUND
             {
-                self.update_corr(b, best_score - static_eval, depth);
+                self.update_corr(b, ply, best_score - static_eval, depth);
             }
         }
 
@@ -1301,6 +1415,11 @@ impl EngineState {
                 self.pawn_corr[c][i] /= 2;
                 self.np_corr[c][0][i] /= 2;
                 self.np_corr[c][1][i] /= 2;
+                self.minor_corr[c][i] /= 2;
+                self.major_corr[c][i] /= 2;
+            }
+            for i in 0..384 {
+                self.cont_corr[c][i] /= 2;
             }
         }
 
@@ -1476,6 +1595,11 @@ impl EngineState {
                 self.pawn_corr[c][i] /= 2;
                 self.np_corr[c][0][i] /= 2;
                 self.np_corr[c][1][i] /= 2;
+                self.minor_corr[c][i] /= 2;
+                self.major_corr[c][i] /= 2;
+            }
+            for i in 0..384 {
+                self.cont_corr[c][i] /= 2;
             }
         }
 

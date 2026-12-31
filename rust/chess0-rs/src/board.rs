@@ -32,6 +32,8 @@ pub struct Undo {
     pub hash: u64,
     pub pawn_hash: u64,
     pub non_pawn_hash: [u64; 2],
+    pub minor_hash: u64,
+    pub major_hash: u64,
     pub castling: u8,
     pub ep_sq: u8,
     pub captured: u8,
@@ -47,6 +49,8 @@ pub struct Board {
     pub hash: u64,
     pub pawn_hash: u64,
     pub non_pawn_hash: [u64; 2],
+    pub minor_hash: u64,
+    pub major_hash: u64,
     pub stm: u8,
     pub castling: u8,
     pub ep_sq: u8,
@@ -79,6 +83,8 @@ impl Board {
             hash: 0,
             pawn_hash: 0,
             non_pawn_hash: [0; 2],
+            minor_hash: 0,
+            major_hash: 0,
             stm: WHITE as u8,
             castling: 0,
             ep_sq: NO_SQ,
@@ -126,6 +132,12 @@ impl Board {
                     } else {
                         b.non_pawn_hash[color] ^= k;
                     }
+                    if pc == KNIGHT || pc == BISHOP || pc == KING {
+                        b.minor_hash ^= k;
+                    }
+                    if pc == ROOK || pc == QUEEN || pc == KING {
+                        b.major_hash ^= k;
+                    }
                     file += 1;
                 }
             }
@@ -170,6 +182,17 @@ impl Board {
     #[inline(always)]
     pub fn occ(&self) -> u64 {
         self.colors[WHITE] | self.colors[BLACK]
+    }
+
+    /// Bitboard of all squares attacked by `color`'s pawns (1-cycle bitboard op).
+    #[inline(always)]
+    pub fn pawn_attacks_bb(&self, color: usize) -> u64 {
+        let pawns = self.pieces[PAWN as usize] & self.colors[color];
+        if color == WHITE {
+            ((pawns & !0x0101_0101_0101_0101u64) << 7) | ((pawns & !0x8080_8080_8080_8080u64) << 9)
+        } else {
+            ((pawns & !0x0101_0101_0101_0101u64) >> 9) | ((pawns & !0x8080_8080_8080_8080u64) >> 7)
+        }
     }
 
     #[inline(always)]
@@ -515,6 +538,8 @@ impl Board {
             hash: self.hash,
             pawn_hash: self.pawn_hash,
             non_pawn_hash: self.non_pawn_hash,
+            minor_hash: self.minor_hash,
+            major_hash: self.major_hash,
             castling: self.castling,
             ep_sq: self.ep_sq,
             captured: NONE,
@@ -546,6 +571,12 @@ impl Board {
                 self.pawn_hash ^= kf ^ kt;
             } else {
                 self.non_pawn_hash[us] ^= kf ^ kt;
+            }
+            if pc == KNIGHT || pc == BISHOP || pc == KING {
+                self.minor_hash ^= kf ^ kt;
+            }
+            if pc == ROOK || pc == QUEEN || pc == KING {
+                self.major_hash ^= kf ^ kt;
             }
             if let Some(d) = delta {
                 d.rem[0] = (us as u8, pc, from as u8);
@@ -596,6 +627,8 @@ impl Board {
                 } else {
                     self.non_pawn_hash[them] ^= k;
                 }
+                if cap == KNIGHT || cap == BISHOP || cap == KING { self.minor_hash ^= k; }
+                if cap == ROOK || cap == QUEEN || cap == KING { self.major_hash ^= k; }
                 undo.captured = cap;
                 rem1 = (them as u8, cap, to as u8);
                 rem_len = 2;
@@ -628,6 +661,10 @@ impl Board {
             } else {
                 self.non_pawn_hash[us] ^= kf ^ kt;
             }
+            if pc == KNIGHT || pc == BISHOP || pc == KING { self.minor_hash ^= kf; }
+            if placed == KNIGHT || placed == BISHOP || placed == KING { self.minor_hash ^= kt; }
+            if pc == ROOK || pc == QUEEN || pc == KING { self.major_hash ^= kf; }
+            if placed == ROOK || placed == QUEEN || placed == KING { self.major_hash ^= kt; }
 
             if flags == FLAG_DOUBLE_PUSH {
                 let ep = if us == WHITE { from + 8 } else { from - 8 };
@@ -646,6 +683,7 @@ impl Board {
                     ^ ZOBRIST.piece[us][ROOK as usize][rt];
                 self.hash ^= rk;
                 self.non_pawn_hash[us] ^= rk;
+                self.major_hash ^= rk;
                 rem1 = (us as u8, ROOK, rf as u8);
                 add1 = (us as u8, ROOK, rt as u8);
                 rem_len = 2;
@@ -663,6 +701,7 @@ impl Board {
                     ^ ZOBRIST.piece[us][ROOK as usize][rt];
                 self.hash ^= rk;
                 self.non_pawn_hash[us] ^= rk;
+                self.major_hash ^= rk;
                 rem1 = (us as u8, ROOK, rf as u8);
                 add1 = (us as u8, ROOK, rt as u8);
                 rem_len = 2;
@@ -708,6 +747,8 @@ impl Board {
         self.hash = u.hash;
         self.pawn_hash = u.pawn_hash;
         self.non_pawn_hash = u.non_pawn_hash;
+        self.minor_hash = u.minor_hash;
+        self.major_hash = u.major_hash;
         self.castling = u.castling;
         self.ep_sq = u.ep_sq;
         self.halfmove = u.halfmove;

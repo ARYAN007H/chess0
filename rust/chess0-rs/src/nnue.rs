@@ -11,7 +11,7 @@ use crate::board::{Board, NnueDelta};
 use crate::types::*;
 use core::cell::UnsafeCell;
 
-pub const MAX_IN: usize = 6144;
+pub const MAX_IN: usize = 24576;
 pub const MAX_H1_LEGACY: usize = 256;
 pub const MAX_H1_V4: usize = 512;
 pub const MAX_H2: usize = 64;
@@ -40,6 +40,8 @@ pub struct NnueNet {
     pub loaded: bool,
     pub is_v4: bool,
     pub half_k: bool,
+    pub king_buckets: usize,
+    pub gen: u32,
     pub screlu: bool,
     pub input: usize,
     pub h1: usize,
@@ -61,6 +63,8 @@ static NET: SyncCell<NnueNet> = SyncCell::new(NnueNet {
     loaded: false,
     is_v4: false,
     half_k: false,
+    king_buckets: 0,
+    gen: 0,
     screlu: false,
     input: 0,
     h1: 0,
@@ -120,7 +124,7 @@ pub fn load_nnue_bytes(bytes: &[u8]) -> i32 {
         let qb = read_i16_le(bytes, 22) as i32;
         let scale = read_i16_le(bytes, 24) as i32;
 
-        if (inp != 768 && inp != 6144)
+        if (inp != 768 && inp != 6144 && inp != 12288 && inp != 24576)
             || h1 == 0
             || h1 > MAX_H1_V4
             || (h1 & 15) != 0
@@ -143,7 +147,8 @@ pub fn load_nnue_bytes(bytes: &[u8]) -> i32 {
             let net = &mut *NET.get();
             net.loaded = false;
             net.is_v4 = true;
-            net.half_k = inp == 6144;
+            net.half_k = inp > 768;
+            net.king_buckets = inp / 768;
             net.screlu = true;
             net.input = inp;
             net.h1 = h1;
@@ -169,6 +174,7 @@ pub fn load_nnue_bytes(bytes: &[u8]) -> i32 {
                 net.b2_v4[i] = read_i32_le(bytes, off);
                 off += 4;
             }
+            net.gen = net.gen.wrapping_add(1).max(1);
             net.loaded = true;
         }
         return 0;
@@ -201,6 +207,7 @@ pub fn load_nnue_bytes(bytes: &[u8]) -> i32 {
         net.loaded = false;
         net.is_v4 = false;
         net.half_k = half_k;
+        net.king_buckets = if half_k { 8 } else { 1 };
         net.screlu = screlu;
         net.input = inp;
         net.h1 = h1;
@@ -230,27 +237,34 @@ pub fn load_nnue_bytes(bytes: &[u8]) -> i32 {
             net.w3.0[i] = bytes[off] as i8;
             off += 1;
         }
+        net.gen = net.gen.wrapping_add(1).max(1);
         net.loaded = true;
     }
     0
 }
 
 #[inline(always)]
-fn halfk_bucket_mirror(king_sq: usize, persp_white: bool) -> (usize, bool) {
+fn halfk_bucket_mirror(king_sq: usize, persp_white: bool, king_buckets: usize) -> (usize, bool) {
     let mut king = if persp_white { king_sq } else { king_sq ^ 56 };
     let mirror = (king & 7) >= 4;
     if mirror {
         king ^= 7;
     }
-    let bucket = (if (king >> 3) >= 4 { 4 } else { 0 }) + (king & 7);
+    let file = king & 7;
+    let rank = king >> 3;
+    let bucket = match king_buckets {
+        32 => rank * 4 + file,
+        16 => (rank >> 1) * 4 + file,
+        _ => (if rank >= 4 { 4 } else { 0 }) + file,
+    };
     (bucket, mirror)
 }
 
 #[inline(always)]
-fn halfk_feat(color: usize, pc: usize, sq: usize, persp_white: bool, king_sq: usize) -> usize {
+fn halfk_feat(color: usize, pc: usize, sq: usize, persp_white: bool, king_sq: usize, king_buckets: usize) -> usize {
     let own = (color == WHITE) == persp_white;
     let mut oriented = if persp_white { sq } else { sq ^ 56 };
-    let (bucket, mirror) = halfk_bucket_mirror(king_sq, persp_white);
+    let (bucket, mirror) = halfk_bucket_mirror(king_sq, persp_white, king_buckets);
     if mirror {
         oriented ^= 7;
     }
@@ -272,7 +286,7 @@ fn feat_for_persp(
         (if own { pc } else { pc + 6 }) * 64 + oriented
     } else {
         let ksq = b.king_sq(if persp_white { WHITE } else { BLACK });
-        halfk_feat(color, pc, sq, persp_white, ksq)
+        halfk_feat(color, pc, sq, persp_white, ksq, net.king_buckets)
     }
 }
 
@@ -311,14 +325,33 @@ impl AccEntry {
     }
 }
 
+#[derive(Copy, Clone)]
+#[repr(align(32))]
+pub struct FinnyEntry {
+    pub acc: [i16; MAX_H1_V4],
+    pub pieces: [u64; 6],
+    pub colors: [u64; 2],
+    pub valid: bool,
+}
+
+impl FinnyEntry {
+    pub const fn zeroed() -> Self {
+        Self { acc: [0; MAX_H1_V4], pieces: [0; 6], colors: [0; 2], valid: false }
+    }
+}
+
 pub struct AccStack {
     pub entries: [AccEntry; MAX_ACC_PLY],
+    pub finny: [[FinnyEntry; 64]; 2],
+    pub finny_gen: u32,
 }
 
 impl AccStack {
     pub const fn zeroed() -> Self {
         Self {
             entries: [AccEntry::zeroed(); MAX_ACC_PLY],
+            finny: [[FinnyEntry::zeroed(); 64]; 2],
+            finny_gen: 0,
         }
     }
 
@@ -345,21 +378,57 @@ impl AccStack {
         let h1 = net.h1;
         let base = persp * MAX_H1_V4;
         let persp_white = persp == 0;
-        let e = &mut self.entries[ply];
-
-        e.v[base..base + h1].copy_from_slice(&net.b1.0[0..h1]);
         let w1 = &net.w1.0;
 
-        for color in 0..2usize {
-            let mut bb = b.colors[color];
-            while bb != 0 {
-                let sq = pop_lsb(&mut bb);
-                let pc = b.mailbox[sq] as usize;
-                let f = feat_for_persp(net, b, color, pc, sq, persp_white);
-                add_row_i16(&mut e.v[base..base + h1], &w1[f * h1..f * h1 + h1]);
+        if self.finny_gen != net.gen {
+            for side in 0..2 {
+                for slot in 0..64 { self.finny[side][slot].valid = false; }
             }
+            self.finny_gen = net.gen;
         }
-        e.computed_pair[persp] = true;
+
+        let slot = if net.half_k {
+            let ksq = b.king_sq(if persp_white { WHITE } else { BLACK });
+            let (bkt, mir) = halfk_bucket_mirror(ksq, persp_white, net.king_buckets);
+            (bkt << 1) | (mir as usize)
+        } else { 0usize };
+        let fe = &mut self.finny[persp][slot];
+        if !fe.valid {
+            fe.acc[..h1].copy_from_slice(&net.b1.0[..h1]);
+            for color in 0..2usize {
+                let mut bb = b.colors[color];
+                while bb != 0 {
+                    let sq = pop_lsb(&mut bb);
+                    let pc = b.mailbox[sq] as usize;
+                    let f = feat_for_persp(net, b, color, pc, sq, persp_white);
+                    add_row_i16(&mut fe.acc[..h1], &w1[f * h1..f * h1 + h1]);
+                }
+            }
+            fe.pieces = b.pieces;
+            fe.colors = b.colors;
+            fe.valid = true;
+        } else {
+            for color in 0..2usize {
+                for pc in 0..6usize {
+                    let mut rem = fe.pieces[pc] & fe.colors[color] & !(b.pieces[pc] & b.colors[color]);
+                    let mut add = (b.pieces[pc] & b.colors[color]) & !(fe.pieces[pc] & fe.colors[color]);
+                    while rem != 0 {
+                        let sq = pop_lsb(&mut rem);
+                        let f = feat_for_persp(net, b, color, pc, sq, persp_white);
+                        sub_row_i16(&mut fe.acc[..h1], &w1[f * h1..f * h1 + h1]);
+                    }
+                    while add != 0 {
+                        let sq = pop_lsb(&mut add);
+                        let f = feat_for_persp(net, b, color, pc, sq, persp_white);
+                        add_row_i16(&mut fe.acc[..h1], &w1[f * h1..f * h1 + h1]);
+                    }
+                }
+            }
+            fe.pieces = b.pieces;
+            fe.colors = b.colors;
+        }
+        self.entries[ply].v[base..base + h1].copy_from_slice(&fe.acc[..h1]);
+        self.entries[ply].computed_pair[persp] = true;
     }
 
     #[inline(always)]
@@ -378,8 +447,8 @@ impl AccStack {
                 if (d.king_moved & king_bit) != 0 {
                     let from_sq = d.rem[0].2 as usize;
                     let to_sq = d.add[0].2 as usize;
-                    if halfk_bucket_mirror(from_sq, persp_white)
-                        != halfk_bucket_mirror(to_sq, persp_white)
+                    if halfk_bucket_mirror(from_sq, persp_white, net.king_buckets)
+                        != halfk_bucket_mirror(to_sq, persp_white, net.king_buckets)
                     {
                         self.refresh_v4_persp(ply, b, persp);
                         return;
@@ -616,15 +685,46 @@ pub fn eval_nnue_white_pov(b: &Board) -> i32 {
     if !nnue_loaded() {
         return 0;
     }
-    let mut stack = AccStack::zeroed();
     let net = unsafe { &*NET.get() };
-    if net.is_v4 {
-        stack.refresh_v4_persp(0, b, 0);
-        stack.refresh_v4_persp(0, b, 1);
+    let cp_stm = if net.is_v4 {
+        let mut us = [0i16; MAX_H1_V4];
+        let mut them = [0i16; MAX_H1_V4];
+        let h1 = net.h1;
+        us[..h1].copy_from_slice(&net.b1.0[..h1]);
+        them[..h1].copy_from_slice(&net.b1.0[..h1]);
+        for color in 0..2usize {
+            let mut bb = b.colors[color];
+            while bb != 0 {
+                let sq = pop_lsb(&mut bb);
+                let pc = b.mailbox[sq] as usize;
+                let fu = feat_for_persp(net, b, color, pc, sq, b.stm as usize == WHITE);
+                let ft = feat_for_persp(net, b, color, pc, sq, b.stm as usize != WHITE);
+                add_row_i16(&mut us[..h1], &net.w1.0[fu * h1..fu * h1 + h1]);
+                add_row_i16(&mut them[..h1], &net.w1.0[ft * h1..ft * h1 + h1]);
+            }
+        }
+        let bucket = (b.occ().count_ones() as usize).saturating_sub(2).checked_div(4).unwrap_or(0).min(net.h2 - 1);
+        eval_v4_bucket(net, &us[..h1], &them[..h1], bucket)
     } else {
-        stack.refresh_pair(0, b, b.stm as usize);
-    }
-    let cp_stm = stack.eval_stm(0, b);
+        let mut v0 = [0i16; MAX_H1_LEGACY];
+        let mut v1 = [0i16; MAX_H1_LEGACY];
+        let h1 = net.h1;
+        let pair = b.stm as usize;
+        v0[..h1].copy_from_slice(&net.b1.0[..h1]);
+        v1[..h1].copy_from_slice(&net.b1.0[h1..2 * h1]);
+        for color in 0..2usize {
+            let mut bb = b.colors[color];
+            while bb != 0 {
+                let sq = pop_lsb(&mut bb);
+                let pc = b.mailbox[sq] as usize;
+                let (fw, fb) = feature_pair(net, b, color, pc, sq);
+                let (i0, i1) = if pair == 0 { (fw, net.input + fb) } else { (fb, net.input + fw) };
+                add_row_i16(&mut v0[..h1], &net.w1.0[i0 * h1..i0 * h1 + h1]);
+                add_row_i16(&mut v1[..h1], &net.w1.0[i1 * h1..i1 * h1 + h1]);
+            }
+        }
+        eval_l23_nnz(net, &v0[..h1], &v1[..h1])
+    };
     if b.stm as usize == WHITE { cp_stm } else { -cp_stm }
 }
 

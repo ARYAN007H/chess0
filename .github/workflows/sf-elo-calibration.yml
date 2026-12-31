@@ -1,4 +1,4 @@
-name: Stockfish UCI_Elo Calibration Gauntlet (Chess0-Rust M2.2)
+name: Stockfish UCI_Elo Calibration Gauntlet (2600, 2800, 3000, 3190)
 
 on:
   push:
@@ -69,7 +69,7 @@ jobs:
           gh repo clone official-stockfish/books /tmp/books -- --depth 1
           unzip -o /tmp/books/8moves_v3.pgn.zip -d /tmp/book
 
-      - name: Run 4-Level Stockfish UCI_Elo Gauntlet (1800, 2000, 2200, 2400)
+      - name: Run 4-Level Stockfish UCI_Elo Gauntlet (2600, 2800, 3000, 3190)
         run: |
           TC="${{ inputs.tc || '5+0.05' }}"
           ROUNDS="${{ inputs.rounds_per_level || '20' }}"
@@ -83,7 +83,7 @@ jobs:
           EOF
           chmod +x /tmp/run-chess0.sh
 
-          for ELO in 1800 2000 2200 2400; do
+          for ELO in 2600 2800 3000 3190; do
             echo ""
             echo "============================================================"
             echo "  GAUNTLET: Chess0-Rust vs Stockfish UCI_Elo=${ELO} (${ROUNDS} paired rounds = $((ROUNDS * 2)) games, tc=${TC})"

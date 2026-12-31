@@ -1,0 +1,19 @@
+[package]
+name = "chess0-binpack-feeder"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[lib]
+name = "chess0_feeder"
+crate-type = ["cdylib"]
+
+[dependencies]
+sfbinpack = "0.6.5"
+zstd = "0.13"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

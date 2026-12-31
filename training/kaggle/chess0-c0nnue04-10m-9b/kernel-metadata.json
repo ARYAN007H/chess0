@@ -1,0 +1,16 @@
+{
+  "id": "imhumon/chess0-c0nnue04-10m-9b",
+  "title": "chess0-c0nnue04-10m-9b",
+  "code_file": "train_10m_9b.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "keywords": [],
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}

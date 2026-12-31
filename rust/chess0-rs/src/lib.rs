@@ -59,7 +59,7 @@ impl<T> SyncCell<T> {
     }
 }
 
-pub const MAX_NNUE_FILE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_NNUE_FILE_BYTES: usize = 26 * 1024 * 1024;
 static NNUE_UPLOAD_BUF: SyncCell<[u8; MAX_NNUE_FILE_BYTES]> =
     SyncCell::new([0u8; MAX_NNUE_FILE_BYTES]);
 static IO_BUF: SyncCell<[u8; 4096]> = SyncCell::new([0u8; 4096]);
@@ -72,6 +72,8 @@ static WORKER_BOARD: SyncCell<Board> = SyncCell::new(Board {
     hash: 0,
     pawn_hash: 0,
     non_pawn_hash: [0; 2],
+    minor_hash: 0,
+    major_hash: 0,
     stm: 0,
     castling: 0,
     ep_sq: 0,

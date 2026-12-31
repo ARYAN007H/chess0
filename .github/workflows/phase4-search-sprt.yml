@@ -1,0 +1,99 @@
+name: Phase 4 — Search Upgrades SPRT (feat/phase3-c0nnue04 vs main)
+
+on:
+  push:
+    branches:
+      - 'feat/phase3-c0nnue04'
+  workflow_dispatch:
+    inputs:
+      tc:
+        description: 'Time control'
+        default: '5+0.05'
+      max_rounds:
+        description: 'Max paired rounds (2 games per round)'
+        default: '150'
+
+permissions:
+  contents: read
+
+jobs:
+  sprt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build New (HEAD) & Base (origin/main) Native AVX2 Binaries
+        run: |
+          mkdir -p /tmp/sprt-bins
+          (
+            cd rust/chess0-rs
+            RUSTFLAGS="-C target-cpu=native" cargo build --release --bin chess0-cli
+            cp target/release/chess0-cli /tmp/sprt-bins/chess0-new
+          )
+          git worktree add /tmp/base-wt origin/main
+          (
+            cd /tmp/base-wt/rust/chess0-rs
+            RUSTFLAGS="-C target-cpu=native" cargo build --release --bin chess0-cli
+            cp target/release/chess0-cli /tmp/sprt-bins/chess0-base
+          )
+
+      - name: Cache fastchess
+        id: cache-fastchess
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/bin/fastchess
+          key: fastchess-linux-v1
+
+      - name: Build fastchess (if not cached)
+        if: steps.cache-fastchess.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p ~/.local/bin
+          gh repo clone Disservin/fastchess /tmp/fastchess -- --depth 1
+          make -C /tmp/fastchess -j$(nproc)
+          cp /tmp/fastchess/fastchess ~/.local/bin/fastchess
+          chmod +x ~/.local/bin/fastchess
+
+      - name: Checkout Stockfish 8moves_v3 opening book
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/book
+          gh repo clone official-stockfish/books /tmp/books -- --depth 1
+          unzip -o /tmp/books/8moves_v3.pgn.zip -d /tmp/book
+
+      - name: Run SPRT [0, 15] on Identical public/nnue-v1.bin
+        run: |
+          TC="${{ inputs.tc || '5+0.05' }}"
+          ROUNDS="${{ inputs.max_rounds || '150' }}"
+
+          cat > /tmp/run-new.sh <<EOF
+          #!/usr/bin/env bash
+          cd "$PWD"
+          exec /tmp/sprt-bins/chess0-new --nnue public/nnue-v1.bin
+          EOF
+          cat > /tmp/run-base.sh <<EOF
+          #!/usr/bin/env bash
+          cd "$PWD"
+          exec /tmp/sprt-bins/chess0-base --nnue public/nnue-v1.bin
+          EOF
+          chmod +x /tmp/run-new.sh /tmp/run-base.sh
+
+          ~/.local/bin/fastchess \
+            -engine cmd=/tmp/run-new.sh name=Chess0-Phase4 \
+            -engine cmd=/tmp/run-base.sh name=Chess0-Main \
+            -each tc="$TC" timemargin=200 \
+            -openings file=/tmp/book/8moves_v3.pgn format=pgn order=random \
+            -rounds "$ROUNDS" -repeat \
+            -concurrency 2 \
+            -recover \
+            -sprt elo0=0 elo1=15 alpha=0.05 beta=0.05 \
+            -draw movenumber=40 movecount=8 score=10 \
+            -resign movecount=4 score=700 \
+            -ratinginterval 20
