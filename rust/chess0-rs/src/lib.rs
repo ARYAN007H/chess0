@@ -52,7 +52,7 @@ pub extern "C" fn wasm_init() {
 
 #[no_mangle]
 pub extern "C" fn wasm_nnue_buf_ptr() -> *mut u8 {
-    unsafe { (*NNUE_UPLOAD_BUF.get()).as_mut_ptr() }
+    NNUE_UPLOAD_BUF.get() as *mut u8
 }
 
 #[no_mangle]
@@ -60,7 +60,7 @@ pub extern "C" fn wasm_load_nnue(len: usize) -> i32 {
     if len == 0 || len > MAX_NNUE_FILE_BYTES {
         return -10;
     }
-    let slice = unsafe { &(*NNUE_UPLOAD_BUF.get())[..len] };
+    let slice = unsafe { core::slice::from_raw_parts(NNUE_UPLOAD_BUF.get() as *const u8, len) };
     load_nnue_bytes(slice)
 }
 
