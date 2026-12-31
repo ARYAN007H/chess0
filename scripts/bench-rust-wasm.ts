@@ -1,8 +1,7 @@
 import { readFileSync } from 'node:fs';
-import { newStartPosition, parseFen } from '../src/engine/position';
-import { genMoves, moveIsLegal } from '../src/engine/movegen';
-import { makeMove, unmakeMove } from '../src/engine/position';
+import { makeMove, newStartPosition, parseFen, unmakeMove } from '../src/engine/position';
 import type { Position } from '../src/engine/position';
+import { genMoves, inCheckOf, moveIsLegal } from '../src/engine/movegen';
 
 interface WasmExports {
   wasm_init: () => void;
@@ -16,11 +15,12 @@ function tsPerft(pos: Position, depth: number): number {
   if (depth === 0) return 1;
   const moves = tsBufs[depth];
   const n = genMoves(pos, moves);
+  const checked = inCheckOf(pos, pos.stm);
   let nodes = 0;
   for (let i = 0; i < n; i++) {
     const m = moves[i];
     makeMove(pos, m);
-    if (moveIsLegal(pos, m, false)) {
+    if (moveIsLegal(pos, m, checked)) {
       nodes += depth === 1 ? 1 : tsPerft(pos, depth - 1);
     }
     unmakeMove(pos, m);
@@ -68,23 +68,25 @@ async function main() {
     await benchWasm(label, path);
   }
 
-  console.log('\n=== TypeScript 0x88 Baseline (startpos-d5 & kiwipete-d4) ===');
+  console.log('\n=== TypeScript 0x88 Baseline (non-bulk make/unmake per leaf) ===');
+  const startpos = newStartPosition();
+  const kiwipete = newStartPosition();
+  parseFen(kiwipete, 'r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1');
+
   for (const [name, pos, depth, expected] of [
-    ['ts-startpos-d5', newStartPosition(), 5, 4_865_609],
-    [
-      'ts-kiwipete-d4',
-      parseFen('r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1'),
-      4,
-      4_085_603,
-    ],
+    ['ts-startpos-d5', startpos, 5, 4_865_609],
+    ['ts-kiwipete-d4', kiwipete, 4, 4_085_603],
   ] as const) {
     const t0 = performance.now();
     const nodes = tsPerft(pos, depth);
     const dt = (performance.now() - t0) / 1000;
+    if (nodes !== expected) {
+      throw new Error(`${name} mismatch: ${nodes} != ${expected}`);
+    }
     const mnps = nodes / dt / 1e6;
     const ns = (dt * 1e9) / nodes;
     console.log(
-      `${name.padEnd(18)} expected=${expected} got=${nodes}  time=${dt.toFixed(3).padStart(7)}s  ${mnps.toFixed(2).padStart(7)} M/s  ${ns.toFixed(2).padStart(6)} ns/node`,
+      `${name.padEnd(18)} nodes=${String(nodes).padStart(12)}  time=${dt.toFixed(3).padStart(7)}s  ${mnps.toFixed(2).padStart(7)} M/s  ${ns.toFixed(2).padStart(6)} ns/node`,
     );
   }
 }
