@@ -61,3 +61,10 @@ jobs:
             --nnue2 data/candidates/nnue-v15-64w-280m-14ep.bin \
             --pairs "${{ inputs.pairs || '20' }}" \
             --movetime "${{ inputs.movetime || '250' }}"
+
+      - name: Champion vs 128-wide 280M
+        run: |
+          bunx tsx scripts/match.ts --a v3nnue --b v3nnue2 \
+            --nnue2 data/candidates/nnue-v30-128w-280m-6ep.bin \
+            --pairs "${{ inputs.pairs || '20' }}" \
+            --movetime "${{ inputs.movetime || '250' }}"
