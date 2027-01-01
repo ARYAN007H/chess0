@@ -1,0 +1,176 @@
+name: C0NNUE04 Strength Gauntlet (vs nnue-v1 & Stockfish)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'GitHub Release tag containing candidate NNUE .bin'
+        default: 'nnue-v4-10m-rc1'
+      asset_name:
+        description: 'Release asset filename'
+        default: 'nnue-v4-halfk32-416-10m.bin'
+      tc:
+        description: 'Time control'
+        default: '5+0.05'
+      h2h_rounds:
+        description: 'Paired rounds vs public/nnue-v1.bin (2 games/round)'
+        default: '30'
+      sf_rounds:
+        description: 'Paired rounds per Stockfish level (2 games/round)'
+        default: '20'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nnue-v4-gauntlet
+  cancel-in-progress: true
+
+jobs:
+  gauntlet:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Stockfish
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq stockfish
+          echo "=== Stockfish Version & UCI_Elo Range ==="
+          printf "uci\nquit\n" | stockfish | grep -E "id name|UCI_Elo|UCI_LimitStrength"
+
+      - name: Download Candidate NNUE Release Asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.release_tag || 'nnue-v4-10m-rc1' }}"
+          ASSET="${{ inputs.asset_name || 'nnue-v4-halfk32-416-10m.bin' }}"
+          mkdir -p /tmp/net
+          gh release download "$TAG" -p "$ASSET" -D /tmp/net --clobber
+          ls -lh "/tmp/net/$ASSET"
+          sha256sum "/tmp/net/$ASSET"
+
+      - name: Build Native AVX2 Chess0-Rust & Verify Parity + Speed
+        working-directory: rust/chess0-rs
+        run: |
+          ASSET="${{ inputs.asset_name || 'nnue-v4-halfk32-416-10m.bin' }}"
+          lscpu | grep -E "Model name|CPU\(s\)|MHz" || true
+          mkdir -p /tmp/g-bins
+          RUSTFLAGS="-C target-cpu=native" cargo build --release --bin chess0-cli
+          cp target/release/chess0-cli /tmp/g-bins/chess0-rs
+
+          echo "=== Lazy + 24-ply Finny Parity Check on Trained Candidate ==="
+          /tmp/g-bins/chess0-rs nnue-parity "/tmp/net/$ASSET" | tee /tmp/parity.txt
+          grep -q "LAZY_PARITY_OK" /tmp/parity.txt
+
+          echo "=== Native Bench d=12: Baseline public/nnue-v1.bin (102.6K) ==="
+          /tmp/g-bins/chess0-rs bench 12 --nnue ../../public/nnue-v1.bin
+          echo "=== Native Bench d=12: Candidate $ASSET ==="
+          /tmp/g-bins/chess0-rs bench 12 --nnue "/tmp/net/$ASSET"
+
+      - name: Cache fastchess
+        id: cache-fastchess
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/bin/fastchess
+          key: fastchess-linux-x86-64-v2
+
+      - name: Build fastchess (if not cached)
+        if: steps.cache-fastchess.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p ~/.local/bin
+          gh repo clone Disservin/fastchess /tmp/fastchess -- --depth 1
+          make -C /tmp/fastchess build=release -j$(nproc)
+          cp /tmp/fastchess/fastchess ~/.local/bin/fastchess
+          chmod +x ~/.local/bin/fastchess
+
+      - name: Checkout Stockfish 8moves_v3 Opening Book
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/book
+          gh repo clone official-stockfish/books /tmp/books -- --depth 1
+          unzip -o /tmp/books/8moves_v3.pgn.zip -d /tmp/book
+
+      - name: Head-to-Head vs Baseline (public/nnue-v1.bin) & Stockfish Gauntlet
+        run: |
+          ASSET="${{ inputs.asset_name || 'nnue-v4-halfk32-416-10m.bin' }}"
+          TC="${{ inputs.tc || '5+0.05' }}"
+          H2H_ROUNDS="${{ inputs.h2h_rounds || '30' }}"
+          SF_ROUNDS="${{ inputs.sf_rounds || '20' }}"
+          SF_BIN="$(which stockfish)"
+
+          cat > /tmp/run-cand.sh <<EOF
+          #!/usr/bin/env bash
+          exec /tmp/g-bins/chess0-rs --nnue "/tmp/net/$ASSET"
+          EOF
+          cat > /tmp/run-base.sh <<EOF
+          #!/usr/bin/env bash
+          cd "$PWD"
+          exec /tmp/g-bins/chess0-rs --nnue public/nnue-v1.bin
+          EOF
+          chmod +x /tmp/run-cand.sh /tmp/run-base.sh
+
+          echo ""
+          echo "============================================================"
+          echo "  1. HEAD-TO-HEAD: Chess0-10M vs Chess0-v1 (3035 baseline)"
+          echo "     ${H2H_ROUNDS} paired rounds ($((H2H_ROUNDS * 2)) games) @ tc=${TC}"
+          echo "============================================================"
+          ~/.local/bin/fastchess \
+            -engine cmd=/tmp/run-cand.sh name=Chess0-10M \
+            -engine cmd=/tmp/run-base.sh name=Chess0-v1 \
+            -each tc="$TC" timemargin=200 \
+            -openings file=/tmp/book/8moves_v3.pgn format=pgn order=random \
+            -rounds "$H2H_ROUNDS" -repeat \
+            -concurrency 2 \
+            -recover \
+            -draw movenumber=40 movecount=8 score=10 \
+            -resign movecount=4 score=700 \
+            -ratinginterval 20
+
+          for ELO in 3000 3190; do
+            echo ""
+            echo "============================================================"
+            echo "  2. CALIBRATION: Chess0-10M vs Stockfish UCI_Elo=${ELO}"
+            echo "     ${SF_ROUNDS} paired rounds ($((SF_ROUNDS * 2)) games) @ tc=${TC}"
+            echo "============================================================"
+            ~/.local/bin/fastchess \
+              -engine cmd=/tmp/run-cand.sh name=Chess0-10M \
+              -engine cmd="$SF_BIN" name="SF-${ELO}" \
+                option.UCI_LimitStrength=true \
+                option.UCI_Elo="${ELO}" \
+                option.Hash=32 \
+                option.Threads=1 \
+              -each tc="$TC" timemargin=200 \
+              -openings file=/tmp/book/8moves_v3.pgn format=pgn order=random \
+              -rounds "$SF_ROUNDS" -repeat \
+              -concurrency 2 \
+              -recover \
+              -draw movenumber=40 movecount=8 score=10 \
+              -resign movecount=4 score=700 \
+              -ratinginterval 20
+          done
+
+          echo ""
+          echo "============================================================"
+          echo "  3. CEILING TEST: Chess0-10M vs Stockfish Full (1t, 32MB)"
+          echo "     10 paired rounds (20 games) @ tc=${TC}"
+          echo "============================================================"
+          ~/.local/bin/fastchess \
+            -engine cmd=/tmp/run-cand.sh name=Chess0-10M \
+            -engine cmd="$SF_BIN" name="SF-Full" \
+              option.Hash=32 \
+              option.Threads=1 \
+            -each tc="$TC" timemargin=200 \
+            -openings file=/tmp/book/8moves_v3.pgn format=pgn order=random \
+            -rounds 10 -repeat \
+            -concurrency 2 \
+            -recover \
+            -draw movenumber=40 movecount=8 score=10 \
+            -resign movecount=4 score=700 \
+            -ratinginterval 10
