@@ -58,19 +58,27 @@ export class EngineClient {
   private readyResolve!: () => void;
   readonly nnuePromise: Promise<boolean>;
   private nnueResolve!: (active: boolean) => void;
+  readonly isSharedSmp: Promise<boolean>;
+  private sharedSmpResolve!: (v: boolean) => void;
+  private onNnue10mReady?: () => void;
+  private threadId = 0;
 
-  constructor(threadId = 0, stopBuffer?: SharedArrayBuffer | null) {
+  constructor(threadId = 0, stopBuffer?: SharedArrayBuffer | null, sharedMemory?: WebAssembly.Memory | null, deferInit = false, onNnue10mReady?: () => void) {
+    this.threadId = threadId;
+    this.onNnue10mReady = onNnue10mReady;
     this.worker = new Worker(new URL('./engine/worker.ts', import.meta.url), { type: 'module' });
-    if (stopBuffer) {
-      this.worker.postMessage({ type: 'setStopBuffer', buffer: stopBuffer });
+    if (!deferInit) {
+      this.worker.postMessage({ type: 'init', threadId, buffer: stopBuffer ?? undefined, sharedMemory: sharedMemory ?? undefined });
     }
-    this.worker.postMessage({ type: 'setThread', threadId });
 
     this.readyPromise = new Promise((resolve) => {
       this.readyResolve = resolve;
     });
     this.nnuePromise = new Promise((resolve) => {
       this.nnueResolve = resolve;
+    });
+    this.isSharedSmp = new Promise((resolve) => {
+      this.sharedSmpResolve = resolve;
     });
 
     this.worker.onmessage = (e: MessageEvent) => {
@@ -83,12 +91,18 @@ export class EngineClient {
           const active = Boolean(msg.active);
           const backend: EngineBackend = (msg.backend as EngineBackend | undefined) ?? 'typescript';
           this.nnueResolve(active);
-          const hooks = window as unknown as { __chess0Nnue?: boolean; __chess0Backend?: EngineBackend };
-          hooks.__chess0Nnue = active;
-          hooks.__chess0Backend = backend;
-          window.dispatchEvent(new CustomEvent('chess0:backend', { detail: { active, backend } }));
+          this.sharedSmpResolve(Boolean(msg.sharedSmp));
+          if (this.threadId === 0) {
+            const hooks = window as unknown as { __chess0Nnue?: boolean; __chess0Backend?: EngineBackend };
+            hooks.__chess0Nnue = active;
+            hooks.__chess0Backend = backend;
+            window.dispatchEvent(new CustomEvent('chess0:backend', { detail: { active, backend } }));
+          }
           break;
         }
+        case 'nnue10mReady':
+          this.onNnue10mReady?.();
+          break;
         case 'moved':
           break;
         case 'error': {
@@ -124,6 +138,19 @@ export class EngineClient {
       console.error('[chess0 worker]', message);
       this.rejectAll(new Error(message));
     };
+  }
+
+  startInit(threadId: number, stopBuffer?: SharedArrayBuffer | null, sharedMemory?: WebAssembly.Memory | null): void {
+    this.worker.postMessage({
+      type: 'init',
+      threadId,
+      buffer: stopBuffer ?? undefined,
+      sharedMemory: sharedMemory ?? undefined,
+    });
+  }
+
+  apply10mNnue(): void {
+    this.worker.postMessage({ type: 'apply10mNnue' });
   }
 
   private rejectAll(err: Error): void {

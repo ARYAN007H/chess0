@@ -146,7 +146,9 @@ pub struct TtBucket {
     pub slots: [TtSlot; 4],
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
+pub const TT_BUCKET_BITS: usize = 20;
+#[cfg(all(target_arch = "wasm32", not(feature = "wasm-smp")))]
 pub const TT_BUCKET_BITS: usize = 19;
 #[cfg(target_arch = "wasm32")]
 pub const TT_BUCKETS: usize = 1 << TT_BUCKET_BITS;
