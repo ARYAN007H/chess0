@@ -73,18 +73,28 @@ jobs:
           mkdir -p /tmp/gauntlet /tmp/book /tmp/anchors
           cd /tmp/gauntlet
 
+          extract_zip() {
+            local src="$1"
+            local dst="$2"
+            mkdir -p "$dst"
+            if command -v 7z >/dev/null 2>&1; then
+              7z x -y "-o$(cygpath -w "$dst")" "$(cygpath -w "$src")" >/dev/null
+            else
+              powershell.exe -NoProfile -Command "Expand-Archive -Force -LiteralPath '$(cygpath -w "$src")' -DestinationPath '$(cygpath -w "$dst")'"
+            fi
+          }
+
           gh release download -R Disservin/fastchess -p "fastchess-windows-x86-64.zip" --clobber
-          unzip -o fastchess-windows-x86-64.zip
-          FAST="$(find . -iname 'fastchess*.exe' | head -n 1)"
+          extract_zip fastchess-windows-x86-64.zip /tmp/gauntlet/fc
+          FAST="$(find /tmp/gauntlet/fc -iname 'fastchess*.exe' | head -n 1)"
           test -n "$FAST"
           cp "$FAST" /tmp/gauntlet/fastchess.exe
 
           gh repo clone official-stockfish/books /tmp/books -- --depth 1
-          unzip -o /tmp/books/8moves_v3.pgn.zip -d /tmp/book
+          extract_zip /tmp/books/8moves_v3.pgn.zip /tmp/book
 
           gh release download v2.0 -R TerjeKir/weiss -p "Weiss-2.0-windows-collection.zip" -D /tmp/anchors --clobber
-          mkdir -p /tmp/anchors/weiss
-          unzip -o /tmp/anchors/Weiss-2.0-windows-collection.zip -d /tmp/anchors/weiss
+          extract_zip /tmp/anchors/Weiss-2.0-windows-collection.zip /tmp/anchors/weiss
           WEISS="$(find /tmp/anchors/weiss -iname '*avx2*.exe' | head -n 1)"
           if [[ -z "$WEISS" ]]; then
             WEISS="$(find /tmp/anchors/weiss -iname '*popcnt*.exe' | head -n 1)"
@@ -99,8 +109,7 @@ jobs:
           cp /tmp/anchors/stormphrax-8.0.0-avx2-bmi2.exe /tmp/anchors/stormphrax.exe
 
           gh release download sf_19 -R official-stockfish/Stockfish -p "stockfish-windows-x86-64-universal.zip" -D /tmp/anchors --clobber
-          mkdir -p /tmp/anchors/sf
-          unzip -o /tmp/anchors/stockfish-windows-x86-64-universal.zip -d /tmp/anchors/sf
+          extract_zip /tmp/anchors/stockfish-windows-x86-64-universal.zip /tmp/anchors/sf
           SF="$(find /tmp/anchors/sf -iname 'stockfish*.exe' | head -n 1)"
           test -n "$SF"
           cp "$SF" /tmp/anchors/stockfish.exe
