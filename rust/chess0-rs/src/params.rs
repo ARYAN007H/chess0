@@ -95,7 +95,7 @@ macro_rules! define_tunable_params {
 define_tunable_params! {
     rfp_imp,            "rfp_imp",            65,   30,   120,   8,   false;
     rfp_nonimp,         "rfp_nonimp",         85,   40,   150,  10,   false;
-    rfp_ttpv,           "rfp_ttpv",           20,    0,    80,   8,   false;
+    rfp_ttpv,           "rfp_ttpv",           25,    0,    80,   8,   false;
     razor_mult,         "razor_mult",        185,   80,   320,  20,   false;
     nmp_eval_div,       "nmp_eval_div",      180,   80,   350,  20,   false;
     probcut_margin,     "probcut_margin",    185,   90,   320,  20,   false;
@@ -106,15 +106,15 @@ define_tunable_params! {
     fut_quad,           "fut_quad",            5,    0,    30,   4,   false;
     hist_prune_mult,    "hist_prune_mult",  2048,  512,  5000, 250,   false;
     see_quiet_mult,     "see_quiet_mult",     18,    5,    45,   4,   false;
-    lmr_base,           "lmr_base",          780,  200,  1400,  60,   true;
-    lmr_div,            "lmr_div",          2200, 1400,  3400, 120,   true;
-    lmr_ttpv,           "lmr_ttpv",          768,    0,  1600, 100,   false;
-    lmr_pv,             "lmr_pv",            384,    0,  1200, 100,   false;
+    lmr_base,           "lmr_base",          750,  200,  1400,  60,   true;
+    lmr_div,            "lmr_div",          2250, 1400,  3400, 120,   true;
+    lmr_ttpv,           "lmr_ttpv",         1024,    0,  1600, 100,   false;
+    lmr_pv,             "lmr_pv",              0,    0,  1200, 100,   false;
     lmr_cut,            "lmr_cut",          1024,  256,  2048, 120,   false;
-    lmr_nonimp,         "lmr_nonimp",        768,    0,  1600, 100,   false;
-    lmr_ttcap,          "lmr_ttcap",         768,    0,  1600, 100,   false;
-    lmr_hist_div,       "lmr_hist_div",     7000, 2500, 14000, 600,   false;
-    lmr_cap_hist_div,   "lmr_cap_hist_div", 6000, 2000, 12000, 600,   false;
+    lmr_nonimp,         "lmr_nonimp",       1024,    0,  1600, 100,   false;
+    lmr_ttcap,          "lmr_ttcap",        1024,    0,  1600, 100,   false;
+    lmr_hist_div,       "lmr_hist_div",     6000, 2500, 14000, 600,   false;
+    lmr_cap_hist_div,   "lmr_cap_hist_div", 5000, 2000, 12000, 600,   false;
     lmr_deeper_margin,  "lmr_deeper_margin",  50,   15,   120,  10,   false;
     corr_pawn_w,        "corr_pawn_w",       128,   32,   256,  16,   false;
     corr_np_w,          "corr_np_w",          64,   16,   192,  12,   false;

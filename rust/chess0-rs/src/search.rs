@@ -527,7 +527,7 @@ impl EngineState {
         scores: &mut ScoreBuf,
         tt_move: Move,
         ply: usize,
-        in_qs: bool,
+        _in_qs: bool,
     ) {
         let us = b.stm as usize;
         let k1 = self.killers[ply][0];
@@ -568,12 +568,7 @@ impl EngineState {
                 let mvv_lva = victim_val * 16 - SEE_VAL[pc] + promo_val * 8;
                 let ch = self.cap_hist[(us * 6 + pc) * 64 + to][cap_pc.min(5)] as i32 >> 3;
 
-                if in_qs || SEE_VAL[pc] <= victim_val {
-                    scores.set(i, (1 << 28) + mvv_lva + ch);
-                } else {
-                    // Defer SEE until this capture is actually popped by pick_best (skips SEE on early cutoffs).
-                    scores.set(i, (1 << 27) + mvv_lva + ch);
-                }
+                scores.set(i, (1 << 27) + mvv_lva + ch);
             } else if m == k1 {
                 scores.set(i, 1 << 25);
             } else if m == k2 {
@@ -935,7 +930,7 @@ impl EngineState {
             // 2. Reverse Futility Pruning
             let rfp_margin = (if improving { params::rfp_imp() } else { params::rfp_nonimp() }) * depth + if tt_pv { params::rfp_ttpv() } else { 0 };
             if depth <= 7 && eval_score - rfp_margin >= beta && beta.abs() < MATE_BOUND {
-                return (eval_score + beta) >> 1;
+                return eval_score;
             }
 
             // 3. Null-Move Pruning
@@ -1212,11 +1207,18 @@ impl EngineState {
         for i in 0..list.len {
             let (mv, m_score) = loop {
                 let (cand, cs) = Self::pick_best(&mut list, &mut scores, i);
-                if cs >= (1 << 27) && cs < (1 << 28) && !b.see_ge(cand, 0) {
-                    // Demote losing capture below quiets so good quiets/killers run first.
-                    let payload = cs - (1 << 27);
-                    scores.set(i, -(1 << 20) + payload);
-                    continue;
+                if cs >= (1 << 27) && cand.is_capture() && !cand.is_promo() {
+                    let from_pc = (unsafe { *b.mailbox.get_unchecked(cand.from()) }) as usize;
+                    let cap_pc = if cand.flags() == FLAG_EP {
+                        PAWN as usize
+                    } else {
+                        (unsafe { *b.mailbox.get_unchecked(cand.to()) }) as usize
+                    };
+                    if SEE_VAL[from_pc] > SEE_VAL[cap_pc] && !b.see_ge(cand, 0) {
+                        let payload = cs - (1 << 27);
+                        scores.set(i, -(1 << 20) + payload);
+                        continue;
+                    }
                 }
                 break (cand, cs);
             };
@@ -1242,7 +1244,7 @@ impl EngineState {
                         + params::fut_lin() * depth
                         + (params::fut_quad() * depth * (depth - 1)) / 2;
                     if depth <= 5
-                        && eval_score + fut_margin + (m_score >> 7).clamp(-120, 120) <= alpha
+                        && eval_score + fut_margin <= alpha
                         && alpha.abs() < MATE_BOUND
                     {
                         continue;
@@ -1334,9 +1336,9 @@ impl EngineState {
                     }
                     if pc != PAWN as usize {
                         if ((pawn_threats >> from) & 1) != 0 && ((pawn_threats >> to) & 1) == 0 {
-                            r -= 768;
+                            r -= 1024;
                         } else if ((pawn_threats >> to) & 1) != 0 {
-                            r += 768;
+                            r += 1024;
                         }
                     }
                     reduce = (r >> 10).clamp(0, (new_depth - 1).max(0));

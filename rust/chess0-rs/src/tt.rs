@@ -180,9 +180,11 @@ pub struct TranspositionTable {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[repr(C, align(64))]
 pub struct TranspositionTable {
     ptr: AtomicPtr<TtBucket>,
     len: AtomicUsize,
+    _pad_ro: [u8; 48],
     pub age: AtomicU8,
     resize_lock: std::sync::Mutex<()>,
 }
@@ -229,6 +231,7 @@ impl TranspositionTable {
             Self {
                 ptr: AtomicPtr::new(core::ptr::null_mut()),
                 len: AtomicUsize::new(0),
+                _pad_ro: [0; 48],
                 age: AtomicU8::new(0),
                 resize_lock: std::sync::Mutex::new(()),
             }
