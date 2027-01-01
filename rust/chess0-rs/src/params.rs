@@ -6,7 +6,7 @@
 //!   `chess0-cli spsa-params` for `training/spsa_tune.py`.
 
 #[cfg(feature = "tune")]
-use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(feature = "tune")]
 static LMR_EPOCH: AtomicU32 = AtomicU32::new(1);
