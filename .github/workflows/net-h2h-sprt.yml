@@ -1,0 +1,108 @@
+name: NNUE Net Head-to-Head SPRT (Candidate vs Baseline)
+
+on:
+  workflow_dispatch:
+    inputs:
+      cand_tag:
+        description: 'Candidate NNUE GitHub Release tag'
+        default: 'nnue-v4-10m-ft'
+      cand_asset:
+        description: 'Candidate NNUE asset filename'
+        default: 'nnue-v4-halfk32-416-10m-ft.bin'
+      base_tag:
+        description: 'Baseline NNUE GitHub Release tag'
+        default: 'nnue-v4-10m-rc1'
+      base_asset:
+        description: 'Baseline NNUE asset filename'
+        default: 'nnue-v4-halfk32-416-10m.bin'
+      tc:
+        description: 'Time control'
+        default: '5+0.05'
+      max_rounds:
+        description: 'Max paired rounds (2 games per round)'
+        default: '150'
+      hash_mb:
+        description: 'Hash table MB per engine'
+        default: '32'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: net-h2h-sprt
+  cancel-in-progress: true
+
+jobs:
+  h2h:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Native AVX2 Chess0-Rust Binary
+        working-directory: rust/chess0-rs
+        run: |
+          mkdir -p /tmp/h2h-bins
+          RUSTFLAGS="-D warnings -C target-cpu=native" cargo build --release --bin chess0-cli
+          cp target/release/chess0-cli /tmp/h2h-bins/chess0-cli
+
+      - name: Download Candidate & Baseline NNUE Nets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/nets
+          gh release download "${{ inputs.cand_tag }}" -p "${{ inputs.cand_asset }}" -D /tmp/nets --clobber
+          gh release download "${{ inputs.base_tag }}" -p "${{ inputs.base_asset }}" -D /tmp/nets --clobber
+          ls -lh /tmp/nets/
+          sha256sum "/tmp/nets/${{ inputs.cand_asset }}" "/tmp/nets/${{ inputs.base_asset }}"
+
+      - name: Cache fastchess
+        id: cache-fastchess
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/bin/fastchess
+          key: fastchess-linux-x86-64-v2
+
+      - name: Build fastchess (if not cached)
+        if: steps.cache-fastchess.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p ~/.local/bin
+          gh repo clone Disservin/fastchess /tmp/fastchess -- --depth 1
+          make -C /tmp/fastchess build=release -j$(nproc)
+          cp /tmp/fastchess/fastchess ~/.local/bin/fastchess
+          chmod +x ~/.local/bin/fastchess
+
+      - name: Checkout Stockfish 8moves_v3 Opening Book
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/book
+          gh repo clone official-stockfish/books /tmp/books -- --depth 1
+          unzip -o /tmp/books/8moves_v3.pgn.zip -d /tmp/book
+
+      - name: Verify Parity & Bench Both Nets
+        run: |
+          /tmp/h2h-bins/chess0-cli nnue-parity "/tmp/nets/${{ inputs.cand_asset }}" | grep -E "PARITY|LAZY_PARITY_OK"
+          echo "=== Candidate Bench d=12 (${{ inputs.cand_asset }}) ==="
+          /tmp/h2h-bins/chess0-cli bench 12 --nnue "/tmp/nets/${{ inputs.cand_asset }}"
+          echo "=== Baseline Bench d=12 (${{ inputs.base_asset }}) ==="
+          /tmp/h2h-bins/chess0-cli bench 12 --nnue "/tmp/nets/${{ inputs.base_asset }}"
+
+      - name: Run Head-to-Head Net SPRT [0, 15]
+        run: |
+          ~/.local/bin/fastchess \
+            -engine cmd=/tmp/h2h-bins/chess0-cli args="--nnue /tmp/nets/${{ inputs.cand_asset }}" name="Candidate-${{ inputs.cand_tag }}" option.Hash="${{ inputs.hash_mb || '32' }}" option.Threads=1 \
+            -engine cmd=/tmp/h2h-bins/chess0-cli args="--nnue /tmp/nets/${{ inputs.base_asset }}" name="Baseline-${{ inputs.base_tag }}" option.Hash="${{ inputs.hash_mb || '32' }}" option.Threads=1 \
+            -each tc="${{ inputs.tc || '5+0.05' }}" timemargin=200 \
+            -openings file=/tmp/book/8moves_v3.pgn format=pgn order=random \
+            -rounds "${{ inputs.max_rounds || '150' }}" -repeat \
+            -concurrency "$(nproc)" \
+            -recover \
+            -draw movenumber=40 movecount=8 score=10 \
+            -resign movecount=4 score=750 \
+            -sprt elo0=0 elo1=15 alpha=0.05 beta=0.05 \
+            -ratinginterval 20
