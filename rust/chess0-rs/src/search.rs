@@ -9,7 +9,7 @@
 
 use crate::board::{Board, NnueDelta, SEE_VAL};
 use crate::eval::eval_pesto_stm;
-use crate::movegen::{gen_captures, gen_legal};
+use crate::movegen::{checkers_and_pinned_pub, gen_captures, gen_captures_cp, gen_legal, gen_quiets_cp};
 use crate::nnue::{nnue_loaded, AccStack, MAX_ACC_PLY};
 use crate::params;
 use crate::tt::{SHARED_TT, BOUND_EXACT, BOUND_LOWER, BOUND_UPPER};
@@ -561,6 +561,83 @@ impl EngineState {
         }
     }
 
+    /// Ultra-lean capture scorer for QSearch & Stage 1 (zero killer/counter/pawn-threat/cont-hist work).
+    #[inline(always)]
+    fn score_captures(&self, b: &Board, list: &MoveList, scores: &mut ScoreBuf, tt_move: Move) {
+        let us = b.stm as usize;
+        for i in 0..list.len {
+            let m = list.get(i);
+            if m == tt_move {
+                scores.set(i, 1 << 30);
+                continue;
+            }
+            let from = m.from();
+            let to = m.to();
+            let pc = (unsafe { *b.mailbox.get_unchecked(from) }) as usize;
+            let is_cap = m.is_capture();
+            let is_promo = m.is_promo();
+            let cap_pc = if m.flags() == FLAG_EP {
+                PAWN as usize
+            } else if is_cap {
+                (unsafe { *b.mailbox.get_unchecked(to) }) as usize
+            } else {
+                PAWN as usize
+            };
+            let victim_val = if is_cap { SEE_VAL[cap_pc] } else { 0 };
+            let promo_val = if is_promo { SEE_VAL[m.promo_piece() as usize] } else { 0 };
+            let mvv_lva = victim_val * 16 - SEE_VAL[pc] + promo_val * 8;
+            let ch = self.cap_hist[(us * 6 + pc) * 64 + to][cap_pc.min(5)] as i32 >> 3;
+            scores.set(i, (1 << 27) + mvv_lva + ch);
+        }
+    }
+
+    /// Quiet scorer for Stage 3 (called ONLY when TT, Good Captures, and Killers/Counter failed to cut off).
+    #[inline(always)]
+    fn score_quiets(
+        &self,
+        b: &Board,
+        list: &MoveList,
+        scores: &mut ScoreBuf,
+        ply: usize,
+        pawn_threats: u64,
+    ) {
+        let us = b.stm as usize;
+        let prev1 = if ply >= 1 { self.ply_pt1[ply - 1] as usize } else { 0 };
+        let prev2 = if ply >= 2 { self.ply_pt1[ply - 2] as usize } else { 0 };
+        let prev4 = if ply >= 4 { self.ply_pt1[ply - 4] as usize } else { 0 };
+
+        for i in 0..list.len {
+            let m = list.get(i);
+            let from = m.from();
+            let to = m.to();
+            let pc = (unsafe { *b.mailbox.get_unchecked(from) }) as usize;
+            if m.is_promo() {
+                let promo_val = SEE_VAL[m.promo_piece() as usize];
+                scores.set(i, (1 << 26) + promo_val * 8);
+                continue;
+            }
+            let pt = pc * 64 + to;
+            let mut s = self.history[us][from][to] as i32;
+            if prev1 > 0 {
+                s += self.cont_hist[prev1 - 1][pt] as i32;
+            }
+            if prev2 > 0 {
+                s += (self.cont_hist[prev2 - 1][pt] as i32) >> 1;
+            }
+            if prev4 > 0 {
+                s += (self.cont_hist[prev4 - 1][pt] as i32) >> 2;
+            }
+            if pc != PAWN as usize {
+                if ((pawn_threats >> from) & 1) != 0 && ((pawn_threats >> to) & 1) == 0 {
+                    s += 3500;
+                } else if ((pawn_threats >> to) & 1) != 0 {
+                    s -= 3500;
+                }
+            }
+            scores.set(i, s);
+        }
+    }
+
     fn score_moves(
         &self,
         b: &Board,
@@ -673,7 +750,8 @@ impl EngineState {
             return self.eval_raw(b, ply) + self.corr_at(b, ply);
         }
 
-        let checked = b.in_check();
+        let (checkers, pinned) = checkers_and_pinned_pub(b);
+        let checked = checkers != 0;
         let alpha_orig = alpha;
 
         let mut tt_move = Move::NULL;
@@ -720,13 +798,17 @@ impl EngineState {
         }
 
         let mut list = MoveList::new();
-        gen_captures(b, &mut list);
-        if checked && list.len == 0 {
-            return -MATE + (ply as i32);
+        gen_captures_cp(b, &mut list, checkers, pinned);
+        if list.len == 0 {
+            return if checked { -MATE + (ply as i32) } else { best_score };
         }
 
         let mut scores = ScoreBuf::new();
-        self.score_moves(b, &list, &mut scores, tt_move, ply, true);
+        if checked {
+            self.score_moves(b, &list, &mut scores, tt_move, ply, true);
+        } else {
+            self.score_captures(b, &list, &mut scores, tt_move);
+        }
 
         let mut best_move = Move::NULL;
         let next_ply = ply + 1;
@@ -858,7 +940,8 @@ impl EngineState {
             }
         }
 
-        let checked = b.in_check();
+        let (checkers, pinned) = checkers_and_pinned_pub(b);
+        let checked = checkers != 0;
         if checked && depth < MAX_PLY as i32 - 4 {
             depth += 1;
         }
@@ -1264,37 +1347,205 @@ impl EngineState {
             }
         }
 
-        // Stage 1: Generate all remaining strictly legal moves
-        let mut list = MoveList::new();
-        gen_legal(b, &mut list);
-        if list.len == 0 {
-            return if checked { -MATE + (ply as i32) } else { 0 };
-        }
+        // True Staged Move Generation:
+        //   !checked: Stage 1 Good Captures -> Stage 2 Killers/Counter -> Stage 3 Quiets -> Stage 4 Bad Captures
+        //    checked: Stage 5 All Evasions
+        let us = b.stm as usize;
+        let mut stage: u8 = if checked { 5 } else { 1 };
+        let mut stage_init = false;
+        let mut cap_list = MoveList::new();
+        let mut cap_scores = ScoreBuf::new();
+        let mut cap_idx: usize = 0;
+        let mut quiet_list = MoveList::new();
+        let mut quiet_scores = ScoreBuf::new();
+        let mut quiet_idx: usize = 0;
+        let mut bad_caps: [MaybeUninit<(Move, i32)>; 64] = [MaybeUninit::uninit(); 64];
+        let mut bad_len: usize = 0;
+        let mut bad_idx: usize = 0;
+        let mut special_moves: [(Move, i32); 3] = [(Move::NULL, 0); 3];
+        let mut special_len: usize = 0;
+        let mut special_idx: usize = 0;
+        let mut any_legal = tried_tt != Move::NULL;
 
-        let mut scores = ScoreBuf::new();
-        self.score_moves(b, &list, &mut scores, Move::NULL, ply, false);
-
-        for i in 0..list.len {
-            let (mv, m_score) = loop {
-                let (cand, cs) = Self::pick_best(&mut list, &mut scores, i);
-                if cs >= (1 << 27) && cand.is_capture() && !cand.is_promo() {
-                    let from_pc = (unsafe { *b.mailbox.get_unchecked(cand.from()) }) as usize;
-                    let cap_pc = if cand.flags() == FLAG_EP {
-                        PAWN as usize
+        loop {
+            let (mv, m_score) = match stage {
+                1 => {
+                    if !stage_init {
+                        stage_init = true;
+                        gen_captures_cp(b, &mut cap_list, 0, pinned);
+                        if cap_list.len > 0 {
+                            any_legal = true;
+                            self.score_captures(b, &cap_list, &mut cap_scores, Move::NULL);
+                        }
+                    }
+                    let mut picked: Option<(Move, i32)> = None;
+                    while cap_idx < cap_list.len {
+                        let (cand, cs) = Self::pick_best(&mut cap_list, &mut cap_scores, cap_idx);
+                        cap_idx += 1;
+                        if cand == tried_tt
+                            || cand == excluded_mv
+                            || (is_root && self.is_root_excluded(cand))
+                        {
+                            continue;
+                        }
+                        if cand.is_capture() && !cand.is_promo() {
+                            let from_pc = (unsafe { *b.mailbox.get_unchecked(cand.from()) }) as usize;
+                            let cap_pc = if cand.flags() == FLAG_EP {
+                                PAWN as usize
+                            } else {
+                                (unsafe { *b.mailbox.get_unchecked(cand.to()) }) as usize
+                            };
+                            if SEE_VAL[from_pc] > SEE_VAL[cap_pc] && !b.see_ge(cand, 0) {
+                                if bad_len < 64 {
+                                    let payload = cs - (1 << 27);
+                                    unsafe {
+                                        bad_caps
+                                            .get_unchecked_mut(bad_len)
+                                            .write((cand, -(1 << 20) + payload));
+                                    }
+                                    bad_len += 1;
+                                }
+                                continue;
+                            }
+                        }
+                        picked = Some((cand, cs));
+                        break;
+                    }
+                    if let Some(pair) = picked {
+                        pair
                     } else {
-                        (unsafe { *b.mailbox.get_unchecked(cand.to()) }) as usize
-                    };
-                    if SEE_VAL[from_pc] > SEE_VAL[cap_pc] && !b.see_ge(cand, 0) {
-                        let payload = cs - (1 << 27);
-                        scores.set(i, -(1 << 20) + payload);
+                        stage = 2;
+                        stage_init = false;
                         continue;
                     }
                 }
-                break (cand, cs);
+                2 => {
+                    if !stage_init {
+                        stage_init = true;
+                        let k1 = self.killers[ply][0];
+                        let k2 = self.killers[ply][1];
+                        let counter = if ply >= 1 && self.ply_move[ply - 1] != Move::NULL {
+                            let pm = self.ply_move[ply - 1];
+                            self.counter_moves[us][pm.from()][pm.to()]
+                        } else {
+                            Move::NULL
+                        };
+                        for (sm, sc) in [
+                            (k1, 1 << 25),
+                            (k2, (1 << 25) - 1),
+                            (counter, (1 << 25) - 2),
+                        ] {
+                            if sm == Move::NULL
+                                || sm.is_capture()
+                                || sm.is_promo()
+                                || sm == tried_tt
+                                || sm == excluded_mv
+                                || (is_root && self.is_root_excluded(sm))
+                            {
+                                continue;
+                            }
+                            let mut dup = false;
+                            for j in 0..special_len {
+                                if special_moves[j].0 == sm {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if !dup && b.is_legal_tt_move(sm) {
+                                special_moves[special_len] = (sm, sc);
+                                special_len += 1;
+                                any_legal = true;
+                            }
+                        }
+                    }
+                    if special_idx < special_len {
+                        let pair = special_moves[special_idx];
+                        special_idx += 1;
+                        pair
+                    } else {
+                        stage = 3;
+                        stage_init = false;
+                        continue;
+                    }
+                }
+                3 => {
+                    if !stage_init {
+                        stage_init = true;
+                        gen_quiets_cp(b, &mut quiet_list, pinned);
+                        if quiet_list.len > 0 {
+                            any_legal = true;
+                            self.score_quiets(b, &quiet_list, &mut quiet_scores, ply, pawn_threats);
+                        }
+                    }
+                    let mut picked: Option<(Move, i32)> = None;
+                    while quiet_idx < quiet_list.len {
+                        let (cand, cs) = Self::pick_best(&mut quiet_list, &mut quiet_scores, quiet_idx);
+                        quiet_idx += 1;
+                        if cand == tried_tt
+                            || cand == excluded_mv
+                            || (is_root && self.is_root_excluded(cand))
+                        {
+                            continue;
+                        }
+                        let mut dup = false;
+                        for j in 0..special_len {
+                            if special_moves[j].0 == cand {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if dup {
+                            continue;
+                        }
+                        picked = Some((cand, cs));
+                        break;
+                    }
+                    if let Some(pair) = picked {
+                        pair
+                    } else {
+                        stage = 4;
+                        continue;
+                    }
+                }
+                4 => {
+                    if bad_idx < bad_len {
+                        let pair = unsafe { bad_caps.get_unchecked(bad_idx).assume_init() };
+                        bad_idx += 1;
+                        pair
+                    } else {
+                        break;
+                    }
+                }
+                _ => {
+                    if !stage_init {
+                        stage_init = true;
+                        gen_captures_cp(b, &mut cap_list, checkers, pinned);
+                        if cap_list.len == 0 {
+                            return -MATE + (ply as i32);
+                        }
+                        any_legal = true;
+                        self.score_moves(b, &cap_list, &mut cap_scores, Move::NULL, ply, false);
+                    }
+                    let mut picked: Option<(Move, i32)> = None;
+                    while cap_idx < cap_list.len {
+                        let (cand, cs) = Self::pick_best(&mut cap_list, &mut cap_scores, cap_idx);
+                        cap_idx += 1;
+                        if cand == tried_tt
+                            || cand == excluded_mv
+                            || (is_root && self.is_root_excluded(cand))
+                        {
+                            continue;
+                        }
+                        picked = Some((cand, cs));
+                        break;
+                    }
+                    if let Some(pair) = picked {
+                        pair
+                    } else {
+                        break;
+                    }
+                }
             };
-            if mv == tried_tt || mv == excluded_mv || (is_root && self.is_root_excluded(mv)) {
-                continue;
-            }
 
             let is_quiet = !mv.is_capture() && !mv.is_promo();
 
@@ -1419,7 +1670,7 @@ impl EngineState {
                     let d = (depth as usize).min(63);
                     let m_idx = moves_searched.min(63);
                     let ch = if cap_pc < 6 {
-                        self.cap_hist[(b.stm as usize * 6 + pc) * 64 + to][cap_pc] as i32
+                        self.cap_hist[(us * 6 + pc) * 64 + to][cap_pc] as i32
                     } else {
                         0
                     };
@@ -1504,6 +1755,10 @@ impl EngineState {
                     }
                 }
             }
+        }
+
+        if !any_legal {
+            return if checked { -MATE + (ply as i32) } else { 0 };
         }
 
         if moves_searched == 0 {
