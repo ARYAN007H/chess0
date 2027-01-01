@@ -478,6 +478,72 @@ impl FinnyEntry {
     }
 }
 
+#[inline(always)]
+fn add_psqt_row(acc: &mut [i32; MAX_BUCKETS], psqt: &[i16], feat: usize, buckets: usize) {
+    let base = feat * buckets;
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    if buckets == 8 {
+        unsafe {
+            use core::arch::x86_64::*;
+            let a = _mm256_loadu_si256(acc.as_ptr() as *const __m256i);
+            let p16 = _mm_loadu_si128(psqt.as_ptr().add(base) as *const __m128i);
+            let p32 = _mm256_cvtepi16_epi32(p16);
+            _mm256_storeu_si256(acc.as_mut_ptr() as *mut __m256i, _mm256_add_epi32(a, p32));
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if buckets == 8 {
+        unsafe {
+            use core::arch::wasm32::*;
+            let p16 = v128_load(psqt.as_ptr().add(base) as *const v128);
+            let a0 = v128_load(acc.as_ptr() as *const v128);
+            let a1 = v128_load(acc.as_ptr().add(4) as *const v128);
+            v128_store(acc.as_mut_ptr() as *mut v128, i32x4_add(a0, i32x4_extend_low_i16x8(p16)));
+            v128_store(acc.as_mut_ptr().add(4) as *mut v128, i32x4_add(a1, i32x4_extend_high_i16x8(p16)));
+            return;
+        }
+    }
+    for k in 0..buckets {
+        unsafe {
+            *acc.get_unchecked_mut(k) += *psqt.get_unchecked(base + k) as i32;
+        }
+    }
+}
+
+#[inline(always)]
+fn sub_psqt_row(acc: &mut [i32; MAX_BUCKETS], psqt: &[i16], feat: usize, buckets: usize) {
+    let base = feat * buckets;
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    if buckets == 8 {
+        unsafe {
+            use core::arch::x86_64::*;
+            let a = _mm256_loadu_si256(acc.as_ptr() as *const __m256i);
+            let p16 = _mm_loadu_si128(psqt.as_ptr().add(base) as *const __m128i);
+            let p32 = _mm256_cvtepi16_epi32(p16);
+            _mm256_storeu_si256(acc.as_mut_ptr() as *mut __m256i, _mm256_sub_epi32(a, p32));
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if buckets == 8 {
+        unsafe {
+            use core::arch::wasm32::*;
+            let p16 = v128_load(psqt.as_ptr().add(base) as *const v128);
+            let a0 = v128_load(acc.as_ptr() as *const v128);
+            let a1 = v128_load(acc.as_ptr().add(4) as *const v128);
+            v128_store(acc.as_mut_ptr() as *mut v128, i32x4_sub(a0, i32x4_extend_low_i16x8(p16)));
+            v128_store(acc.as_mut_ptr().add(4) as *mut v128, i32x4_sub(a1, i32x4_extend_high_i16x8(p16)));
+            return;
+        }
+    }
+    for k in 0..buckets {
+        unsafe {
+            *acc.get_unchecked_mut(k) -= *psqt.get_unchecked(base + k) as i32;
+        }
+    }
+}
+
 pub struct AccStack {
     pub entries: [AccEntry; MAX_ACC_PLY],
     pub finny: [[FinnyEntry; 64]; 2],
@@ -510,26 +576,6 @@ impl AccStack {
     // -----------------------------------------------------------------------
     // Phase 3 C0NNUE04 Accumulator Management (2 shared perspectives)
     // -----------------------------------------------------------------------
-
-    #[inline(always)]
-    fn add_psqt_row(acc: &mut [i32; MAX_BUCKETS], psqt: &[i16], feat: usize, buckets: usize) {
-        let base = feat * buckets;
-        for k in 0..buckets {
-            unsafe {
-                *acc.get_unchecked_mut(k) += *psqt.get_unchecked(base + k) as i32;
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn sub_psqt_row(acc: &mut [i32; MAX_BUCKETS], psqt: &[i16], feat: usize, buckets: usize) {
-        let base = feat * buckets;
-        for k in 0..buckets {
-            unsafe {
-                *acc.get_unchecked_mut(k) -= *psqt.get_unchecked(base + k) as i32;
-            }
-        }
-    }
 
     pub fn refresh_v4_persp(&mut self, ply: usize, b: &Board, persp: usize) {
         let net = unsafe { &*NET.get() };
@@ -564,7 +610,7 @@ impl AccStack {
                     let f = feat_for_persp(net, b, color, pc, sq, persp_white);
                     add_row_i16(&mut fe.acc[..h1], &w1[f * h1..f * h1 + h1]);
                     if net.has_psqt {
-                        Self::add_psqt_row(&mut fe.psqt, &net.psqt.0, f, net.h2);
+                        add_psqt_row(&mut fe.psqt, &net.psqt.0, f, net.h2);
                     }
                 }
             }
@@ -581,7 +627,7 @@ impl AccStack {
                         let f = feat_for_persp(net, b, color, pc, sq, persp_white);
                         sub_row_i16(&mut fe.acc[..h1], &w1[f * h1..f * h1 + h1]);
                         if net.has_psqt {
-                            Self::sub_psqt_row(&mut fe.psqt, &net.psqt.0, f, net.h2);
+                            sub_psqt_row(&mut fe.psqt, &net.psqt.0, f, net.h2);
                         }
                     }
                     while add != 0 {
@@ -589,7 +635,7 @@ impl AccStack {
                         let f = feat_for_persp(net, b, color, pc, sq, persp_white);
                         add_row_i16(&mut fe.acc[..h1], &w1[f * h1..f * h1 + h1]);
                         if net.has_psqt {
-                            Self::add_psqt_row(&mut fe.psqt, &net.psqt.0, f, net.h2);
+                            add_psqt_row(&mut fe.psqt, &net.psqt.0, f, net.h2);
                         }
                     }
                 }
@@ -648,12 +694,21 @@ impl AccStack {
 
             if d.rem_len == 0 && d.add_len == 0 {
                 dst.copy_from_slice(src);
+                if net.has_psqt {
+                    right[0].psqt[persp] = left[p].psqt[persp];
+                }
             } else if d.rem_len == 1 && d.add_len == 1 {
                 let (rc, rp, rs) = d.rem[0];
                 let (ac, ap, asq) = d.add[0];
                 let rf = feat_for_persp(net, b, rc as usize, rp as usize, rs as usize, persp_white);
                 let af = feat_for_persp(net, b, ac as usize, ap as usize, asq as usize, persp_white);
                 sub_add_i16(src, &w1[rf * h1..rf * h1 + h1], &w1[af * h1..af * h1 + h1], dst);
+                if net.has_psqt {
+                    let mut pq = left[p].psqt[persp];
+                    sub_psqt_row(&mut pq, &net.psqt.0, rf, net.h2);
+                    add_psqt_row(&mut pq, &net.psqt.0, af, net.h2);
+                    right[0].psqt[persp] = pq;
+                }
             } else if d.rem_len == 2 && d.add_len == 1 {
                 let (r0c, r0p, r0s) = d.rem[0];
                 let (r1c, r1p, r1s) = d.rem[1];
@@ -668,33 +723,42 @@ impl AccStack {
                     &w1[af * h1..af * h1 + h1],
                     dst,
                 );
+                if net.has_psqt {
+                    let mut pq = left[p].psqt[persp];
+                    sub_psqt_row(&mut pq, &net.psqt.0, r0f, net.h2);
+                    sub_psqt_row(&mut pq, &net.psqt.0, r1f, net.h2);
+                    add_psqt_row(&mut pq, &net.psqt.0, af, net.h2);
+                    right[0].psqt[persp] = pq;
+                }
             } else {
                 dst.copy_from_slice(src);
-                for k in 0..(d.rem_len as usize) {
-                    let (c, pc, sq) = d.rem[k];
-                    let f = feat_for_persp(net, b, c as usize, pc as usize, sq as usize, persp_white);
-                    sub_row_i16(dst, &w1[f * h1..f * h1 + h1]);
+                if net.has_psqt {
+                    let mut pq = left[p].psqt[persp];
+                    for k in 0..(d.rem_len as usize) {
+                        let (c, pc, sq) = d.rem[k];
+                        let f = feat_for_persp(net, b, c as usize, pc as usize, sq as usize, persp_white);
+                        sub_row_i16(dst, &w1[f * h1..f * h1 + h1]);
+                        sub_psqt_row(&mut pq, &net.psqt.0, f, net.h2);
+                    }
+                    for k in 0..(d.add_len as usize) {
+                        let (c, pc, sq) = d.add[k];
+                        let f = feat_for_persp(net, b, c as usize, pc as usize, sq as usize, persp_white);
+                        add_row_i16(dst, &w1[f * h1..f * h1 + h1]);
+                        add_psqt_row(&mut pq, &net.psqt.0, f, net.h2);
+                    }
+                    right[0].psqt[persp] = pq;
+                } else {
+                    for k in 0..(d.rem_len as usize) {
+                        let (c, pc, sq) = d.rem[k];
+                        let f = feat_for_persp(net, b, c as usize, pc as usize, sq as usize, persp_white);
+                        sub_row_i16(dst, &w1[f * h1..f * h1 + h1]);
+                    }
+                    for k in 0..(d.add_len as usize) {
+                        let (c, pc, sq) = d.add[k];
+                        let f = feat_for_persp(net, b, c as usize, pc as usize, sq as usize, persp_white);
+                        add_row_i16(dst, &w1[f * h1..f * h1 + h1]);
+                    }
                 }
-                for k in 0..(d.add_len as usize) {
-                    let (c, pc, sq) = d.add[k];
-                    let f = feat_for_persp(net, b, c as usize, pc as usize, sq as usize, persp_white);
-                    add_row_i16(dst, &w1[f * h1..f * h1 + h1]);
-                }
-            }
-            if net.has_psqt {
-                let mut pq = left[p].psqt[persp];
-                let buckets = net.h2;
-                for k in 0..(d.rem_len as usize) {
-                    let (c, pc, sq) = d.rem[k];
-                    let f = feat_for_persp(net, b, c as usize, pc as usize, sq as usize, persp_white);
-                    Self::sub_psqt_row(&mut pq, &net.psqt.0, f, buckets);
-                }
-                for k in 0..(d.add_len as usize) {
-                    let (c, pc, sq) = d.add[k];
-                    let f = feat_for_persp(net, b, c as usize, pc as usize, sq as usize, persp_white);
-                    Self::add_psqt_row(&mut pq, &net.psqt.0, f, buckets);
-                }
-                right[0].psqt[persp] = pq;
             }
             right[0].computed_pair[persp] = true;
             p = next_p;
@@ -904,8 +968,8 @@ pub fn eval_nnue_white_pov_with_vol(b: &Board) -> (i32, i32) {
                 add_row_i16(&mut us[..h1], &net.w1.0[fu * h1..fu * h1 + h1]);
                 add_row_i16(&mut them[..h1], &net.w1.0[ft * h1..ft * h1 + h1]);
                 if net.has_psqt {
-                    AccStack::add_psqt_row(&mut pq_us, &net.psqt.0, fu, net.h2);
-                    AccStack::add_psqt_row(&mut pq_them, &net.psqt.0, ft, net.h2);
+                    add_psqt_row(&mut pq_us, &net.psqt.0, fu, net.h2);
+                    add_psqt_row(&mut pq_them, &net.psqt.0, ft, net.h2);
                 }
             }
         }

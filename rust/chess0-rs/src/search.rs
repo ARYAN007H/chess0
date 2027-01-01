@@ -30,6 +30,9 @@ const CORR_MASK: usize = CORR_SIZE - 1;
 const CORR_GRAIN: i32 = 256;
 const CORR_MAX: i32 = 256 * CORR_GRAIN;
 
+const VOL_CACHE_SIZE: usize = 4096;
+const VOL_CACHE_MASK: usize = VOL_CACHE_SIZE - 1;
+
 const HIST_MAX: i32 = 16384;
 const LMP_COUNTS: [usize; 5] = [0, 4, 8, 14, 22];
 
@@ -159,6 +162,7 @@ pub struct EngineState {
     pub stopped: bool,
     /// 0 = none, 1..=251 = vol_cp + 1 (keeps static struct all-zero -> .bss!)
     pub root_vol_x: i32,
+    pub vol_cache: [u32; VOL_CACHE_SIZE],
     /// 0 = unlimited (keeps static struct 100% all-zero -> .bss!)
     pub hard_deadline_ms: u64,
     pub max_nodes: u64,
@@ -199,6 +203,7 @@ static ENGINE: SyncCell<EngineState> = SyncCell::new(EngineState {
     root_depth: 0,
     stopped: false,
     root_vol_x: 0,
+    vol_cache: [0; VOL_CACHE_SIZE],
     hard_deadline_ms: 0,
     max_nodes: 0,
     now_fn: None,
@@ -266,6 +271,7 @@ impl EngineState {
             core::ptr::write_bytes(&mut self.minor_corr as *mut _, 0, 1);
             core::ptr::write_bytes(&mut self.major_corr as *mut _, 0, 1);
             core::ptr::write_bytes(&mut self.cont_corr as *mut _, 0, 1);
+            core::ptr::write_bytes(&mut self.vol_cache as *mut _, 0, 1);
         }
         self.game_ply = 0;
     }
@@ -437,6 +443,28 @@ impl EngineState {
             self.acc.eval_stm_with_vol(p, b)
         } else {
             (eval_pesto_stm(b), -1)
+        }
+    }
+
+    #[inline(always)]
+    fn probe_vol_cache(&self, hash: u64) -> i32 {
+        let entry = unsafe { *self.vol_cache.get_unchecked((hash as usize) & VOL_CACHE_MASK) };
+        let tag = (hash >> 40) as u32;
+        if (entry >> 8) == tag && (entry & 0xFF) != 0 {
+            (entry & 0xFF) as i32 - 1
+        } else {
+            -1
+        }
+    }
+
+    #[inline(always)]
+    fn store_vol_cache(&mut self, hash: u64, vol_cp: i32) {
+        if vol_cp >= 0 {
+            let tag = (hash >> 40) as u32;
+            let v = ((vol_cp.clamp(0, 250) + 1) as u32) & 0xFF;
+            unsafe {
+                *self.vol_cache.get_unchecked_mut((hash as usize) & VOL_CACHE_MASK) = (tag << 8) | v;
+            }
         }
     }
 
@@ -898,10 +926,25 @@ impl EngineState {
         let mut vol_cp = -1i32;
 
         if !checked {
-            let (re, vc) = if tt_has_eval && !crate::nnue::nnue_has_volatility() {
-                (tt_eval as i32, -1)
+            let (re, vc) = if tt_has_eval {
+                if crate::nnue::nnue_has_volatility() {
+                    let cached_v = self.probe_vol_cache(b.hash);
+                    if cached_v >= 0 || !is_root {
+                        (tt_eval as i32, cached_v)
+                    } else {
+                        let (e, v) = self.eval_raw_with_vol(b, ply);
+                        self.store_vol_cache(b.hash, v);
+                        (e, v)
+                    }
+                } else {
+                    (tt_eval as i32, -1)
+                }
             } else {
-                self.eval_raw_with_vol(b, ply)
+                let (e, v) = self.eval_raw_with_vol(b, ply);
+                if v >= 0 {
+                    self.store_vol_cache(b.hash, v);
+                }
+                (e, v)
             };
             vol_cp = vc;
             if is_root && vc >= 0 {
