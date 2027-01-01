@@ -145,7 +145,11 @@ export function EngineInfo({
             {BACKEND_LABELS[runtime.backend]} · NNUE {runtime.nnue ? 'on' : 'off'}
             {searchThreads && searchThreads > 1 ? ` · ${searchThreads}T` : ''}
             {hasSharedAbort ? ' · SAB' : ''}
-            {info.sourceLabel ? ` · ${info.sourceLabel}` : ''}
+            {info.sourceLabel ? (
+              <span className="font-semibold text-sky-600 dark:text-sky-400">
+                {' '}· {info.sourceLabel}
+              </span>
+            ) : null}
           </p>
         </div>
 

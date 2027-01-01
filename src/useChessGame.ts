@@ -379,7 +379,7 @@ export function useChessGame() {
   const applyMoveInfo = useCallback(
     (info: EngineInfoEvent, isThinking = true) => {
       setEngineInfo((prev) => ({
-        thinking: isThinking,
+        thinking: (info.source === 'cloud' || info.source === 'tablebase') ? false : isThinking,
         depth: info.depth,
         seldepth: info.seldepth,
         nodes: info.nodes,
@@ -578,7 +578,7 @@ export function useChessGame() {
       if (targetFen !== undefined) client.reset(targetFen);
       client
         .search({ movetime: movetimeMs, variant: 'v3', multiPv: 3, intent: 'eval' }, (info) => {
-          if (token !== tokenRef.current || instantDepth >= 24) return;
+          if (token !== tokenRef.current || (instantDepth > 0 && info.depth <= instantDepth)) return;
           if (info.multiPv && info.multiPv.length > 0 && targetFen === undefined) {
             preCandidatesRef.current = info.multiPv;
           }
@@ -586,7 +586,7 @@ export function useChessGame() {
         })
         .then((result) => {
           if (token !== tokenRef.current) return;
-          if (!result.cancelled && result.depth >= instantDepth) {
+          if (!result.cancelled && result.depth > instantDepth) {
             if (result.multiPv && result.multiPv.length > 0 && targetFen === undefined) {
               preCandidatesRef.current = result.multiPv;
             }

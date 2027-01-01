@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ALL_PUZZLE_THEMES, PUZZLE_LIBRARY } from './puzzles';
 import { ACADEMY_MODULES, TOTAL_ACADEMY_LESSONS, describeCoachSuggestion } from './lessons';
-import { Engine } from './engine';
+import { Engine, START_FEN } from './engine';
+import { parseCloudEvalPayload } from './cloudCache';
+import { supportsWasmSimd128 } from './rustWasm';
 import { chessNotationToSpeech } from '../coachTts';
 import { materialStatus } from '../components/PlayerCard';
 
@@ -92,4 +94,58 @@ test('materialStatus computes clean net material imbalance instead of missing st
   assert.deepEqual(mat.whiteCaptured, [4]);
   assert.deepEqual(mat.blackCaptured, []);
   assert.equal(mat.whiteDiff, 5);
+});
+
+test('supportsWasmSimd128 validates the shipped WebAssembly SIMD128 probe', () => {
+  assert.equal(supportsWasmSimd128(), true);
+});
+
+test('parseCloudEvalPayload parses Lichess cloud evals and normalizes Chess960 castling', () => {
+  const start = parseCloudEvalPayload(START_FEN, {
+    knodes: 695524,
+    depth: 75,
+    pvs: [
+      {
+        moves: 'e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 d2d3 f8c5 e1h1 d7d6',
+        cp: 19,
+      },
+      {
+        moves: 'd2d4 g8f6 g1f3 e7e6 c2c4 d7d5 b1c3 f8b4 d1a4 b8c6',
+        cp: 15,
+      },
+      {
+        moves: 'g1f3 d7d5 d2d4 e7e6 c2c4 g8f6 b1c3 f8b4 d1a4 b8c6',
+        cp: 14,
+      },
+    ],
+  });
+  assert.ok(start);
+  assert.equal(start.depth, 75);
+  assert.equal(start.label, 'Cloud d75');
+  assert.ok(start.pvSan.includes('O-O'), `Expected O-O in ${start.pvSan.join(' ')}`);
+
+  const e4e6Fen = 'rnbqkbnr/pppp1ppp/4p3/8/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2';
+  const e4e6 = parseCloudEvalPayload(e4e6Fen, {
+    knodes: 3761421,
+    depth: 55,
+    pvs: [
+      {
+        moves: 'd2d4 d7d5 b1c3 g8f6 e4e5 f6d7 f2f4 c7c5 g1f3 b8c6',
+        cp: 47,
+      },
+      {
+        moves: 'b1c3 c7c5 g1f3 a7a6 d2d4 c5d4 f3d4 b7b5 f1d3 c8b7',
+        cp: 46,
+      },
+      {
+        moves: 'g1f3 d7d5 e4e5 c7c5 c2c3 d5d4 b1a3 b8c6 f1d3 f7f5',
+        cp: 22,
+      },
+    ],
+  });
+  assert.ok(e4e6);
+  assert.equal(e4e6.depth, 55);
+  assert.equal(e4e6.label, 'Cloud d55');
+  assert.equal(e4e6.multiPv.length, 3);
+  assert.deepEqual(e4e6.multiPv.map((line) => line.san), ['d4', 'Nc3', 'Nf3']);
 });

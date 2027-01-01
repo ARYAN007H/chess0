@@ -5,6 +5,7 @@
  * 3. Lichess Cloud Eval probe (instant deep Multi-PV).
  */
 import { clonePosition, makeMove, parseFen, newStartPosition } from './position';
+import type { Position } from './position';
 import { legalMoves } from './movegen';
 import { moveToUci } from './types';
 import { moveToSan } from './san';
@@ -114,6 +115,13 @@ function buildLineFromUcis(
   score: { scoreCp?: number; scoreMate?: number },
 ): MultiPvLine | null {
   if (ucis.length === 0) return null;
+  const normalizeCastleUci = (pos: Position, rawUci: string): string => {
+    if (rawUci === 'e1h1' && pos.board[4] === 6) return 'e1g1';
+    if (rawUci === 'e1a1' && pos.board[4] === 6) return 'e1c1';
+    if (rawUci === 'e8h8' && pos.board[116] === -6) return 'e8g8';
+    if (rawUci === 'e8a8' && pos.board[116] === -6) return 'e8c8';
+    return rawUci;
+  };
   const root = newStartPosition();
   try {
     parseFen(root, fen);
@@ -126,7 +134,7 @@ function buildLineFromUcis(
   let rootMove = 0;
 
   for (const raw of ucis) {
-    const uci = raw.trim().toLowerCase();
+    const uci = normalizeCastleUci(work, raw.trim().toLowerCase());
     if (uci.length < 4) break;
     const mv = legalMoves(work).find((m) => moveToUci(m) === uci) ?? 0;
     if (mv === 0) break;
@@ -173,12 +181,14 @@ export async function probeTablebase(fen: string): Promise<CloudLookupResult | n
   try {
     const res = await fetch(`${TB_ORIGIN}/standard?fen=${encodeURIComponent(fen)}`, {
       mode: 'cors',
-      signal: AbortSignal.timeout(1200),
+      credentials: 'omit',
+      signal: AbortSignal.timeout(3500),
     });
-    if (!res.ok) {
+    if (res.status === 404) {
       memoSet(key, null);
       return null;
     }
+    if (!res.ok) return null;
     const data = (await res.json()) as { moves?: TbMove[] };
     const moves = Array.isArray(data.moves) ? data.moves : [];
     const stm: 0 | 1 = fen.split(' ')[1] === 'b' ? 1 : 0;
@@ -201,10 +211,7 @@ export async function probeTablebase(fen: string): Promise<CloudLookupResult | n
       const built = buildLineFromUcis(fen, [m.uci], lines.length + 1, score);
       if (built) lines.push(built);
     }
-    if (lines.length === 0) {
-      memoSet(key, null);
-      return null;
-    }
+    if (lines.length === 0) return null;
     const primary = lines[0];
     const result: CloudLookupResult = {
       source: 'tablebase',
@@ -224,54 +231,81 @@ export async function probeTablebase(fen: string): Promise<CloudLookupResult | n
   }
 }
 
+export function parseCloudEvalPayload(
+  fen: string,
+  data: {
+    depth?: number;
+    knodes?: number;
+    pvs?: Array<{ moves: string; cp?: number; mate?: number }>;
+  },
+  multiPv = 3,
+): CloudLookupResult | null {
+  const pvs = Array.isArray(data.pvs) ? data.pvs : [];
+  const stm: 0 | 1 = fen.split(' ')[1] === 'b' ? 1 : 0;
+  const sign = stm === 0 ? 1 : -1;
+  const lines: MultiPvLine[] = [];
+
+  for (let i = 0; i < Math.min(multiPv, pvs.length); i++) {
+    const pv = pvs[i];
+    const ucis = (pv.moves ?? '').trim().split(/\s+/).filter(Boolean);
+    const score = typeof pv.mate === 'number'
+      ? { scoreMate: pv.mate * sign }
+      : { scoreCp: Math.round((pv.cp ?? 0) * sign) };
+    const built = buildLineFromUcis(fen, ucis, lines.length + 1, score);
+    if (built) lines.push(built);
+  }
+  if (lines.length === 0) return null;
+  const primary = lines[0];
+  const depth = Math.max(1, Math.floor(data.depth ?? 20));
+  return {
+    source: 'cloud',
+    depth,
+    nodes: Math.max(0, Math.round((data.knodes ?? 0) * 1000)),
+    stm,
+    ...(primary.scoreMate !== undefined ? { scoreMate: primary.scoreMate } : { scoreCp: primary.scoreCp ?? 0 }),
+    pvUci: primary.pvUci,
+    pvSan: primary.pvSan,
+    multiPv: lines,
+    label: `Cloud d${depth}`,
+  };
+}
+
 export async function probeCloudEval(fen: string, multiPv = 3): Promise<CloudLookupResult | null> {
   const key = `cloud:${multiPv}:${fen}`;
   if (cloudMemo.has(key)) return cloudMemo.get(key) ?? null;
   try {
-    const res = await fetch(
-      `${LICHESS_ORIGIN}/api/cloud-eval?fen=${encodeURIComponent(fen)}&multiPv=${multiPv}`,
-      { mode: 'cors', signal: AbortSignal.timeout(1000) },
-    );
-    if (!res.ok) {
+    const parts = fen.split(' ');
+    const fetchOne = async (queryFen: string): Promise<Response> => {
+      const res = await fetch(
+        `${LICHESS_ORIGIN}/api/cloud-eval?fen=${encodeURIComponent(queryFen)}&multiPv=${multiPv}`,
+        { mode: 'cors', credentials: 'omit', signal: AbortSignal.timeout(3500) },
+      );
+      if (res.status === 404 && parts[3] !== '-') {
+        const retryParts = parts.slice();
+        retryParts[3] = '-';
+        const retryFen = retryParts.join(' ');
+        if (retryFen !== queryFen) {
+          return fetch(
+            `${LICHESS_ORIGIN}/api/cloud-eval?fen=${encodeURIComponent(retryFen)}&multiPv=${multiPv}`,
+            { mode: 'cors', credentials: 'omit', signal: AbortSignal.timeout(3500) },
+          );
+        }
+      }
+      return res;
+    };
+    const res = await fetchOne(fen);
+    if (res.status === 404) {
       memoSet(key, null);
       return null;
     }
+    if (!res.ok) return null;
     const data = (await res.json()) as {
       depth?: number;
       knodes?: number;
       pvs?: Array<{ moves: string; cp?: number; mate?: number }>;
     };
-    const pvs = Array.isArray(data.pvs) ? data.pvs : [];
-    const stm: 0 | 1 = fen.split(' ')[1] === 'b' ? 1 : 0;
-    const sign = stm === 0 ? 1 : -1;
-    const lines: MultiPvLine[] = [];
-
-    for (let i = 0; i < Math.min(multiPv, pvs.length); i++) {
-      const pv = pvs[i];
-      const ucis = (pv.moves ?? '').trim().split(/\s+/).filter(Boolean);
-      const score = typeof pv.mate === 'number'
-        ? { scoreMate: pv.mate * sign }
-        : { scoreCp: Math.round((pv.cp ?? 0) * sign) };
-      const built = buildLineFromUcis(fen, ucis, lines.length + 1, score);
-      if (built) lines.push(built);
-    }
-    if (lines.length === 0) {
-      memoSet(key, null);
-      return null;
-    }
-    const primary = lines[0];
-    const depth = Math.max(1, Math.floor(data.depth ?? 20));
-    const result: CloudLookupResult = {
-      source: 'cloud',
-      depth,
-      nodes: Math.max(0, Math.round((data.knodes ?? 0) * 1000)),
-      stm,
-      ...(primary.scoreMate !== undefined ? { scoreMate: primary.scoreMate } : { scoreCp: primary.scoreCp ?? 0 }),
-      pvUci: primary.pvUci,
-      pvSan: primary.pvSan,
-      multiPv: lines,
-      label: `Cloud d${depth}`,
-    };
+    const result = parseCloudEvalPayload(fen, data, multiPv);
+    if (!result) return null;
     memoSet(key, result);
     return result;
   } catch {
