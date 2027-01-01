@@ -157,6 +157,8 @@ pub struct EngineState {
     pub seldepth: i32,
     pub root_depth: i32,
     pub stopped: bool,
+    /// 0 = none, 1..=251 = vol_cp + 1 (keeps static struct all-zero -> .bss!)
+    pub root_vol_x: i32,
     /// 0 = unlimited (keeps static struct 100% all-zero -> .bss!)
     pub hard_deadline_ms: u64,
     pub max_nodes: u64,
@@ -196,6 +198,7 @@ static ENGINE: SyncCell<EngineState> = SyncCell::new(EngineState {
     seldepth: 0,
     root_depth: 0,
     stopped: false,
+    root_vol_x: 0,
     hard_deadline_ms: 0,
     max_nodes: 0,
     now_fn: None,
@@ -424,6 +427,16 @@ impl EngineState {
             self.acc.eval_stm(p, b)
         } else {
             eval_pesto_stm(b)
+        }
+    }
+
+    #[inline(always)]
+    fn eval_raw_with_vol(&mut self, b: &Board, ply: usize) -> (i32, i32) {
+        if nnue_loaded() {
+            let p = if ply < MAX_ACC_PLY { ply } else { MAX_ACC_PLY - 1 };
+            self.acc.eval_stm_with_vol(p, b)
+        } else {
+            (eval_pesto_stm(b), -1)
         }
     }
 
@@ -882,13 +895,18 @@ impl EngineState {
         let mut static_eval = 0i32;
         let mut eval_score = 0i32;
         let mut improving = false;
+        let mut vol_cp = -1i32;
 
         if !checked {
-            let re = if tt_has_eval {
-                tt_eval as i32
+            let (re, vc) = if tt_has_eval && !crate::nnue::nnue_has_volatility() {
+                (tt_eval as i32, -1)
             } else {
-                self.eval_raw(b, ply)
+                self.eval_raw_with_vol(b, ply)
             };
+            vol_cp = vc;
+            if is_root && vc >= 0 {
+                self.root_vol_x = vc + 1;
+            }
             raw_eval = re.clamp(-30000, 30000) as i16;
             has_raw_eval = true;
             static_eval = re + self.corr_at(b, ply);
@@ -914,6 +932,8 @@ impl EngineState {
             self.static_eval[ply] = -INF;
         }
 
+        let vol_norm = if vol_cp >= 0 { ((vol_cp - 35) / 10).clamp(-3, 5) } else { 0 };
+
         // Pre-move-loop forward pruning (strictly non-PV)
         if !IS_PV && !checked && !is_root && excluded_mv == Move::NULL {
             // 1. Razoring
@@ -928,7 +948,11 @@ impl EngineState {
             }
 
             // 2. Reverse Futility Pruning
-            let rfp_margin = (if improving { params::rfp_imp() } else { params::rfp_nonimp() }) * depth + if tt_pv { params::rfp_ttpv() } else { 0 };
+            let mut rfp_margin = (if improving { params::rfp_imp() } else { params::rfp_nonimp() }) * depth
+                + if tt_pv { params::rfp_ttpv() } else { 0 };
+            if vol_norm != 0 {
+                rfp_margin = (rfp_margin + vol_norm * params::rfp_vol_w()).max(20 * depth);
+            }
             if depth <= 7 && eval_score - rfp_margin >= beta && beta.abs() < MATE_BOUND {
                 return eval_score;
             }
@@ -1329,6 +1353,9 @@ impl EngineState {
                     if tt_capture {
                         r += params::lmr_ttcap();
                     }
+                    if vol_norm != 0 {
+                        r -= vol_norm * params::lmr_vol_w();
+                    }
                     if m_score >= (1 << 25) - 2 {
                         r -= 1024;
                     } else {
@@ -1518,6 +1545,7 @@ impl EngineState {
         self.nodes = 0;
         self.seldepth = 0;
         self.stopped = false;
+        self.root_vol_x = 0;
         self.root_excluded = [Move::NULL; 4];
         self.root_excluded_len = 0;
         self.excluded = [Move::NULL; MAX_PLY];
@@ -1668,7 +1696,13 @@ impl EngineState {
                     } else {
                         1.0
                     };
-                    let eff_soft = ((limits.soft_ms as f64) * node_scale * stab_scale * drop_scale)
+                    let vol_scale = if self.root_vol_x > 0 {
+                        let rvol = self.root_vol_x - 1;
+                        (1.0 + ((rvol - 30) as f64) * (params::tm_vol_w() as f64) * 0.0001).clamp(0.85, 1.35)
+                    } else {
+                        1.0
+                    };
+                    let eff_soft = ((limits.soft_ms as f64) * node_scale * stab_scale * drop_scale * vol_scale)
                         .clamp((limits.soft_ms as f64) * 0.35, (limits.hard_ms as f64) * 0.85)
                         as u64;
                     if now.saturating_sub(start_ms) >= eff_soft {

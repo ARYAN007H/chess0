@@ -1,7 +1,10 @@
 use chess0_rs::attacks::init_attacks;
 use chess0_rs::board::Board;
 use chess0_rs::movegen::gen_legal;
-use chess0_rs::nnue::{clear_nnue, eval_nnue_white_pov, nnue_loaded};
+use chess0_rs::nnue::{
+    clear_nnue, eval_nnue_white_pov, eval_nnue_white_pov_with_vol, nnue_has_volatility,
+    nnue_loaded,
+};
 #[allow(unused_imports)]
 use chess0_rs::nnue::load_nnue_bytes;
 use chess0_rs::perft::{perft_bulk, perft_nobulk_undo, CPW_SUITE};
@@ -140,8 +143,17 @@ fn write_datagen_record(out: &mut Vec<u8>, board: &Board, score: i32) {
     out[start + 35] = 0;
 }
 
-fn play_datagen_game(eng: &mut EngineState, rng: &mut SplitMix64, limits: SearchLimits, opening_plies: usize) -> Vec<u8> {
+fn write_datagen_record_v2(out: &mut Vec<u8>, board: &Board, deep_score: i32, static_score: i32) {
+    write_datagen_record(out, board, deep_score);
+    let st = static_score.clamp(-DATAGEN_LABEL_CLAMP, DATAGEN_LABEL_CLAMP) as i16;
+    let swing = (deep_score - static_score).abs().min(2000) as u16;
+    out.extend_from_slice(&st.to_le_bytes());
+    out.extend_from_slice(&swing.to_le_bytes());
+}
+
+fn play_datagen_game(eng: &mut EngineState, rng: &mut SplitMix64, limits: SearchLimits, opening_plies: usize, ndd2: bool) -> Vec<u8> {
     let mut out = Vec::new();
+    let rec_size: usize = if ndd2 { 40 } else { 36 };
     let mut board;
     let mut hashes;
     let mut rep: HashMap<u64, u16>;
@@ -213,7 +225,13 @@ fn play_datagen_game(eng: &mut EngineState, rng: &mut SplitMix64, limits: Search
             && res.score.abs() < 2500
             && board.occ().count_ones() >= 5
         {
-            write_datagen_record(&mut out, &board, res.score);
+            if ndd2 {
+                let raw_wpov = eval_nnue_white_pov(&board);
+                let static_stm = if board.stm as usize == WHITE { raw_wpov } else { -raw_wpov };
+                write_datagen_record_v2(&mut out, &board, res.score, static_stm);
+            } else {
+                write_datagen_record(&mut out, &board, res.score);
+            }
         }
 
         let score_abs = res.score.abs();
@@ -263,7 +281,7 @@ fn play_datagen_game(eng: &mut EngineState, rng: &mut SplitMix64, limits: Search
     }
 
     let rw = result_white.unwrap();
-    for i in (0..out.len()).step_by(36) {
+    for i in (0..out.len()).step_by(rec_size) {
         let stm_white = out[i] == WHITE as u8;
         out[i + 35] = if rw == 0.5 {
             1
@@ -285,6 +303,7 @@ fn datagen_worker(
     sink: &Mutex<(BufWriter<fs::File>, usize)>,
     done_games: &AtomicUsize,
     t0: Instant,
+    ndd2: bool,
 ) {
     let mut eng = EngineState::new_boxed();
     // Helper-style id so concurrent new_game() calls never wipe SHARED_TT.
@@ -292,16 +311,17 @@ fn datagen_worker(
     eng.external_stop = None;
     let mut rng = SplitMix64::new(seed);
     let mut local_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let rec_size: usize = if ndd2 { 40 } else { 36 };
 
     for _ in 0..games {
-        let rec = play_datagen_game(&mut eng, &mut rng, limits, opening_plies);
+        let rec = play_datagen_game(&mut eng, &mut rng, limits, opening_plies, ndd2);
         local_buf.extend_from_slice(&rec);
         let completed = done_games.fetch_add(1, Ordering::Relaxed) + 1;
 
         if local_buf.len() >= 64 * 1024 || completed % 500 == 0 || completed == total_games {
             let mut guard = sink.lock().unwrap();
             guard.0.write_all(&local_buf).expect("write datagen chunk");
-            guard.1 += local_buf.len() / 36;
+            guard.1 += local_buf.len() / rec_size;
             let total_pos = guard.1;
             drop(guard);
             local_buf.clear();
@@ -323,7 +343,7 @@ fn datagen_worker(
     if !local_buf.is_empty() {
         let mut guard = sink.lock().unwrap();
         guard.0.write_all(&local_buf).expect("flush datagen tail");
-        guard.1 += local_buf.len() / 36;
+        guard.1 += local_buf.len() / rec_size;
     }
 }
 
@@ -335,6 +355,8 @@ fn run_datagen(args: &[String], use_nnue: bool, eval_file: &str) {
     let opening_plies = arg_usize(args, "--opening-plies", DATAGEN_OPENING_PLIES).min(24);
     let out_path = arg_string(args, "--out", "data/rust-datagen.bin");
     let seed = arg_u64(args, "--seed", 12345);
+    let format = arg_string(args, "--format", "ndd1");
+    let ndd2 = format.eq_ignore_ascii_case("ndd2");
 
     if use_nnue {
         if try_load_nnue(eval_file) {
@@ -361,7 +383,7 @@ fn run_datagen(args: &[String], use_nnue: bool, eval_file: &str) {
     }
     let tmp_path = format!("{}.tmp", out_path);
     let mut file = fs::File::create(&tmp_path).expect("create datagen output");
-    file.write_all(b"NDD1").unwrap();
+    file.write_all(if ndd2 { b"NDD2" } else { b"NDD1" }).unwrap();
     file.write_all(&0u32.to_le_bytes()).unwrap();
     let sink = Mutex::new((BufWriter::with_capacity(1 << 20, file), 0usize));
     let done_games = AtomicUsize::new(0);
@@ -383,7 +405,7 @@ fn run_datagen(args: &[String], use_nnue: bool, eval_file: &str) {
             let sink_ref = &sink;
             let done_ref = &done_games;
             handles.push(s.spawn(move || {
-                datagen_worker(g, tseed, limits, opening_plies, games, sink_ref, done_ref, t0)
+                datagen_worker(g, tseed, limits, opening_plies, games, sink_ref, done_ref, t0, ndd2)
             }));
         }
         for h in handles {
@@ -528,7 +550,11 @@ fn run_nnue_parity(path: &str) {
     ];
     for fen in fens {
         let b = Board::from_fen(fen);
-        println!("PARITY {} | {}", eval_nnue_white_pov(&b), fen);
+        let (wpov, vol) = eval_nnue_white_pov_with_vol(&b);
+        println!("PARITY {} | {}", wpov, fen);
+        if nnue_has_volatility() {
+            println!("PARITY_VOL {} | {}", vol, fen);
+        }
     }
 
     // Also verify lazy accumulator stack matches fresh full recompute across a 24-ply sequence!
@@ -549,15 +575,17 @@ fn run_nnue_parity(path: &str) {
 
         // Deliberately skip calling eval on odd plies to test multi-ply lazy resolution!
         if ply % 2 == 1 {
-            let lazy_stm = eng.acc.eval_stm(ply + 1, &b);
+            let (lazy_stm, lazy_vol) = eng.acc.eval_stm_with_vol(ply + 1, &b);
             let lazy_wpov = if b.stm as usize == WHITE { lazy_stm } else { -lazy_stm };
-            let fresh_wpov = eval_nnue_white_pov(&b);
-            assert_eq!(
-                lazy_wpov, fresh_wpov,
-                "LAZY ACC MISMATCH at ply {}: lazy={} fresh={}",
+            let (fresh_wpov, fresh_vol) = eval_nnue_white_pov_with_vol(&b);
+            assert!(
+                lazy_wpov == fresh_wpov && lazy_vol == fresh_vol,
+                "LAZY ACC MISMATCH at ply {}: lazy=({},{}) fresh=({},{})",
                 ply + 1,
                 lazy_wpov,
-                fresh_wpov
+                lazy_vol,
+                fresh_wpov,
+                fresh_vol
             );
             println!("LINE_PLY {} {} {}", ply + 1, uci, lazy_wpov);
         }

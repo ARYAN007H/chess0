@@ -15,7 +15,9 @@ pub mod zobrist;
 use crate::attacks::init_attacks;
 use crate::board::Board;
 use crate::movegen::gen_legal;
-use crate::nnue::{clear_nnue, eval_nnue_white_pov, load_nnue_bytes, nnue_loaded};
+use crate::nnue::{
+    clear_nnue, eval_nnue_white_pov, eval_nnue_white_pov_with_vol, load_nnue_bytes, nnue_loaded,
+};
 use crate::perft::{perft_bulk, perft_nobulk_undo, verify_cpw_suite};
 use crate::search::{engine_mut, MultiPvEntry, SearchLimits, MAX_PLY};
 use crate::types::MoveList;
@@ -393,6 +395,18 @@ pub extern "C" fn wasm_eval_bench_pos(pos_id: u32) -> i32 {
     };
     let b = Board::from_fen(fen);
     eval_nnue_white_pov(&b)
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_eval_bench_vol(idx: u32) -> i32 {
+    let fens = [
+        Board::STARTPOS_FEN,
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+    ];
+    let fen = fens[(idx as usize) % fens.len()];
+    let b = Board::from_fen(fen);
+    eval_nnue_white_pov_with_vol(&b).1
 }
 
 #[no_mangle]

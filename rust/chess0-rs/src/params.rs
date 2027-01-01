@@ -125,4 +125,7 @@ define_tunable_params! {
     tm_node_slope,      "tm_node_slope",     105,   40,   160,  10,   false;
     tm_drop_scale,      "tm_drop_scale",      40,   10,   100,   6,   false;
     asp_delta,          "asp_delta",          18,    8,    40,   3,   false;
+    rfp_vol_w,          "rfp_vol_w",          10,    0,    40,   4,   false;
+    lmr_vol_w,          "lmr_vol_w",         128,    0,   512,  32,   false;
+    tm_vol_w,           "tm_vol_w",           30,    0,   100,   8,   false;
 }
