@@ -9,8 +9,8 @@ use chess0_rs::types::{Move, MoveList, NONE, WHITE};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::{self, BufRead, BufWriter, Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -138,7 +138,7 @@ fn write_datagen_record(out: &mut Vec<u8>, board: &Board, score: i32) {
     out[start + 35] = 0;
 }
 
-fn play_datagen_game(eng: &mut EngineState, rng: &mut SplitMix64, limits: SearchLimits) -> Vec<u8> {
+fn play_datagen_game(eng: &mut EngineState, rng: &mut SplitMix64, limits: SearchLimits, opening_plies: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut board;
     let mut hashes;
@@ -150,7 +150,7 @@ fn play_datagen_game(eng: &mut EngineState, rng: &mut SplitMix64, limits: Search
         rep = HashMap::new();
         rep.insert(board.hash, 1u16);
         let mut opening_ok = true;
-        for _ in 0..DATAGEN_OPENING_PLIES {
+        for _ in 0..opening_plies {
             let mut list = MoveList::new();
             gen_legal(&board, &mut list);
             if list.len == 0 {
@@ -171,7 +171,7 @@ fn play_datagen_game(eng: &mut EngineState, rng: &mut SplitMix64, limits: Search
     let mut result_white: Option<f64> = None;
     let mut low_count = 0u32;
     let mut high_count = 0u32;
-    let mut ply = DATAGEN_OPENING_PLIES;
+    let mut ply = opening_plies;
 
     while ply < DATAGEN_MAX_PLIES {
         if board.halfmove >= 100
@@ -204,7 +204,7 @@ fn play_datagen_game(eng: &mut EngineState, rng: &mut SplitMix64, limits: Search
             break;
         }
 
-        if ply >= DATAGEN_OPENING_PLIES
+        if ply >= opening_plies
             && !board.in_check()
             && !res.best_move.is_capture()
             && !res.best_move.is_promo()
@@ -274,17 +274,55 @@ fn play_datagen_game(eng: &mut EngineState, rng: &mut SplitMix64, limits: Search
     out
 }
 
-fn datagen_worker(games: usize, seed: u64, limits: SearchLimits) -> Vec<u8> {
+fn datagen_worker(
+    games: usize,
+    seed: u64,
+    limits: SearchLimits,
+    opening_plies: usize,
+    total_games: usize,
+    sink: &Mutex<(BufWriter<fs::File>, usize)>,
+    done_games: &AtomicUsize,
+    t0: Instant,
+) {
     let mut eng = EngineState::new_boxed();
     // Helper-style id so concurrent new_game() calls never wipe SHARED_TT.
     eng.thread_id = 1;
     eng.external_stop = None;
     let mut rng = SplitMix64::new(seed);
-    let mut out = Vec::new();
+    let mut local_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+
     for _ in 0..games {
-        out.extend_from_slice(&play_datagen_game(&mut eng, &mut rng, limits));
+        let rec = play_datagen_game(&mut eng, &mut rng, limits, opening_plies);
+        local_buf.extend_from_slice(&rec);
+        let completed = done_games.fetch_add(1, Ordering::Relaxed) + 1;
+
+        if local_buf.len() >= 64 * 1024 || completed % 500 == 0 || completed == total_games {
+            let mut guard = sink.lock().unwrap();
+            guard.0.write_all(&local_buf).expect("write datagen chunk");
+            guard.1 += local_buf.len() / 36;
+            let total_pos = guard.1;
+            drop(guard);
+            local_buf.clear();
+
+            if completed % 500 == 0 || completed == total_games {
+                let dt = t0.elapsed().as_secs_f64().max(1e-6);
+                println!(
+                    "datagen: {}/{} games | {} pos | {:.0} pos/s | {:.1} games/s",
+                    completed,
+                    total_games,
+                    total_pos,
+                    total_pos as f64 / dt,
+                    completed as f64 / dt
+                );
+            }
+        }
     }
-    out
+
+    if !local_buf.is_empty() {
+        let mut guard = sink.lock().unwrap();
+        guard.0.write_all(&local_buf).expect("flush datagen tail");
+        guard.1 += local_buf.len() / 36;
+    }
 }
 
 fn run_datagen(args: &[String], use_nnue: bool, eval_file: &str) {
@@ -292,6 +330,7 @@ fn run_datagen(args: &[String], use_nnue: bool, eval_file: &str) {
     let nodes = arg_u64(args, "--nodes", 5000).max(1);
     let depth = arg_i32(args, "--depth", 0).max(0);
     let threads = arg_usize(args, "--threads", 4).max(1);
+    let opening_plies = arg_usize(args, "--opening-plies", DATAGEN_OPENING_PLIES).min(24);
     let out_path = arg_string(args, "--out", "data/rust-datagen.bin");
     let seed = arg_u64(args, "--seed", 12345);
 
@@ -313,31 +352,6 @@ fn run_datagen(args: &[String], use_nnue: bool, eval_file: &str) {
         SearchLimits { max_depth: 0, soft_ms: 0, hard_ms: 0, max_nodes: nodes }
     };
 
-    SHARED_TT.clear();
-    let t0 = Instant::now();
-    let workers = threads.min(games);
-    let mut per_thread = vec![0usize; workers];
-    for t in 0..workers {
-        per_thread[t] = games / workers + if t < games % workers { 1 } else { 0 };
-    }
-
-    let mut parts: Vec<Vec<u8>> = Vec::with_capacity(workers);
-    std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(workers);
-        for (t, &g) in per_thread.iter().enumerate() {
-            let tseed = seed
-                .wrapping_add((t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-                .wrapping_add(0xD1B5_4A32_D192_ED03);
-            handles.push(s.spawn(move || datagen_worker(g, tseed, limits)));
-        }
-        for h in handles {
-            parts.push(h.join().expect("datagen worker panicked"));
-        }
-    });
-
-    let total_bytes: usize = parts.iter().map(|v| v.len()).sum();
-    let total_positions = total_bytes / 36;
-
     if let Some(parent) = std::path::Path::new(&out_path).parent() {
         if !parent.as_os_str().is_empty() {
             let _ = fs::create_dir_all(parent);
@@ -346,10 +360,41 @@ fn run_datagen(args: &[String], use_nnue: bool, eval_file: &str) {
     let tmp_path = format!("{}.tmp", out_path);
     let mut file = fs::File::create(&tmp_path).expect("create datagen output");
     file.write_all(b"NDD1").unwrap();
-    file.write_all(&(total_positions as u32).to_le_bytes()).unwrap();
-    for p in &parts {
-        file.write_all(p).unwrap();
+    file.write_all(&0u32.to_le_bytes()).unwrap();
+    let sink = Mutex::new((BufWriter::with_capacity(1 << 20, file), 0usize));
+    let done_games = AtomicUsize::new(0);
+
+    SHARED_TT.clear();
+    let t0 = Instant::now();
+    let workers = threads.min(games);
+    let mut per_thread = vec![0usize; workers];
+    for t in 0..workers {
+        per_thread[t] = games / workers + if t < games % workers { 1 } else { 0 };
     }
+
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for (t, &g) in per_thread.iter().enumerate() {
+            let tseed = seed
+                .wrapping_add((t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                .wrapping_add(0xD1B5_4A32_D192_ED03);
+            let sink_ref = &sink;
+            let done_ref = &done_games;
+            handles.push(s.spawn(move || {
+                datagen_worker(g, tseed, limits, opening_plies, games, sink_ref, done_ref, t0)
+            }));
+        }
+        for h in handles {
+            h.join().expect("datagen worker panicked");
+        }
+    });
+
+    let (mut writer, total_positions) = sink.into_inner().unwrap();
+    writer.flush().unwrap();
+    let mut file = writer.into_inner().expect("unwrap datagen file");
+    file.seek(SeekFrom::Start(4)).unwrap();
+    let count_u32 = u32::try_from(total_positions).unwrap_or(u32::MAX);
+    file.write_all(&count_u32.to_le_bytes()).unwrap();
     file.flush().unwrap();
     drop(file);
     fs::rename(&tmp_path, &out_path).expect("rename datagen output");

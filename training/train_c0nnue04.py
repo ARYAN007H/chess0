@@ -75,6 +75,16 @@ HF_TEST80_9B = [
     "https://huggingface.co/datasets/official-stockfish/master-binpacks/resolve/main/fishpack32.binpack",
 ]
 
+HF_TEST80_FT = [
+    "https://huggingface.co/datasets/linrock/test80-2024/resolve/main/test80-2024-06-jun-2tb7p.min-v2.v6.binpack.zst",
+    "https://huggingface.co/datasets/official-stockfish/master-binpacks/resolve/main/fishpack32.binpack",
+    "https://huggingface.co/datasets/linrock/test80-2024/resolve/main/test80-2024-05-may-2tb7p.min-v2.v6.binpack.zst",
+    "https://huggingface.co/datasets/linrock/test80-2024/resolve/main/test80-2024-04-apr-2tb7p.min-v2.v6.binpack.zst",
+    "https://huggingface.co/datasets/linrock/test80-2024/resolve/main/test80-2024-03-mar-2tb7p.min-v2.v6.binpack.zst",
+    "https://huggingface.co/datasets/linrock/test80-2024/resolve/main/test80-2024-02-feb-2tb7p.min-v2.v6.binpack.zst",
+    "https://huggingface.co/datasets/linrock/test80-2024/resolve/main/test80-2024-01-jan-2tb7p.min-v2.v6.binpack.zst",
+]
+
 PIECE_CHAR_MAP = {
     "P": 0, "N": 1, "B": 2, "R": 3, "Q": 4, "K": 5,
     "p": 6, "n": 7, "b": 8, "r": 9, "q": 10, "k": 11,
@@ -456,9 +466,10 @@ class C0NNUE04(nn.Module):
     def _accumulate(self, idx: torch.Tensor) -> torch.Tensor:
         acc = self.emb(idx)
         if self.factorizer:
-            acc = acc + self.emb_ps(self.ps_lut[idx])
+            idx_l = idx.long() if idx.dtype != torch.int64 else idx
+            acc = acc + self.emb_ps(self.ps_lut[idx_l])
             if hasattr(self, "emb_hk8"):
-                acc = acc + self.emb_hk8(self.hk8_lut[idx])
+                acc = acc + self.emb_hk8(self.hk8_lut[idx_l])
         return acc + self.b1
 
     @torch.no_grad()
@@ -501,28 +512,38 @@ class C0NNUE04(nn.Module):
 class WeightEMA:
     def __init__(self, model: nn.Module, decay: float):
         self.decay = decay
-        self.shadow = {k: v.detach().clone() for k, v in model.state_dict().items() if v.is_floating_point()}
+        self.names: List[str] = []
+        self.params: List[torch.Tensor] = []
+        self.shadows: List[torch.Tensor] = []
+        for k, v in model.named_parameters():
+            if v.is_floating_point():
+                self.names.append(k)
+                self.params.append(v)
+                self.shadows.append(v.detach().clone())
 
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
-        if self.decay <= 0.0:
+        if self.decay <= 0.0 or not self.shadows:
             return
-        for k, v in model.state_dict().items():
-            if k in self.shadow:
-                self.shadow[k].mul_(self.decay).add_(v.detach(), alpha=1.0 - self.decay)
+        torch._foreach_mul_(self.shadows, self.decay)
+        torch._foreach_add_(self.shadows, self.params, alpha=1.0 - self.decay)
 
     def copy_to(self, model: nn.Module) -> None:
         current = model.state_dict()
-        current.update(self.shadow)
+        for k, s in zip(self.names, self.shadows):
+            current[k] = s
         model.load_state_dict(current, strict=True)
 
     def state_dict(self):
-        return {k: v.detach().cpu().clone() for k, v in self.shadow.items()}
+        return {k: s.detach().cpu().clone() for k, s in zip(self.names, self.shadows)}
 
     def load_state_dict(self, state, device) -> None:
-        for k, v in state.items():
-            if k in self.shadow:
-                self.shadow[k] = v.detach().to(device=self.shadow[k].device, dtype=self.shadow[k].dtype).clone()
+        for i, k in enumerate(self.names):
+            if k in state:
+                v = state[k]
+                self.shadows[i] = v.detach().to(
+                    device=self.shadows[i].device, dtype=self.shadows[i].dtype
+                ).clone()
 
 
 # ---------------------------------------------------------------------------
@@ -651,6 +672,32 @@ def load_v4_bin(path: str):
     return inp, h1, buckets, qa, qb, scale, w1, b1, w2, b2
 
 
+def init_model_from_v4_bin(model: C0NNUE04, bin_path: str) -> None:
+    """Bit-exact float32 initialization from a quantized C0NNUE04 .bin file."""
+    inp, h1, buckets, qa, qb, scale, w1, b1, w2, b2 = load_v4_bin(bin_path)
+    if inp != model.inp or h1 != model.h1 or buckets != model.buckets:
+        raise SystemExit(
+            f"--init-from-bin shape mismatch: bin=({inp},{h1},{buckets}) "
+            f"model=({model.inp},{model.h1},{model.buckets})"
+        )
+    if qa != QA or qb != QB or scale != SCALE:
+        raise SystemExit(f"--init-from-bin quant mismatch: ({qa},{qb},{scale}) != ({QA},{QB},{SCALE})")
+    if model.factorizer:
+        raise SystemExit(
+            "--init-from-bin requires --no-factorizer so folded W1 weights are not clipped to W1_CLIP/3"
+        )
+    with torch.no_grad():
+        model.emb.weight[:inp].copy_(
+            torch.from_numpy(w1.astype(np.float32) / float(QA)).to(model.emb.weight.device)
+        )
+        model.emb.weight[inp].zero_()
+        model.b1.copy_(torch.from_numpy(b1.astype(np.float32) / float(QA)).to(model.b1.device))
+        model.w2.copy_(torch.from_numpy(w2.astype(np.float32) / float(QB)).to(model.w2.device))
+        model.b2.copy_(
+            torch.from_numpy(b2.astype(np.float32) / float(QA * QB)).to(model.b2.device)
+        )
+
+
 def eval_v4_int_white_pov(bin_path: str, fen: str) -> int:
     """Bit-exact Python mirror of rust/chess0-rs/src/nnue.rs eval_v4_bucket."""
     inp, h1, buckets, qa, qb, scale, w1, b1, w2, b2 = load_v4_bin(bin_path)
@@ -746,6 +793,8 @@ def resolve_hf_manifest(spec: str) -> List[str]:
     spec = spec.strip()
     if spec == "test80-9b":
         return list(HF_TEST80_9B)
+    if spec == "test80-ft":
+        return list(HF_TEST80_FT)
     return [u.strip() for u in spec.split(",") if u.strip()]
 
 
@@ -845,11 +894,13 @@ class FeederBatchPrefetcher:
                 n = self.feeder.next_batch(self.ptr, self.batch, fu, ft, ob, cp, wdl)
                 if n <= 0:
                     break
-                t_fu = torch.from_numpy(fu[:n].astype(np.int64).copy())
-                t_ft = torch.from_numpy(ft[:n].astype(np.int64).copy())
-                t_ob = torch.from_numpy(ob[:n].astype(np.int64).copy())
-                t_cp = torch.from_numpy(cp[:n].astype(np.float32).copy())
-                t_wdl = torch.from_numpy(wdl[:n].astype(np.float32).copy() * 0.5)
+                # HalfK32 max index is 24576 <= 32767 (int16::MAX), so int16 view is lossless
+                # and cuts PCIe H2D transfer by 4x vs int64 while avoiding triple CPU copies.
+                t_fu = torch.from_numpy(fu[:n].view(np.int16).copy())
+                t_ft = torch.from_numpy(ft[:n].view(np.int16).copy())
+                t_ob = torch.from_numpy(ob[:n].copy())
+                t_cp = torch.from_numpy(cp[:n].copy())
+                t_wdl = torch.from_numpy(wdl[:n].copy())
                 if self.pin_memory:
                     t_fu = t_fu.pin_memory()
                     t_ft = t_ft.pin_memory()
@@ -892,6 +943,67 @@ class FeederBatchPrefetcher:
                 self.q.get_nowait()
             except queue.Empty:
                 break
+
+
+class CyclingFeeder:
+    """Auto-looping shuffled feeder for continuously mixing local DAgger/self-play NDD1 data."""
+
+    def __init__(
+        self,
+        feeder: FeederLib,
+        paths: List[str],
+        king_buckets: int,
+        out_buckets: int,
+        threads: int,
+        reservoir: int,
+        batch_size: int,
+        pin_memory: bool,
+        seed: int,
+    ):
+        self.feeder = feeder
+        self.paths = paths
+        self.king_buckets = king_buckets
+        self.out_buckets = out_buckets
+        self.threads = max(1, threads)
+        self.reservoir = max(1024, reservoir)
+        self.batch_size = max(1, batch_size)
+        self.pin_memory = pin_memory
+        self.seed = seed
+        self.ptr = None
+        self.pref: Optional[FeederBatchPrefetcher] = None
+        self.it = None
+        self._open()
+
+    def _open(self) -> None:
+        self._close_inner()
+        self.ptr = self.feeder.create(
+            self.paths, self.king_buckets, self.out_buckets, self.threads, self.reservoir, self.seed
+        )
+        self.pref = FeederBatchPrefetcher(self.feeder, self.ptr, self.batch_size, self.pin_memory)
+        self.it = iter(self.pref)
+
+    def _close_inner(self) -> None:
+        if self.pref is not None:
+            self.pref.close()
+            self.pref = None
+        if self.ptr is not None:
+            self.feeder.destroy(self.ptr)
+            self.ptr = None
+        self.it = None
+
+    def next_batch(self):
+        for _ in range(2):
+            if self.it is None:
+                self._open()
+            batch = next(self.it, None)
+            if batch is not None:
+                return batch
+            self.seed += 100003
+            self._open()
+        return None
+
+    def close(self) -> None:
+        self._close_inner()
 
 
 def download_shard(url: str, dest: str) -> None:
@@ -962,6 +1074,9 @@ def main():
     ap.add_argument("--max-hours", type=float, default=11.2)
     ap.add_argument("--feeder-threads", type=int, default=4)
     ap.add_argument("--reservoir", type=int, default=1_048_576)
+    ap.add_argument("--init-from-bin", default="", help="Init float weights bit-exactly from C0NNUE04 .bin (requires --no-factorizer)")
+    ap.add_argument("--mix-local", default="", help="Local NDD1/binpack file(s) continuously mixed into streaming batches (DAgger)")
+    ap.add_argument("--mix-ratio", type=float, default=0.20, help="Fraction of each batch from --mix-local (0.0..0.9)")
     args = ap.parse_args()
 
     if args.h1 <= 0 or args.h1 > 512 or (args.h1 % 16) != 0:
@@ -1018,11 +1133,22 @@ def main():
         dev = torch.device(f"cuda:{LOCAL_RANK}")
     else:
         dev = torch.device("cuda:0" if use_cuda else "cpu")
+    gloo_pg = None
+    if use_cuda:
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+    if WORLD_SIZE > 1:
+        gloo_pg = dist.new_group(backend="gloo", timeout=datetime.timedelta(minutes=30))
     use_amp = use_cuda and not args.no_amp
 
     base_model = C0NNUE04(
         inp=inp, h1=args.h1, buckets=args.buckets, factorizer=args.factorizer
     ).to(dev)
+
+    if args.init_from_bin and not args.resume:
+        init_model_from_v4_bin(base_model, args.init_from_bin)
+        if is_main:
+            print(f"initialized C0NNUE04 float weights bit-exactly from {args.init_from_bin}")
 
     start_step = 0
     start_epoch = 0
@@ -1056,11 +1182,24 @@ def main():
     else:
         model = nn.DataParallel(base_model) if n_gpus > 1 else base_model
 
-    opt = torch.optim.AdamW(
-        adamw_param_groups(base_model, args.weight_decay),
-        lr=args.lr,
-        betas=(0.9, 0.999),
-    )
+    adamw_kwargs = dict(lr=args.lr, betas=(0.9, 0.999))
+    if use_cuda:
+        try:
+            opt = torch.optim.AdamW(
+                adamw_param_groups(base_model, args.weight_decay),
+                fused=True,
+                **adamw_kwargs,
+            )
+        except (TypeError, RuntimeError):
+            opt = torch.optim.AdamW(
+                adamw_param_groups(base_model, args.weight_decay),
+                **adamw_kwargs,
+            )
+    else:
+        opt = torch.optim.AdamW(
+            adamw_param_groups(base_model, args.weight_decay),
+            **adamw_kwargs,
+        )
     if resume_opt is not None:
         opt.load_state_dict(resume_opt)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
@@ -1087,12 +1226,22 @@ def main():
             return cosine_lr(step, total, args.lr, args.lr_min)
         return wsd_lr(step, total, args.warmup_steps, args.decay_frac, args.lr, args.lr_min)
 
-    def train_step(fu, ft, ob, yb, wb, step, total_steps) -> Tuple[float, int]:
+    def train_step(fu, ft, ob, yb, wb, step, total_steps) -> Tuple[torch.Tensor, int]:
         fu = fu.to(dev, non_blocking=True)
         ft = ft.to(dev, non_blocking=True)
         ob = ob.to(dev, non_blocking=True)
         yb = yb.to(dev, non_blocking=True)
         wb_d = wb.to(dev, non_blocking=True) if wb is not None else None
+        if fu.dtype != torch.int32 and fu.dtype != torch.int64:
+            fu = fu.to(torch.int32)
+        if ft.dtype != torch.int32 and ft.dtype != torch.int64:
+            ft = ft.to(torch.int32)
+        if ob.dtype != torch.int64:
+            ob = ob.to(torch.int64)
+        if yb.dtype != torch.float32:
+            yb = yb.to(torch.float32)
+        if wb_d is not None and wb_d.dtype != torch.float32:
+            wb_d = wb_d.to(torch.float32) * 0.5
         set_lr(opt, current_lr(step, total_steps))
         opt.zero_grad(set_to_none=True)
         with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
@@ -1104,7 +1253,7 @@ def main():
         base_model.clamp_weights_()
         if ema is not None and ((step + 1) % 8 == 0):
             ema.update(base_model)
-        return float(loss.item()), int(fu.size(0))
+        return loss.detach(), int(fu.size(0))
 
     def export_weights():
         if not is_main:
@@ -1160,12 +1309,33 @@ def main():
 
         per_rank_batch = max(1, args.batch // WORLD_SIZE) if WORLD_SIZE > 1 else args.batch
         feeder_threads = max(1, args.feeder_threads // WORLD_SIZE) if WORLD_SIZE > 1 else args.feeder_threads
+        mix_paths = expand_local_paths(args.mix_local) if args.mix_local else []
+        mixer: Optional[CyclingFeeder] = None
+        main_batch = per_rank_batch
+        if mix_paths and 0.0 < args.mix_ratio < 0.95:
+            mix_batch = max(1, int(round(per_rank_batch * args.mix_ratio)))
+            main_batch = max(1, per_rank_batch - mix_batch)
+            mixer = CyclingFeeder(
+                feeder,
+                mix_paths,
+                king_buckets,
+                args.buckets,
+                max(1, feeder_threads // 2),
+                min(args.reservoir, 262_144),
+                mix_batch,
+                use_cuda,
+                args.seed + RANK * 31337 + 777,
+            )
+            if is_main:
+                print(
+                    f"DAgger mix active: {mix_paths} | main_batch={main_batch} + mix_batch={mix_batch} per rank"
+                )
 
         def ddp_any_flag(flag: bool) -> bool:
             if WORLD_SIZE <= 1:
                 return flag
-            t = torch.tensor([1 if flag else 0], dtype=torch.int32, device=dev)
-            dist.all_reduce(t, op=dist.ReduceOp.MAX)
+            t = torch.tensor([1 if flag else 0], dtype=torch.int32)
+            dist.all_reduce(t, op=dist.ReduceOp.MAX, group=gloo_pg)
             return int(t.item()) != 0
 
         def run_paths(paths: List[str]) -> bool:
@@ -1174,11 +1344,11 @@ def main():
             ptr = feeder.create(
                 paths, king_buckets, args.buckets, feeder_threads, args.reservoir, seed
             )
-            pref = FeederBatchPrefetcher(feeder, ptr, per_rank_batch, use_cuda)
+            pref = FeederBatchPrefetcher(feeder, ptr, main_batch, use_cuda)
             try:
                 model.train()
                 t0 = time.perf_counter()
-                loss_sum = 0.0
+                loss_accum = torch.zeros((), dtype=torch.float64, device=dev)
                 seen = 0
                 it = iter(pref)
                 while True:
@@ -1190,9 +1360,8 @@ def main():
                         flags = torch.tensor(
                             [0 if (batch is not None and not stop_now) else 1, 1 if stop_now else 0],
                             dtype=torch.int32,
-                            device=dev,
                         )
-                        dist.all_reduce(flags, op=dist.ReduceOp.MAX)
+                        dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=gloo_pg)
                         if int(flags[1].item()) != 0:
                             return False
                         if int(flags[0].item()) != 0:
@@ -1203,19 +1372,28 @@ def main():
                         if batch is None:
                             break
                     fu, ft, ob, yb, wb = batch
+                    if mixer is not None:
+                        mb = mixer.next_batch()
+                        if mb is not None:
+                            mfu, mft, mob, myb, mwb = mb
+                            fu = torch.cat([fu, mfu], dim=0)
+                            ft = torch.cat([ft, mft], dim=0)
+                            ob = torch.cat([ob, mob], dim=0)
+                            yb = torch.cat([yb, myb], dim=0)
+                            wb = torch.cat([wb, mwb], dim=0)
                     loss_v, bs = train_step(fu, ft, ob, yb, wb, step, total_steps)
                     step += 1
                     global_bs = bs * WORLD_SIZE
                     positions_seen += global_bs
                     super_seen += global_bs
-                    loss_sum += loss_v * bs
+                    loss_accum += loss_v.to(torch.float64) * bs
                     seen += bs
                     if super_seen >= args.superbatch_size:
                         dt = max(1e-6, time.perf_counter() - t0)
                         raw, kept = feeder.stats(ptr)
                         if is_main:
                             print(
-                                f"superbatch | pos {positions_seen:,} | loss {loss_sum / max(1, seen):.6f} | "
+                                f"superbatch | pos {positions_seen:,} | loss {float(loss_accum.item()) / max(1, seen):.6f} | "
                                 f"lr {current_lr(step, total_steps):.2e} | {(seen * WORLD_SIZE) / dt:,.0f} pos/s | "
                                 f"feeder raw={raw:,} kept={kept:,}"
                             )
@@ -1223,59 +1401,63 @@ def main():
                         export_weights()
                         super_seen = 0
                         t0 = time.perf_counter()
-                        loss_sum = 0.0
+                        loss_accum.zero_()
                         seen = 0
                 return True
             finally:
                 pref.close()
                 feeder.destroy(ptr)
 
-        ok = True
-        if local_paths:
-            ok = run_paths(local_paths)
-        if ok and hf_urls:
-            pass_idx = start_pass_idx
-            first_pass = True
-            while ok and (target <= 0 or positions_seen < target):
-                if ddp_any_flag(time.perf_counter() >= deadline):
-                    ok = False
-                    break
-                begin = start_shard_idx if first_pass else 0
-                first_pass = False
-                stream_cursor["pass_idx"] = pass_idx
-                for shard_idx in range(begin, len(hf_urls)):
-                    stream_cursor["shard_idx"] = shard_idx
+        try:
+            ok = True
+            if local_paths:
+                ok = run_paths(local_paths)
+            if ok and hf_urls:
+                pass_idx = start_pass_idx
+                first_pass = True
+                while ok and (target <= 0 or positions_seen < target):
                     if ddp_any_flag(time.perf_counter() >= deadline):
                         ok = False
                         break
-                    if target and positions_seen >= target:
-                        break
-                    url = hf_urls[shard_idx]
-                    name = url.rstrip("/").split("/")[-1]
-                    dest = os.path.join(args.scratch_dir, name)
-                    if is_main:
-                        print(f"download pass={pass_idx} shard={shard_idx} {url} -> {dest}")
-                        download_shard(url, dest)
-                    if WORLD_SIZE > 1:
-                        dist.barrier()
-                    ok = run_paths([dest])
-                    if WORLD_SIZE > 1:
-                        dist.barrier()
-                    if is_main:
-                        try:
-                            os.remove(dest)
-                        except OSError:
-                            pass
+                    begin = start_shard_idx if first_pass else 0
+                    first_pass = False
+                    stream_cursor["pass_idx"] = pass_idx
+                    for shard_idx in range(begin, len(hf_urls)):
+                        stream_cursor["shard_idx"] = shard_idx
+                        if ddp_any_flag(time.perf_counter() >= deadline):
+                            ok = False
+                            break
+                        if target and positions_seen >= target:
+                            break
+                        url = hf_urls[shard_idx]
+                        name = url.rstrip("/").split("/")[-1]
+                        dest = os.path.join(args.scratch_dir, name)
+                        if is_main:
+                            print(f"download pass={pass_idx} shard={shard_idx} {url} -> {dest}")
+                            download_shard(url, dest)
+                        if WORLD_SIZE > 1:
+                            dist.barrier()
+                        ok = run_paths([dest])
+                        if WORLD_SIZE > 1:
+                            dist.barrier()
+                        if is_main:
+                            try:
+                                os.remove(dest)
+                            except OSError:
+                                pass
+                        if not ok:
+                            break
                     if not ok:
                         break
-                if not ok:
-                    break
-                if target and positions_seen >= target:
-                    break
-                pass_idx += 1
-                start_shard_idx = 0
-                stream_cursor["shard_idx"] = 0
-                stream_cursor["pass_idx"] = pass_idx
+                    if target and positions_seen >= target:
+                        break
+                    pass_idx += 1
+                    start_shard_idx = 0
+                    stream_cursor["shard_idx"] = 0
+                    stream_cursor["pass_idx"] = pass_idx
+        finally:
+            if mixer is not None:
+                mixer.close()
 
         save_checkpoint(step, positions_seen)
         export_weights()
@@ -1340,7 +1522,7 @@ def main():
             loss_v, bs = train_step(fu, ft, ob, yb, wb, step, total_steps)
             step += 1
             positions_seen += bs
-            loss_sum += loss_v * bs
+            loss_sum += float(loss_v.item()) * bs
             seen += bs
 
         dt = max(1e-6, time.perf_counter() - t0)
