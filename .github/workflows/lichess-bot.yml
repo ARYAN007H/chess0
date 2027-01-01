@@ -49,6 +49,19 @@ jobs:
           echo "=== MEM ==="
           free -h
 
+      - name: Install lichess-bot
+        run: |
+          set -euo pipefail
+          rm -rf "$HOME/chess0-lichess"
+          git clone --depth 1 https://github.com/lichess-bot-devs/lichess-bot.git "$HOME/chess0-lichess"
+          cd "$HOME/chess0-lichess"
+          git fetch --depth 1 origin ab61b517da569bcc2d6215d7f6c4368a12c899f5
+          git checkout --detach FETCH_HEAD
+          python3 -m venv venv
+          ./venv/bin/pip install --upgrade pip
+          ./venv/bin/pip install -r requirements.txt
+          ./venv/bin/python -c 'import chess, yaml, requests; print("python_env_ok")'
+
       - name: Download NNUE Net & Build Native Unleashed LLVM PGO Binary (BMI2 PEXT + THP + Persistent SMP)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -82,21 +95,6 @@ jobs:
           "$BIN" bench-smp 12 "$(nproc)"
           printf "uci\nsetoption name Threads value %s\nsetoption name Hash value 1024\nsetoption name Move Overhead value 150\nisready\nposition startpos\ngo depth 10\nquit\n" "$(nproc)" \
             | timeout 25s "$BIN" | grep -E "id name|readyok|bestmove"
-
-      - name: Install lichess-bot
-        run: |
-          set -euo pipefail
-          git clone --depth 1 https://github.com/lichess-bot-devs/lichess-bot.git "$HOME/chess0-lichess-src"
-          shopt -s dotglob
-          mv "$HOME/chess0-lichess-src"/* "$HOME/chess0-lichess/"
-          rmdir "$HOME/chess0-lichess-src"
-          cd "$HOME/chess0-lichess"
-          git fetch --depth 1 origin ab61b517da569bcc2d6215d7f6c4368a12c899f5
-          git checkout --detach FETCH_HEAD
-          python3 -m venv venv
-          ./venv/bin/pip install --upgrade pip
-          ./venv/bin/pip install -r requirements.txt
-          ./venv/bin/python -c 'import chess, yaml, requests; print("python_env_ok")'
 
       - name: Cycle Matchmaking Through Blitz, Bullet, and Rapid
         run: |
@@ -292,7 +290,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Start Next 6h Cycle
-        if: ${{ !cancelled() }}
+        if: ${{ success() }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

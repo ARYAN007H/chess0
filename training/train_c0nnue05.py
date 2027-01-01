@@ -692,7 +692,9 @@ def train_streaming(args) -> None:
             t_eval = torch.sigmoid(yb / args.wdl_scale)
             tgt = args.wdl_lambda * t_eval + (1.0 - args.wdl_lambda) * wb
             elem = torch.abs(p_wdl - tgt).pow(args.loss_power)
-            ev_loss = elem.mean()
+            # Supervise eval head strictly on the clean multi-billion Stockfish main stream
+            # so repeated on-policy NDD2 volatility slices never overfit or bias static eval.
+            ev_loss = elem[:split_at].mean() if split_at > 0 else elem.mean()
             loss = ev_loss
 
             if pred_vol is not None and vsw is not None and split_at > 0:

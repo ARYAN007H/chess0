@@ -3,12 +3,14 @@
 Kaggle 2xT4 Runner — Chess0 C0NNUE05 HalfK32-416 (10.23M) Dual-Head Eval+Volatility + PSQT Bypass.
 
 Pipeline:
-  1. Downloads best available C0NNUE04 10M release net (`nnue-v4-10m-ft` if published, else `nnue-v4-10m-rc1`).
+  1. Downloads proven C0NNUE04 10M baseline (`nnue-v4-10m-rc1`, ~3445 CCRL Blitz).
   2. Compiles native AVX2 `chess0-cli` and `libchess0_feeder.so`.
   3. Generates 25,000 on-policy Chess0-10M self-play games (~1.8M quiet NDD2 positions with
      exact `static_eval` + `swing_cp = |deep_cp - static_cp|` targets, O(1) RAM).
   4. Warm-starts C0NNUE05 bit-exactly (or auto-resumes from `/kaggle/input/**/*.pt`) and runs
-     zero-sync FP16 AMP `torchrun` 2xT4 DDP on 4.0B positions: 92% unseen `test80-ft` + 8% VRAM-resident NDD2.
+     zero-sync FP16 AMP `torchrun` 2xT4 DDP on 3.0B positions:
+     - 95% unseen `test80-ft` Stockfish stream supervising the Eval + PSQT heads cleanly (zero repetition)
+     - 5% VRAM-resident NDD2 slice supervising ONLY the Volatility head (zero self-play eval overfitting).
 """
 import glob
 import os
@@ -18,18 +20,8 @@ import sys
 REPO_OWNER = "ARYAN007H"
 REPO_NAME = "chess0"
 BRANCH = os.environ.get("CHESS0_BRANCH", "main")
-RELEASE_TAG = os.environ.get("CHESS0_NNUE_TAG", "")
-ASSET_NAME = os.environ.get("CHESS0_NNUE_ASSET", "")
-
-CANDIDATES = (
-    [(RELEASE_TAG, ASSET_NAME or "nnue-v4-halfk32-416-10m.bin")]
-    if RELEASE_TAG
-    else [
-        ("nnue-v4-10m-ft", "nnue-v4-halfk32-416-10m-ft.bin"),
-        ("nnue-v4-10m-ft", "nnue-v4-halfk32-416-10m.bin"),
-        ("nnue-v4-10m-rc1", "nnue-v4-halfk32-416-10m.bin"),
-    ]
-)
+RELEASE_TAG = os.environ.get("CHESS0_NNUE_TAG", "nnue-v4-10m-rc1")
+ASSET_NAME = os.environ.get("CHESS0_NNUE_ASSET", "nnue-v4-halfk32-416-10m.bin")
 
 REPO_URL = f"https://github.com/{REPO_OWNER}/{REPO_NAME}.git"
 REPO_DIR = "/kaggle/tmp/chess0"
@@ -56,15 +48,13 @@ def detect_gpu_count() -> int:
 
 
 def download_base_net() -> str:
-    last_rc = 1
-    for tag, asset in CANDIDATES:
-        url = f"https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{tag}/{asset}"
-        print(f"trying base net {tag}/{asset}", flush=True)
-        last_rc = run(f"curl -fSL --retry 3 --retry-delay 4 -o {BASE_BIN} {url}", check=False)
-        if last_rc == 0 and os.path.isfile(BASE_BIN) and os.path.getsize(BASE_BIN) > 1024 * 1024:
-            print(f"downloaded base C0NNUE04 net from {tag}/{asset}", flush=True)
-            return f"{tag}/{asset}"
-    raise SystemExit(f"failed to download base C0NNUE04 net (last curl rc={last_rc})")
+    url = f"https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{RELEASE_TAG}/{ASSET_NAME}"
+    print(f"downloading base C0NNUE04 net {RELEASE_TAG}/{ASSET_NAME}", flush=True)
+    rc = run(f"curl -fSL --retry 5 --retry-delay 5 -o {BASE_BIN} {url}", check=False)
+    if rc == 0 and os.path.isfile(BASE_BIN) and os.path.getsize(BASE_BIN) > 1024 * 1024:
+        print(f"downloaded base C0NNUE04 net from {RELEASE_TAG}/{ASSET_NAME}", flush=True)
+        return f"{RELEASE_TAG}/{ASSET_NAME}"
+    raise SystemExit(f"failed to download base C0NNUE04 net (curl rc={rc})")
 
 
 def main() -> None:
@@ -130,14 +120,14 @@ def main() -> None:
     cmd = (
         f"{launcher} {train_script} "
         f"--hf-manifest test80-ft "
-        f"--ndd2-vol {NDD2_BIN} --vol-mix-ratio 0.08 "
+        f"--ndd2-vol {NDD2_BIN} --vol-mix-ratio 0.05 "
         f"{init_or_resume} "
         f"--feeder-lib {feeder_lib} "
         f"--scratch-dir {SCRATCH_DIR} "
         f"--features halfk32 --h1 416 --buckets 8 "
-        f"--batch 16384 --lr 3.0e-4 --lr-min 1.0e-5 "
-        f"--schedule cosine --weight-decay 0.001 --vol-weight 0.05 --ema-decay 0.999 "
-        f"--total-positions 4000000000 --superbatch-size 100000000 --max-hours 9.8 "
+        f"--batch 16384 --lr 2.0e-4 --lr-min 1.0e-5 "
+        f"--schedule cosine --weight-decay 0.001 --vol-weight 0.04 --ema-decay 0.999 "
+        f"--total-positions 3000000000 --superbatch-size 100000000 --max-hours 9.8 "
         f"--reservoir 1048576 --feeder-threads 4 "
         f"--checkpoint {WORK_DIR}/c0nnue05-halfk32-416-10m.pt "
         f"--out {OUT_BIN} --parity-check"
