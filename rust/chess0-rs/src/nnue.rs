@@ -901,7 +901,37 @@ impl AccStack {
 
     #[inline(always)]
     pub fn eval_stm(&mut self, ply: usize, b: &Board) -> i32 {
-        self.eval_stm_with_vol(ply, b).0
+        let net = unsafe { &*NET.get() };
+        if net.is_v4 {
+            self.ensure_v4_persp(ply, b, 0);
+            self.ensure_v4_persp(ply, b, 1);
+            let e = unsafe { self.entries.get_unchecked(ply) };
+            let h1 = net.h1;
+            let (us, them, pq_us, pq_them) = if b.stm as usize == WHITE {
+                (&e.v[0..h1], &e.v[MAX_H1_V4..MAX_H1_V4 + h1], &e.psqt[0], &e.psqt[1])
+            } else {
+                (&e.v[MAX_H1_V4..MAX_H1_V4 + h1], &e.v[0..h1], &e.psqt[1], &e.psqt[0])
+            };
+            let pcs = b.occ().count_ones() as usize;
+            let bucket = (pcs.saturating_sub(2) / 4).min(net.h2 - 1);
+            if net.is_v5 {
+                return eval_v5_eval_only(net, us, them, pq_us, pq_them, bucket);
+            }
+            return eval_v4_bucket(net, us, them, bucket);
+        }
+        let pair = b.stm as usize;
+        self.ensure_pair(ply, b, pair);
+        let e = unsafe { self.entries.get_unchecked(ply) };
+        let h1 = net.h1;
+        let (v0, v1) = if pair == 0 {
+            (&e.v[0..h1], &e.v[3 * MAX_H1_LEGACY..3 * MAX_H1_LEGACY + h1])
+        } else {
+            (
+                &e.v[MAX_H1_LEGACY..MAX_H1_LEGACY + h1],
+                &e.v[2 * MAX_H1_LEGACY..2 * MAX_H1_LEGACY + h1],
+            )
+        };
+        eval_l23_nnz(net, v0, v1)
     }
 
     #[inline(always)]
@@ -1293,6 +1323,31 @@ fn dot_screlu_v5_dual(acc: &[i16], w_ev: &[i16], w_vol: &[i16], qa: i32) -> (i64
         }
         (ev_tot, vol_tot)
     }
+}
+
+#[inline(always)]
+fn eval_v5_eval_only(
+    net: &NnueNet,
+    us: &[i16],
+    them: &[i16],
+    pq_us: &[i32; MAX_BUCKETS],
+    pq_them: &[i32; MAX_BUCKETS],
+    bucket: usize,
+) -> i32 {
+    let h1 = net.h1;
+    let qa = net.qa;
+    let w_base = bucket * 2 * h1;
+    let we_us = &net.w2_v4.0[w_base..w_base + h1];
+    let we_th = &net.w2_v4.0[w_base + h1..w_base + 2 * h1];
+    let den = (qa as i64) * (qa as i64) * (net.qb as i64);
+    let sum_ev = dot_screlu_v4(us, we_us, qa) + dot_screlu_v4(them, we_th, qa);
+    let ev_tot = sum_ev + (net.b2_v4[bucket] as i64) * (qa as i64);
+    let mut ev_cp = div_round_i64(ev_tot * (net.scale as i64), den);
+    if net.has_psqt {
+        let pq_diff = (pq_us[bucket] as i64) - (pq_them[bucket] as i64);
+        ev_cp += div_round_i64(pq_diff, 2 * PSQT_Q);
+    }
+    ev_cp
 }
 
 #[inline(always)]

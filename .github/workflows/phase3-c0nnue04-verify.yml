@@ -116,7 +116,7 @@ jobs:
             --out /tmp/c0nnue04-ft-smoke.bin --parity-check > /tmp/py-ft-smoke.txt
           /tmp/p3-bins/chess0-rs nnue-parity /tmp/c0nnue04-ft-smoke.bin | tee /tmp/rs-ft-smoke.txt
           grep -q "LAZY_PARITY_OK" /tmp/rs-ft-smoke.txt
-          python3 -m py_compile training/sf_relabel_ndd1.py training/kaggle/chess0-c0nnue04-10m-ft/train_10m_ft.py
+          python3 -m py_compile training/sf_relabel_ndd1.py training/kaggle/chess0-c0nnue04-10m-ft/train_10m_ft.py training/train_c0nnue05.py training/kaggle/chess0-c0nnue05-10m/train_c0nnue05_10m.py
           echo "PASS [init-from-bin + DAgger CyclingFeeder + streaming datagen]: 0-cp parity & clean exit"
 
           python3 training/train_c0nnue04.py \

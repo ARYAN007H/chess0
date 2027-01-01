@@ -926,8 +926,9 @@ impl EngineState {
         let mut vol_cp = -1i32;
 
         if !checked {
+            let need_vol = (depth >= 2 || is_root) && crate::nnue::nnue_has_volatility();
             let (re, vc) = if tt_has_eval {
-                if crate::nnue::nnue_has_volatility() {
+                if need_vol {
                     let cached_v = self.probe_vol_cache(b.hash);
                     if cached_v >= 0 || !is_root {
                         (tt_eval as i32, cached_v)
@@ -939,12 +940,14 @@ impl EngineState {
                 } else {
                     (tt_eval as i32, -1)
                 }
-            } else {
+            } else if need_vol {
                 let (e, v) = self.eval_raw_with_vol(b, ply);
                 if v >= 0 {
                     self.store_vol_cache(b.hash, v);
                 }
                 (e, v)
+            } else {
+                (self.eval_raw(b, ply), -1)
             };
             vol_cp = vc;
             if is_root && vc >= 0 {
