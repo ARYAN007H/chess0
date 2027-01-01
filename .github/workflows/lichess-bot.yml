@@ -1,0 +1,143 @@
+name: Lichess Bot (6h cycle)
+
+on:
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: 'Hours to keep the bot online this cycle (max 5.75)'
+        default: '5.75'
+  schedule:
+    # GitHub only honors schedule on the default branch.
+    - cron: '5 */6 * * *'
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: lichess-bot
+  cancel-in-progress: false
+
+jobs:
+  bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Install lichess-bot
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/lichess-bot-devs/lichess-bot.git "$HOME/chess0-lichess"
+          cd "$HOME/chess0-lichess"
+          python3 -m venv venv
+          ./venv/bin/pip install --upgrade pip
+          ./venv/bin/pip install -r requirements.txt
+
+      - name: Download prebuilt Chess0 AVX2 binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/chess0-lichess/engines"
+          gh run download 53142745205 -R "${{ github.repository }}" -n chess0-1.0.0-rc1-linux-x86_64-avx2 -D "$HOME/chess0-lichess/engines"
+          BIN="$HOME/chess0-lichess/engines/chess0-1.0.0-rc1-linux-x86_64-avx2"
+          test -x "$BIN" || chmod +x "$BIN"
+          printf 'uci\nquit\n' | "$BIN" | grep -E "id name|option name Hash|option name Threads|option name Move Overhead|uciok"
+          echo "Runner cores: $(nproc)"
+
+      - name: Write bot config
+        env:
+          LICHESS_TOKEN: ${{ secrets.LICHESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${LICHESS_TOKEN}" ]]; then
+            echo "Missing GitHub secret LICHESS_TOKEN"
+            exit 1
+          fi
+          "$HOME/chess0-lichess/venv/bin/python" - <<'PY'
+          import os
+          from pathlib import Path
+          import yaml
+
+          root = Path.home() / "chess0-lichess"
+          cfg = yaml.safe_load((root / "config.yml.default").read_text())
+          cfg["token"] = os.environ["LICHESS_TOKEN"]
+          cfg["engine"]["dir"] = "./engines"
+          cfg["engine"]["name"] = "chess0-1.0.0-rc1-linux-x86_64-avx2"
+          cfg["engine"]["protocol"] = "uci"
+          cfg["engine"]["ponder"] = False
+          cfg["engine"]["polyglot"]["enabled"] = False
+          cfg["engine"]["online_moves"]["chessdb_book"]["enabled"] = False
+          cfg["engine"]["online_moves"]["lichess_cloud_analysis"]["enabled"] = False
+          cfg["engine"]["online_moves"]["online_egtb"]["enabled"] = False
+          cores = os.cpu_count() or 1
+          cfg["engine"]["uci_options"] = {
+              "Hash": 512,
+              "Threads": cores,
+              "Move Overhead": 300,
+          }
+          cfg["challenge"]["concurrency"] = 1
+          cfg["challenge"]["variants"] = ["standard"]
+          cfg["challenge"]["time_controls"] = ["bullet", "blitz", "rapid"]
+          cfg["challenge"]["modes"] = ["casual", "rated"]
+          cfg["challenge"]["accept_bot"] = True
+          cfg["matchmaking"]["allow_matchmaking"] = True
+          cfg["matchmaking"]["allow_during_games"] = False
+          cfg["matchmaking"]["challenge_variant"] = "standard"
+          cfg["matchmaking"]["challenge_timeout"] = 5
+          cfg["matchmaking"]["challenge_initial_time"] = [180]
+          cfg["matchmaking"]["challenge_increment"] = [2]
+          cfg["matchmaking"]["challenge_mode"] = "rated"
+          out = root / "config.yml"
+          out.write_text(yaml.safe_dump(cfg, sort_keys=False))
+          os.chmod(out, 0o600)
+          print(f"config_written threads={cores} hash=512")
+          PY
+
+      - name: Run bot for this cycle
+        env:
+          HOURS: ${{ inputs.hours || '5.75' }}
+        run: |
+          set -euo pipefail
+          cd "$HOME/chess0-lichess"
+          SECONDS_TOTAL=$(python3 - <<PY
+          hours = float("${HOURS}")
+          hours = max(0.25, min(hours, 5.75))
+          print(int(hours * 3600))
+          PY
+          )
+          echo "Running lichess-bot for ${SECONDS_TOTAL}s on $(nproc) cores"
+          set +e
+          timeout --signal=INT --kill-after=30s "${SECONDS_TOTAL}s" \
+            ./venv/bin/python -u lichess-bot.py -v --logfile bot.log
+          status=$?
+          set -e
+          # timeout returns 124 on normal cycle end
+          if [[ "$status" -ne 0 && "$status" -ne 124 && "$status" -ne 130 ]]; then
+            echo "lichess-bot exited with status $status"
+            sed -E 's/lip_[A-Za-z0-9]+/lip_***REDACTED***/g' bot.log | tail -n 80
+            exit "$status"
+          fi
+          echo "Cycle finished with status $status"
+          sed -E 's/lip_[A-Za-z0-9]+/lip_***REDACTED***/g' bot.log | tail -n 40
+
+      - name: Upload redacted bot log
+        if: always()
+        run: |
+          if [[ -f "$HOME/chess0-lichess/bot.log" ]]; then
+            sed -E 's/lip_[A-Za-z0-9]+/lip_***REDACTED***/g' "$HOME/chess0-lichess/bot.log" > /tmp/bot.redacted.log
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lichess-bot-log
+          path: /tmp/bot.redacted.log
+          if-no-files-found: ignore
+
+      - name: Start next 6h cycle
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh workflow run lichess-bot.yml --ref "${{ github.ref_name }}" -f hours=5.75
+          echo "Queued next Lichess bot cycle on ${{ github.ref_name }}"
