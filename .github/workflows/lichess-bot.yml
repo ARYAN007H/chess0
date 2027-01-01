@@ -190,7 +190,7 @@ jobs:
           cfg["engine"]["dir"] = "./engines"
           cfg["engine"]["name"] = "chess0-unleashed-pgo"
           cfg["engine"]["protocol"] = "uci"
-          cfg["engine"]["ponder"] = False
+          cfg["engine"]["ponder"] = True
           cfg["engine"]["polyglot"]["enabled"] = False
 
           # Instant GM + 3600+ engine opening books + 7-man Lichess Syzygy EGTB
@@ -246,7 +246,7 @@ jobs:
           os.chmod(out, 0o600)
           print(
               f"unleashed_bot_config_ok threads={cores} hash=1024 overhead=1000+150 "
-              "books=chessdb+masters egtb=7man"
+              "books=chessdb+masters egtb=7man ponder=true"
           )
           PY
 
