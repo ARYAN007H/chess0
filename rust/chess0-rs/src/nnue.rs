@@ -20,6 +20,10 @@ pub const MAX_ACC_PLY: usize = 128;
 
 /// Shared W1 capacity: covers both legacy 2 * 6144 * 256 and V4 1 * 6144 * 512.
 pub const MAX_W1_LEN: usize = MAX_IN * MAX_H1_V4;
+pub const FLAG_V5_VOL_HEAD: u16 = 1;
+pub const FLAG_V5_PSQT: u16 = 2;
+pub const PSQT_Q: i64 = 16;
+pub const MAX_PSQT_LEN: usize = MAX_IN * MAX_BUCKETS;
 
 #[repr(align(32))]
 pub struct Aligned<T>(pub T);
@@ -49,6 +53,10 @@ pub struct NnueNet {
     pub qa: i32,
     pub qb: i32,
     pub scale: i32,
+    pub is_v5: bool,
+    pub has_vol: bool,
+    pub has_psqt: bool,
+    pub vol_scale: i32,
     pub w1: Aligned<[i16; MAX_W1_LEN]>,
     pub b1: Aligned<[i16; 2 * MAX_H1_LEGACY]>, // 512 i16s = 2*256 (legacy) OR 1*512 (V4)
     pub w2: Aligned<[i8; 2 * MAX_H1_LEGACY * MAX_H2]>,
@@ -56,6 +64,9 @@ pub struct NnueNet {
     pub w3: Aligned<[i8; MAX_H2]>,
     pub w2_v4: Aligned<[i16; MAX_BUCKETS * 2 * MAX_H1_V4]>,
     pub b2_v4: [i32; MAX_BUCKETS],
+    pub psqt: Aligned<[i16; MAX_PSQT_LEN]>,
+    pub w2_vol: Aligned<[i16; MAX_BUCKETS * 2 * MAX_H1_V4]>,
+    pub b2_vol: [i32; MAX_BUCKETS],
 }
 
 /// Strict all-zero initializer so the entire static lives in .bss (0 bytes in .wasm).
@@ -72,6 +83,10 @@ static NET: SyncCell<NnueNet> = SyncCell::new(NnueNet {
     qa: 0,
     qb: 0,
     scale: 0,
+    is_v5: false,
+    has_vol: false,
+    has_psqt: false,
+    vol_scale: 0,
     w1: Aligned([0; MAX_W1_LEN]),
     b1: Aligned([0; 2 * MAX_H1_LEGACY]),
     w2: Aligned([0; 2 * MAX_H1_LEGACY * MAX_H2]),
@@ -79,6 +94,9 @@ static NET: SyncCell<NnueNet> = SyncCell::new(NnueNet {
     w3: Aligned([0; MAX_H2]),
     w2_v4: Aligned([0; MAX_BUCKETS * 2 * MAX_H1_V4]),
     b2_v4: [0; MAX_BUCKETS],
+    psqt: Aligned([0; MAX_PSQT_LEN]),
+    w2_vol: Aligned([0; MAX_BUCKETS * 2 * MAX_H1_V4]),
+    b2_vol: [0; MAX_BUCKETS],
 });
 
 #[inline(always)]
@@ -90,6 +108,14 @@ pub fn nnue_loaded() -> bool {
 pub fn clear_nnue() {
     unsafe {
         (*NET.get()).loaded = false;
+    }
+}
+
+#[inline(always)]
+pub fn nnue_has_volatility() -> bool {
+    unsafe {
+        let net = &*NET.get();
+        net.loaded && net.has_vol
     }
 }
 
@@ -105,6 +131,10 @@ fn read_i32_le(b: &[u8], off: usize) -> i32 {
     i32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 
+fn read_u16_le(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
 /// Parses C0NNUE01 / C0NNUE02 / C0NNUE03 / C0NNUE04 binary directly into static aligned weights.
 /// Returns 0 on success, negative error code on invalid file.
 pub fn load_nnue_bytes(bytes: &[u8]) -> i32 {
@@ -115,6 +145,103 @@ pub fn load_nnue_bytes(bytes: &[u8]) -> i32 {
         return -2;
     }
     let tag = bytes[7];
+
+    if tag == b'5' {
+        if bytes.len() < 32 {
+            return -1;
+        }
+        let inp = read_u32_le(bytes, 8) as usize;
+        let h1 = read_u32_le(bytes, 12) as usize;
+        let buckets = read_u32_le(bytes, 16) as usize;
+        let qa = read_i16_le(bytes, 20) as i32;
+        let qb = read_i16_le(bytes, 22) as i32;
+        let scale = read_i16_le(bytes, 24) as i32;
+        let flags = read_u16_le(bytes, 26);
+        let vol_scale = read_i32_le(bytes, 28);
+        let has_vol = (flags & FLAG_V5_VOL_HEAD) != 0;
+        let has_psqt = (flags & FLAG_V5_PSQT) != 0;
+
+        if (inp != 768 && inp != 6144 && inp != 12288 && inp != 24576)
+            || h1 == 0
+            || h1 > MAX_H1_V4
+            || (h1 & 15) != 0
+            || buckets == 0
+            || buckets > MAX_BUCKETS
+            || qa <= 0
+            || qa > 255
+            || qb <= 0
+        {
+            return -4;
+        }
+        let w1_len = inp * h1;
+        let psqt_len = if has_psqt { inp * buckets } else { 0 };
+        let w2_len = buckets * 2 * h1;
+        let vol_w2_len = if has_vol { w2_len } else { 0 };
+        let vol_b2_len = if has_vol { buckets } else { 0 };
+        let expected_len = 32
+            + w1_len * 2
+            + h1 * 2
+            + psqt_len * 2
+            + w2_len * 2
+            + buckets * 4
+            + vol_w2_len * 2
+            + vol_b2_len * 4;
+        if bytes.len() != expected_len {
+            return -5;
+        }
+
+        unsafe {
+            let net = &mut *NET.get();
+            net.loaded = false;
+            net.is_v4 = true;
+            net.is_v5 = true;
+            net.has_vol = has_vol;
+            net.has_psqt = has_psqt;
+            net.half_k = inp > 768;
+            net.king_buckets = inp / 768;
+            net.screlu = true;
+            net.input = inp;
+            net.h1 = h1;
+            net.h2 = buckets;
+            net.qa = qa;
+            net.qb = qb;
+            net.scale = scale;
+            net.vol_scale = vol_scale;
+
+            let mut off = 32usize;
+            for i in 0..w1_len {
+                net.w1.0[i] = read_i16_le(bytes, off);
+                off += 2;
+            }
+            for i in 0..h1 {
+                net.b1.0[i] = read_i16_le(bytes, off);
+                off += 2;
+            }
+            for i in 0..psqt_len {
+                net.psqt.0[i] = read_i16_le(bytes, off);
+                off += 2;
+            }
+            for i in 0..w2_len {
+                net.w2_v4.0[i] = read_i16_le(bytes, off);
+                off += 2;
+            }
+            for i in 0..buckets {
+                net.b2_v4[i] = read_i32_le(bytes, off);
+                off += 4;
+            }
+            for i in 0..vol_w2_len {
+                net.w2_vol.0[i] = read_i16_le(bytes, off);
+                off += 2;
+            }
+            for i in 0..vol_b2_len {
+                net.b2_vol[i] = read_i32_le(bytes, off);
+                off += 4;
+            }
+            net.gen = net.gen.wrapping_add(1).max(1);
+            net.loaded = true;
+        }
+        return 0;
+    }
 
     if tag == b'4' {
         let inp = read_u32_le(bytes, 8) as usize;
@@ -147,6 +274,10 @@ pub fn load_nnue_bytes(bytes: &[u8]) -> i32 {
             let net = &mut *NET.get();
             net.loaded = false;
             net.is_v4 = true;
+            net.is_v5 = false;
+            net.has_vol = false;
+            net.has_psqt = false;
+            net.vol_scale = 0;
             net.half_k = inp > 768;
             net.king_buckets = inp / 768;
             net.screlu = true;
@@ -206,6 +337,10 @@ pub fn load_nnue_bytes(bytes: &[u8]) -> i32 {
         let net = &mut *NET.get();
         net.loaded = false;
         net.is_v4 = false;
+        net.is_v5 = false;
+        net.has_vol = false;
+        net.has_psqt = false;
+        net.vol_scale = 0;
         net.half_k = half_k;
         net.king_buckets = if half_k { 8 } else { 1 };
         net.screlu = screlu;
@@ -307,6 +442,7 @@ pub struct AccEntry {
     pub v: [i16; 1024],
     pub delta: NnueDelta,
     pub computed_pair: [bool; 2],
+    pub psqt: [[i32; MAX_BUCKETS]; 2],
 }
 
 impl AccEntry {
@@ -321,6 +457,7 @@ impl AccEntry {
                 king_moved: 0,
             },
             computed_pair: [false; 2],
+            psqt: [[0; MAX_BUCKETS]; 2],
         }
     }
 }
@@ -332,11 +469,78 @@ pub struct FinnyEntry {
     pub pieces: [u64; 6],
     pub colors: [u64; 2],
     pub valid: bool,
+    pub psqt: [i32; MAX_BUCKETS],
 }
 
 impl FinnyEntry {
     pub const fn zeroed() -> Self {
-        Self { acc: [0; MAX_H1_V4], pieces: [0; 6], colors: [0; 2], valid: false }
+        Self { acc: [0; MAX_H1_V4], pieces: [0; 6], colors: [0; 2], valid: false, psqt: [0; MAX_BUCKETS] }
+    }
+}
+
+#[inline(always)]
+fn add_psqt_row(acc: &mut [i32; MAX_BUCKETS], psqt: &[i16], feat: usize, buckets: usize) {
+    let base = feat * buckets;
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    if buckets == 8 {
+        unsafe {
+            use core::arch::x86_64::*;
+            let a = _mm256_loadu_si256(acc.as_ptr() as *const __m256i);
+            let p16 = _mm_loadu_si128(psqt.as_ptr().add(base) as *const __m128i);
+            let p32 = _mm256_cvtepi16_epi32(p16);
+            _mm256_storeu_si256(acc.as_mut_ptr() as *mut __m256i, _mm256_add_epi32(a, p32));
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if buckets == 8 {
+        unsafe {
+            use core::arch::wasm32::*;
+            let p16 = v128_load(psqt.as_ptr().add(base) as *const v128);
+            let a0 = v128_load(acc.as_ptr() as *const v128);
+            let a1 = v128_load(acc.as_ptr().add(4) as *const v128);
+            v128_store(acc.as_mut_ptr() as *mut v128, i32x4_add(a0, i32x4_extend_low_i16x8(p16)));
+            v128_store(acc.as_mut_ptr().add(4) as *mut v128, i32x4_add(a1, i32x4_extend_high_i16x8(p16)));
+            return;
+        }
+    }
+    for k in 0..buckets {
+        unsafe {
+            *acc.get_unchecked_mut(k) += *psqt.get_unchecked(base + k) as i32;
+        }
+    }
+}
+
+#[inline(always)]
+fn sub_psqt_row(acc: &mut [i32; MAX_BUCKETS], psqt: &[i16], feat: usize, buckets: usize) {
+    let base = feat * buckets;
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    if buckets == 8 {
+        unsafe {
+            use core::arch::x86_64::*;
+            let a = _mm256_loadu_si256(acc.as_ptr() as *const __m256i);
+            let p16 = _mm_loadu_si128(psqt.as_ptr().add(base) as *const __m128i);
+            let p32 = _mm256_cvtepi16_epi32(p16);
+            _mm256_storeu_si256(acc.as_mut_ptr() as *mut __m256i, _mm256_sub_epi32(a, p32));
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if buckets == 8 {
+        unsafe {
+            use core::arch::wasm32::*;
+            let p16 = v128_load(psqt.as_ptr().add(base) as *const v128);
+            let a0 = v128_load(acc.as_ptr() as *const v128);
+            let a1 = v128_load(acc.as_ptr().add(4) as *const v128);
+            v128_store(acc.as_mut_ptr() as *mut v128, i32x4_sub(a0, i32x4_extend_low_i16x8(p16)));
+            v128_store(acc.as_mut_ptr().add(4) as *mut v128, i32x4_sub(a1, i32x4_extend_high_i16x8(p16)));
+            return;
+        }
+    }
+    for k in 0..buckets {
+        unsafe {
+            *acc.get_unchecked_mut(k) -= *psqt.get_unchecked(base + k) as i32;
+        }
     }
 }
 
@@ -395,6 +599,9 @@ impl AccStack {
         let fe = &mut self.finny[persp][slot];
         if !fe.valid {
             fe.acc[..h1].copy_from_slice(&net.b1.0[..h1]);
+            if net.has_psqt {
+                fe.psqt = [0; MAX_BUCKETS];
+            }
             for color in 0..2usize {
                 let mut bb = b.colors[color];
                 while bb != 0 {
@@ -402,6 +609,9 @@ impl AccStack {
                     let pc = b.mailbox[sq] as usize;
                     let f = feat_for_persp(net, b, color, pc, sq, persp_white);
                     add_row_i16(&mut fe.acc[..h1], &w1[f * h1..f * h1 + h1]);
+                    if net.has_psqt {
+                        add_psqt_row(&mut fe.psqt, &net.psqt.0, f, net.h2);
+                    }
                 }
             }
             fe.pieces = b.pieces;
@@ -416,11 +626,17 @@ impl AccStack {
                         let sq = pop_lsb(&mut rem);
                         let f = feat_for_persp(net, b, color, pc, sq, persp_white);
                         sub_row_i16(&mut fe.acc[..h1], &w1[f * h1..f * h1 + h1]);
+                        if net.has_psqt {
+                            sub_psqt_row(&mut fe.psqt, &net.psqt.0, f, net.h2);
+                        }
                     }
                     while add != 0 {
                         let sq = pop_lsb(&mut add);
                         let f = feat_for_persp(net, b, color, pc, sq, persp_white);
                         add_row_i16(&mut fe.acc[..h1], &w1[f * h1..f * h1 + h1]);
+                        if net.has_psqt {
+                            add_psqt_row(&mut fe.psqt, &net.psqt.0, f, net.h2);
+                        }
                     }
                 }
             }
@@ -428,6 +644,9 @@ impl AccStack {
             fe.colors = b.colors;
         }
         self.entries[ply].v[base..base + h1].copy_from_slice(&fe.acc[..h1]);
+        if net.has_psqt {
+            self.entries[ply].psqt[persp] = fe.psqt;
+        }
         self.entries[ply].computed_pair[persp] = true;
     }
 
@@ -475,12 +694,21 @@ impl AccStack {
 
             if d.rem_len == 0 && d.add_len == 0 {
                 dst.copy_from_slice(src);
+                if net.has_psqt {
+                    right[0].psqt[persp] = left[p].psqt[persp];
+                }
             } else if d.rem_len == 1 && d.add_len == 1 {
                 let (rc, rp, rs) = d.rem[0];
                 let (ac, ap, asq) = d.add[0];
                 let rf = feat_for_persp(net, b, rc as usize, rp as usize, rs as usize, persp_white);
                 let af = feat_for_persp(net, b, ac as usize, ap as usize, asq as usize, persp_white);
                 sub_add_i16(src, &w1[rf * h1..rf * h1 + h1], &w1[af * h1..af * h1 + h1], dst);
+                if net.has_psqt {
+                    let mut pq = left[p].psqt[persp];
+                    sub_psqt_row(&mut pq, &net.psqt.0, rf, net.h2);
+                    add_psqt_row(&mut pq, &net.psqt.0, af, net.h2);
+                    right[0].psqt[persp] = pq;
+                }
             } else if d.rem_len == 2 && d.add_len == 1 {
                 let (r0c, r0p, r0s) = d.rem[0];
                 let (r1c, r1p, r1s) = d.rem[1];
@@ -495,17 +723,41 @@ impl AccStack {
                     &w1[af * h1..af * h1 + h1],
                     dst,
                 );
+                if net.has_psqt {
+                    let mut pq = left[p].psqt[persp];
+                    sub_psqt_row(&mut pq, &net.psqt.0, r0f, net.h2);
+                    sub_psqt_row(&mut pq, &net.psqt.0, r1f, net.h2);
+                    add_psqt_row(&mut pq, &net.psqt.0, af, net.h2);
+                    right[0].psqt[persp] = pq;
+                }
             } else {
                 dst.copy_from_slice(src);
-                for k in 0..(d.rem_len as usize) {
-                    let (c, pc, sq) = d.rem[k];
-                    let f = feat_for_persp(net, b, c as usize, pc as usize, sq as usize, persp_white);
-                    sub_row_i16(dst, &w1[f * h1..f * h1 + h1]);
-                }
-                for k in 0..(d.add_len as usize) {
-                    let (c, pc, sq) = d.add[k];
-                    let f = feat_for_persp(net, b, c as usize, pc as usize, sq as usize, persp_white);
-                    add_row_i16(dst, &w1[f * h1..f * h1 + h1]);
+                if net.has_psqt {
+                    let mut pq = left[p].psqt[persp];
+                    for k in 0..(d.rem_len as usize) {
+                        let (c, pc, sq) = d.rem[k];
+                        let f = feat_for_persp(net, b, c as usize, pc as usize, sq as usize, persp_white);
+                        sub_row_i16(dst, &w1[f * h1..f * h1 + h1]);
+                        sub_psqt_row(&mut pq, &net.psqt.0, f, net.h2);
+                    }
+                    for k in 0..(d.add_len as usize) {
+                        let (c, pc, sq) = d.add[k];
+                        let f = feat_for_persp(net, b, c as usize, pc as usize, sq as usize, persp_white);
+                        add_row_i16(dst, &w1[f * h1..f * h1 + h1]);
+                        add_psqt_row(&mut pq, &net.psqt.0, f, net.h2);
+                    }
+                    right[0].psqt[persp] = pq;
+                } else {
+                    for k in 0..(d.rem_len as usize) {
+                        let (c, pc, sq) = d.rem[k];
+                        let f = feat_for_persp(net, b, c as usize, pc as usize, sq as usize, persp_white);
+                        sub_row_i16(dst, &w1[f * h1..f * h1 + h1]);
+                    }
+                    for k in 0..(d.add_len as usize) {
+                        let (c, pc, sq) = d.add[k];
+                        let f = feat_for_persp(net, b, c as usize, pc as usize, sq as usize, persp_white);
+                        add_row_i16(dst, &w1[f * h1..f * h1 + h1]);
+                    }
                 }
             }
             right[0].computed_pair[persp] = true;
@@ -649,20 +901,28 @@ impl AccStack {
 
     #[inline(always)]
     pub fn eval_stm(&mut self, ply: usize, b: &Board) -> i32 {
+        self.eval_stm_with_vol(ply, b).0
+    }
+
+    #[inline(always)]
+    pub fn eval_stm_with_vol(&mut self, ply: usize, b: &Board) -> (i32, i32) {
         let net = unsafe { &*NET.get() };
         if net.is_v4 {
             self.ensure_v4_persp(ply, b, 0);
             self.ensure_v4_persp(ply, b, 1);
             let e = unsafe { self.entries.get_unchecked(ply) };
             let h1 = net.h1;
-            let (us, them) = if b.stm as usize == WHITE {
-                (&e.v[0..h1], &e.v[MAX_H1_V4..MAX_H1_V4 + h1])
+            let (us, them, pq_us, pq_them) = if b.stm as usize == WHITE {
+                (&e.v[0..h1], &e.v[MAX_H1_V4..MAX_H1_V4 + h1], &e.psqt[0], &e.psqt[1])
             } else {
-                (&e.v[MAX_H1_V4..MAX_H1_V4 + h1], &e.v[0..h1])
+                (&e.v[MAX_H1_V4..MAX_H1_V4 + h1], &e.v[0..h1], &e.psqt[1], &e.psqt[0])
             };
             let pcs = b.occ().count_ones() as usize;
             let bucket = (pcs.saturating_sub(2) / 4).min(net.h2 - 1);
-            return eval_v4_bucket(net, us, them, bucket);
+            if net.is_v5 {
+                return eval_v5_bucket(net, us, them, pq_us, pq_them, bucket);
+            }
+            return (eval_v4_bucket(net, us, them, bucket), -1);
         }
 
         let pair = b.stm as usize;
@@ -677,18 +937,24 @@ impl AccStack {
                 &e.v[2 * MAX_H1_LEGACY..2 * MAX_H1_LEGACY + h1],
             )
         };
-        eval_l23_nnz(net, v0, v1)
+        (eval_l23_nnz(net, v0, v1), -1)
     }
 }
 
 pub fn eval_nnue_white_pov(b: &Board) -> i32 {
+    eval_nnue_white_pov_with_vol(b).0
+}
+
+pub fn eval_nnue_white_pov_with_vol(b: &Board) -> (i32, i32) {
     if !nnue_loaded() {
-        return 0;
+        return (0, -1);
     }
     let net = unsafe { &*NET.get() };
-    let cp_stm = if net.is_v4 {
+    let (cp_stm, vol_cp) = if net.is_v4 {
         let mut us = [0i16; MAX_H1_V4];
         let mut them = [0i16; MAX_H1_V4];
+        let mut pq_us = [0i32; MAX_BUCKETS];
+        let mut pq_them = [0i32; MAX_BUCKETS];
         let h1 = net.h1;
         us[..h1].copy_from_slice(&net.b1.0[..h1]);
         them[..h1].copy_from_slice(&net.b1.0[..h1]);
@@ -701,10 +967,18 @@ pub fn eval_nnue_white_pov(b: &Board) -> i32 {
                 let ft = feat_for_persp(net, b, color, pc, sq, b.stm as usize != WHITE);
                 add_row_i16(&mut us[..h1], &net.w1.0[fu * h1..fu * h1 + h1]);
                 add_row_i16(&mut them[..h1], &net.w1.0[ft * h1..ft * h1 + h1]);
+                if net.has_psqt {
+                    add_psqt_row(&mut pq_us, &net.psqt.0, fu, net.h2);
+                    add_psqt_row(&mut pq_them, &net.psqt.0, ft, net.h2);
+                }
             }
         }
         let bucket = (b.occ().count_ones() as usize).saturating_sub(2).checked_div(4).unwrap_or(0).min(net.h2 - 1);
-        eval_v4_bucket(net, &us[..h1], &them[..h1], bucket)
+        if net.is_v5 {
+            eval_v5_bucket(net, &us[..h1], &them[..h1], &pq_us, &pq_them, bucket)
+        } else {
+            (eval_v4_bucket(net, &us[..h1], &them[..h1], bucket), -1)
+        }
     } else {
         let mut v0 = [0i16; MAX_H1_LEGACY];
         let mut v1 = [0i16; MAX_H1_LEGACY];
@@ -723,9 +997,10 @@ pub fn eval_nnue_white_pov(b: &Board) -> i32 {
                 add_row_i16(&mut v1[..h1], &net.w1.0[i1 * h1..i1 * h1 + h1]);
             }
         }
-        eval_l23_nnz(net, &v0[..h1], &v1[..h1])
+        (eval_l23_nnz(net, &v0[..h1], &v1[..h1]), -1)
     };
-    if b.stm as usize == WHITE { cp_stm } else { -cp_stm }
+    let cp_white = if b.stm as usize == WHITE { cp_stm } else { -cp_stm };
+    (cp_white, vol_cp)
 }
 
 // ---------------------------------------------------------------------------
@@ -743,9 +1018,33 @@ fn dot_screlu_v4(acc: &[i16], w: &[i16], qa: i32) -> i64 {
         let qav = i16x8_splat(qa as i16);
         let mut s0 = i32x4_splat(0);
         let mut s1 = i32x4_splat(0);
+        let mut s2 = i32x4_splat(0);
+        let mut s3 = i32x4_splat(0);
         let ap = acc.as_ptr();
         let wp = w.as_ptr();
         let mut i = 0usize;
+        while i + 32 <= n {
+            let a0 = v128_load(ap.add(i) as *const v128);
+            let c0 = i16x8_min(i16x8_max(a0, zero), qav);
+            let w0 = v128_load(wp.add(i) as *const v128);
+            s0 = i32x4_add(s0, i32x4_dot_i16x8(i16x8_mul(c0, w0), c0));
+
+            let a1 = v128_load(ap.add(i + 8) as *const v128);
+            let c1 = i16x8_min(i16x8_max(a1, zero), qav);
+            let w1 = v128_load(wp.add(i + 8) as *const v128);
+            s1 = i32x4_add(s1, i32x4_dot_i16x8(i16x8_mul(c1, w1), c1));
+
+            let a2 = v128_load(ap.add(i + 16) as *const v128);
+            let c2 = i16x8_min(i16x8_max(a2, zero), qav);
+            let w2 = v128_load(wp.add(i + 16) as *const v128);
+            s2 = i32x4_add(s2, i32x4_dot_i16x8(i16x8_mul(c2, w2), c2));
+
+            let a3 = v128_load(ap.add(i + 24) as *const v128);
+            let c3 = i16x8_min(i16x8_max(a3, zero), qav);
+            let w3 = v128_load(wp.add(i + 24) as *const v128);
+            s3 = i32x4_add(s3, i32x4_dot_i16x8(i16x8_mul(c3, w3), c3));
+            i += 32;
+        }
         while i + 16 <= n {
             let a0 = v128_load(ap.add(i) as *const v128);
             let c0 = i16x8_min(i16x8_max(a0, zero), qav);
@@ -758,7 +1057,7 @@ fn dot_screlu_v4(acc: &[i16], w: &[i16], qa: i32) -> i64 {
             s1 = i32x4_add(s1, i32x4_dot_i16x8(i16x8_mul(c1, w1), c1));
             i += 16;
         }
-        let s = i32x4_add(s0, s1);
+        let s = i32x4_add(i32x4_add(s0, s1), i32x4_add(s2, s3));
         return (i32x4_extract_lane::<0>(s) as i64)
             + (i32x4_extract_lane::<1>(s) as i64)
             + (i32x4_extract_lane::<2>(s) as i64)
@@ -772,10 +1071,12 @@ fn dot_screlu_v4(acc: &[i16], w: &[i16], qa: i32) -> i64 {
         let qav = _mm256_set1_epi16(qa as i16);
         let mut s0 = _mm256_setzero_si256();
         let mut s1 = _mm256_setzero_si256();
+        let mut s2 = _mm256_setzero_si256();
+        let mut s3 = _mm256_setzero_si256();
         let ap = acc.as_ptr();
         let wp = w.as_ptr();
         let mut i = 0usize;
-        while i + 32 <= n {
+        while i + 64 <= n {
             let a0 = _mm256_loadu_si256(ap.add(i) as *const __m256i);
             let c0 = _mm256_min_epi16(_mm256_max_epi16(a0, zero), qav);
             let w0 = _mm256_loadu_si256(wp.add(i) as *const __m256i);
@@ -785,7 +1086,17 @@ fn dot_screlu_v4(acc: &[i16], w: &[i16], qa: i32) -> i64 {
             let c1 = _mm256_min_epi16(_mm256_max_epi16(a1, zero), qav);
             let w1 = _mm256_loadu_si256(wp.add(i + 16) as *const __m256i);
             s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(_mm256_mullo_epi16(c1, w1), c1));
-            i += 32;
+
+            let a2 = _mm256_loadu_si256(ap.add(i + 32) as *const __m256i);
+            let c2 = _mm256_min_epi16(_mm256_max_epi16(a2, zero), qav);
+            let w2 = _mm256_loadu_si256(wp.add(i + 32) as *const __m256i);
+            s2 = _mm256_add_epi32(s2, _mm256_madd_epi16(_mm256_mullo_epi16(c2, w2), c2));
+
+            let a3 = _mm256_loadu_si256(ap.add(i + 48) as *const __m256i);
+            let c3 = _mm256_min_epi16(_mm256_max_epi16(a3, zero), qav);
+            let w3 = _mm256_loadu_si256(wp.add(i + 48) as *const __m256i);
+            s3 = _mm256_add_epi32(s3, _mm256_madd_epi16(_mm256_mullo_epi16(c3, w3), c3));
+            i += 64;
         }
         while i + 16 <= n {
             let a0 = _mm256_loadu_si256(ap.add(i) as *const __m256i);
@@ -794,7 +1105,7 @@ fn dot_screlu_v4(acc: &[i16], w: &[i16], qa: i32) -> i64 {
             s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(_mm256_mullo_epi16(c0, w0), c0));
             i += 16;
         }
-        let s = _mm256_add_epi32(s0, s1);
+        let s = _mm256_add_epi32(_mm256_add_epi32(s0, s1), _mm256_add_epi32(s2, s3));
         let mut lanes = [0i32; 8];
         _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, s);
         let mut total = 0i64;
@@ -849,6 +1160,178 @@ fn eval_v4_bucket(net: &NnueNet, us: &[i16], them: &[i16], bucket: usize) -> i32
     }
 }
 
+#[inline(always)]
+fn div_round_i64(num: i64, den: i64) -> i32 {
+    let two_den = den << 1;
+    let adj = (num << 1) + den;
+    if adj >= 0 {
+        (adj / two_den) as i32
+    } else {
+        ((adj - two_den + 1) / two_den) as i32
+    }
+}
+
+#[inline(always)]
+fn dot_screlu_v5_dual(acc: &[i16], w_ev: &[i16], w_vol: &[i16], qa: i32) -> (i64, i64) {
+    let n = acc.len();
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let zero = i16x8_splat(0);
+        let qav = i16x8_splat(qa as i16);
+        let mut e0 = i32x4_splat(0);
+        let mut e1 = i32x4_splat(0);
+        let mut v0 = i32x4_splat(0);
+        let mut v1 = i32x4_splat(0);
+        let ap = acc.as_ptr();
+        let ep = w_ev.as_ptr();
+        let vp = w_vol.as_ptr();
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let a0 = v128_load(ap.add(i) as *const v128);
+            let c0 = i16x8_min(i16x8_max(a0, zero), qav);
+            let we0 = v128_load(ep.add(i) as *const v128);
+            let wv0 = v128_load(vp.add(i) as *const v128);
+            e0 = i32x4_add(e0, i32x4_dot_i16x8(i16x8_mul(c0, we0), c0));
+            v0 = i32x4_add(v0, i32x4_dot_i16x8(i16x8_mul(c0, wv0), c0));
+
+            let a1 = v128_load(ap.add(i + 8) as *const v128);
+            let c1 = i16x8_min(i16x8_max(a1, zero), qav);
+            let we1 = v128_load(ep.add(i + 8) as *const v128);
+            let wv1 = v128_load(vp.add(i + 8) as *const v128);
+            e1 = i32x4_add(e1, i32x4_dot_i16x8(i16x8_mul(c1, we1), c1));
+            v1 = i32x4_add(v1, i32x4_dot_i16x8(i16x8_mul(c1, wv1), c1));
+            i += 16;
+        }
+        let es = i32x4_add(e0, e1);
+        let vs = i32x4_add(v0, v1);
+        let ev_tot = (i32x4_extract_lane::<0>(es) as i64)
+            + (i32x4_extract_lane::<1>(es) as i64)
+            + (i32x4_extract_lane::<2>(es) as i64)
+            + (i32x4_extract_lane::<3>(es) as i64);
+        let vol_tot = (i32x4_extract_lane::<0>(vs) as i64)
+            + (i32x4_extract_lane::<1>(vs) as i64)
+            + (i32x4_extract_lane::<2>(vs) as i64)
+            + (i32x4_extract_lane::<3>(vs) as i64);
+        return (ev_tot, vol_tot);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    unsafe {
+        use core::arch::x86_64::*;
+        let zero = _mm256_setzero_si256();
+        let qav = _mm256_set1_epi16(qa as i16);
+        let mut e0 = _mm256_setzero_si256();
+        let mut e1 = _mm256_setzero_si256();
+        let mut v0 = _mm256_setzero_si256();
+        let mut v1 = _mm256_setzero_si256();
+        let ap = acc.as_ptr();
+        let ep = w_ev.as_ptr();
+        let vp = w_vol.as_ptr();
+        let mut i = 0usize;
+        while i + 32 <= n {
+            let a0 = _mm256_loadu_si256(ap.add(i) as *const __m256i);
+            let c0 = _mm256_min_epi16(_mm256_max_epi16(a0, zero), qav);
+            let we0 = _mm256_loadu_si256(ep.add(i) as *const __m256i);
+            let wv0 = _mm256_loadu_si256(vp.add(i) as *const __m256i);
+            e0 = _mm256_add_epi32(e0, _mm256_madd_epi16(_mm256_mullo_epi16(c0, we0), c0));
+            v0 = _mm256_add_epi32(v0, _mm256_madd_epi16(_mm256_mullo_epi16(c0, wv0), c0));
+
+            let a1 = _mm256_loadu_si256(ap.add(i + 16) as *const __m256i);
+            let c1 = _mm256_min_epi16(_mm256_max_epi16(a1, zero), qav);
+            let we1 = _mm256_loadu_si256(ep.add(i + 16) as *const __m256i);
+            let wv1 = _mm256_loadu_si256(vp.add(i + 16) as *const __m256i);
+            e1 = _mm256_add_epi32(e1, _mm256_madd_epi16(_mm256_mullo_epi16(c1, we1), c1));
+            v1 = _mm256_add_epi32(v1, _mm256_madd_epi16(_mm256_mullo_epi16(c1, wv1), c1));
+            i += 32;
+        }
+        while i + 16 <= n {
+            let a0 = _mm256_loadu_si256(ap.add(i) as *const __m256i);
+            let c0 = _mm256_min_epi16(_mm256_max_epi16(a0, zero), qav);
+            let we0 = _mm256_loadu_si256(ep.add(i) as *const __m256i);
+            let wv0 = _mm256_loadu_si256(vp.add(i) as *const __m256i);
+            e0 = _mm256_add_epi32(e0, _mm256_madd_epi16(_mm256_mullo_epi16(c0, we0), c0));
+            v0 = _mm256_add_epi32(v0, _mm256_madd_epi16(_mm256_mullo_epi16(c0, wv0), c0));
+            i += 16;
+        }
+        let es = _mm256_add_epi32(e0, e1);
+        let vs = _mm256_add_epi32(v0, v1);
+        let mut el = [0i32; 8];
+        let mut vl = [0i32; 8];
+        _mm256_storeu_si256(el.as_mut_ptr() as *mut __m256i, es);
+        _mm256_storeu_si256(vl.as_mut_ptr() as *mut __m256i, vs);
+        let mut ev_tot = 0i64;
+        let mut vol_tot = 0i64;
+        for j in 0..8 {
+            ev_tot += el[j] as i64;
+            vol_tot += vl[j] as i64;
+        }
+        return (ev_tot, vol_tot);
+    }
+
+    #[cfg(not(any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "x86_64", target_feature = "avx2")
+    )))]
+    {
+        let mut ev_tot = 0i64;
+        let mut vol_tot = 0i64;
+        for i in 0..n {
+            let raw = unsafe { *acc.get_unchecked(i) } as i32;
+            let c = if raw <= 0 {
+                0
+            } else if raw > qa {
+                qa
+            } else {
+                raw
+            };
+            let we = unsafe { *w_ev.get_unchecked(i) } as i32;
+            let wv = unsafe { *w_vol.get_unchecked(i) } as i32;
+            ev_tot += ((c * we) * c) as i64;
+            vol_tot += ((c * wv) * c) as i64;
+        }
+        (ev_tot, vol_tot)
+    }
+}
+
+#[inline(always)]
+fn eval_v5_bucket(
+    net: &NnueNet,
+    us: &[i16],
+    them: &[i16],
+    pq_us: &[i32; MAX_BUCKETS],
+    pq_them: &[i32; MAX_BUCKETS],
+    bucket: usize,
+) -> (i32, i32) {
+    let h1 = net.h1;
+    let qa = net.qa;
+    let w_base = bucket * 2 * h1;
+    let we_us = &net.w2_v4.0[w_base..w_base + h1];
+    let we_th = &net.w2_v4.0[w_base + h1..w_base + 2 * h1];
+    let den = (qa as i64) * (qa as i64) * (net.qb as i64);
+
+    let (sum_ev, vol_cp) = if net.has_vol {
+        let wv_us = &net.w2_vol.0[w_base..w_base + h1];
+        let wv_th = &net.w2_vol.0[w_base + h1..w_base + 2 * h1];
+        let (eu, vu) = dot_screlu_v5_dual(us, we_us, wv_us, qa);
+        let (et, vt) = dot_screlu_v5_dual(them, we_th, wv_th, qa);
+        let v_tot = vu + vt + (net.b2_vol[bucket] as i64) * (qa as i64);
+        let v_cp = div_round_i64(v_tot * (net.vol_scale as i64), den).clamp(0, 250);
+        (eu + et, v_cp)
+    } else {
+        (dot_screlu_v4(us, we_us, qa) + dot_screlu_v4(them, we_th, qa), -1)
+    };
+
+    let ev_tot = sum_ev + (net.b2_v4[bucket] as i64) * (qa as i64);
+    let mut ev_cp = div_round_i64(ev_tot * (net.scale as i64), den);
+    if net.has_psqt {
+        let pq_diff = (pq_us[bucket] as i64) - (pq_them[bucket] as i64);
+        ev_cp += div_round_i64(pq_diff, 2 * PSQT_Q);
+    }
+    (ev_cp, vol_cp)
+}
+
 // ---------------------------------------------------------------------------
 // SIMD Accumulator Kernels (WASM SIMD128 + Native AVX2 + Scalar Fallback)
 // ---------------------------------------------------------------------------
@@ -862,7 +1345,18 @@ fn add_row_i16(acc: &mut [i16], w: &[i16]) {
         let ap = acc.as_mut_ptr();
         let wp = w.as_ptr();
         let mut i = 0;
-        while i < n {
+        while i + 32 <= n {
+            let a0 = v128_load(ap.add(i) as *const v128);
+            let a1 = v128_load(ap.add(i + 8) as *const v128);
+            let a2 = v128_load(ap.add(i + 16) as *const v128);
+            let a3 = v128_load(ap.add(i + 24) as *const v128);
+            v128_store(ap.add(i) as *mut v128, i16x8_add(a0, v128_load(wp.add(i) as *const v128)));
+            v128_store(ap.add(i + 8) as *mut v128, i16x8_add(a1, v128_load(wp.add(i + 8) as *const v128)));
+            v128_store(ap.add(i + 16) as *mut v128, i16x8_add(a2, v128_load(wp.add(i + 16) as *const v128)));
+            v128_store(ap.add(i + 24) as *mut v128, i16x8_add(a3, v128_load(wp.add(i + 24) as *const v128)));
+            i += 32;
+        }
+        while i + 8 <= n {
             let a = v128_load(ap.add(i) as *const v128);
             let b = v128_load(wp.add(i) as *const v128);
             v128_store(ap.add(i) as *mut v128, i16x8_add(a, b));
@@ -876,6 +1370,17 @@ fn add_row_i16(acc: &mut [i16], w: &[i16]) {
         let ap = acc.as_mut_ptr();
         let wp = w.as_ptr();
         let mut i = 0;
+        while i + 64 <= n {
+            let a0 = _mm256_loadu_si256(ap.add(i) as *const __m256i);
+            let a1 = _mm256_loadu_si256(ap.add(i + 16) as *const __m256i);
+            let a2 = _mm256_loadu_si256(ap.add(i + 32) as *const __m256i);
+            let a3 = _mm256_loadu_si256(ap.add(i + 48) as *const __m256i);
+            _mm256_storeu_si256(ap.add(i) as *mut __m256i, _mm256_add_epi16(a0, _mm256_loadu_si256(wp.add(i) as *const __m256i)));
+            _mm256_storeu_si256(ap.add(i + 16) as *mut __m256i, _mm256_add_epi16(a1, _mm256_loadu_si256(wp.add(i + 16) as *const __m256i)));
+            _mm256_storeu_si256(ap.add(i + 32) as *mut __m256i, _mm256_add_epi16(a2, _mm256_loadu_si256(wp.add(i + 32) as *const __m256i)));
+            _mm256_storeu_si256(ap.add(i + 48) as *mut __m256i, _mm256_add_epi16(a3, _mm256_loadu_si256(wp.add(i + 48) as *const __m256i)));
+            i += 64;
+        }
         while i + 16 <= n {
             let a = _mm256_loadu_si256(ap.add(i) as *const __m256i);
             let b = _mm256_loadu_si256(wp.add(i) as *const __m256i);
@@ -911,7 +1416,18 @@ fn sub_row_i16(acc: &mut [i16], w: &[i16]) {
         let ap = acc.as_mut_ptr();
         let wp = w.as_ptr();
         let mut i = 0;
-        while i < n {
+        while i + 32 <= n {
+            let a0 = v128_load(ap.add(i) as *const v128);
+            let a1 = v128_load(ap.add(i + 8) as *const v128);
+            let a2 = v128_load(ap.add(i + 16) as *const v128);
+            let a3 = v128_load(ap.add(i + 24) as *const v128);
+            v128_store(ap.add(i) as *mut v128, i16x8_sub(a0, v128_load(wp.add(i) as *const v128)));
+            v128_store(ap.add(i + 8) as *mut v128, i16x8_sub(a1, v128_load(wp.add(i + 8) as *const v128)));
+            v128_store(ap.add(i + 16) as *mut v128, i16x8_sub(a2, v128_load(wp.add(i + 16) as *const v128)));
+            v128_store(ap.add(i + 24) as *mut v128, i16x8_sub(a3, v128_load(wp.add(i + 24) as *const v128)));
+            i += 32;
+        }
+        while i + 8 <= n {
             let a = v128_load(ap.add(i) as *const v128);
             let b = v128_load(wp.add(i) as *const v128);
             v128_store(ap.add(i) as *mut v128, i16x8_sub(a, b));
@@ -925,6 +1441,17 @@ fn sub_row_i16(acc: &mut [i16], w: &[i16]) {
         let ap = acc.as_mut_ptr();
         let wp = w.as_ptr();
         let mut i = 0;
+        while i + 64 <= n {
+            let a0 = _mm256_loadu_si256(ap.add(i) as *const __m256i);
+            let a1 = _mm256_loadu_si256(ap.add(i + 16) as *const __m256i);
+            let a2 = _mm256_loadu_si256(ap.add(i + 32) as *const __m256i);
+            let a3 = _mm256_loadu_si256(ap.add(i + 48) as *const __m256i);
+            _mm256_storeu_si256(ap.add(i) as *mut __m256i, _mm256_sub_epi16(a0, _mm256_loadu_si256(wp.add(i) as *const __m256i)));
+            _mm256_storeu_si256(ap.add(i + 16) as *mut __m256i, _mm256_sub_epi16(a1, _mm256_loadu_si256(wp.add(i + 16) as *const __m256i)));
+            _mm256_storeu_si256(ap.add(i + 32) as *mut __m256i, _mm256_sub_epi16(a2, _mm256_loadu_si256(wp.add(i + 32) as *const __m256i)));
+            _mm256_storeu_si256(ap.add(i + 48) as *mut __m256i, _mm256_sub_epi16(a3, _mm256_loadu_si256(wp.add(i + 48) as *const __m256i)));
+            i += 64;
+        }
         while i + 16 <= n {
             let a = _mm256_loadu_si256(ap.add(i) as *const __m256i);
             let b = _mm256_loadu_si256(wp.add(i) as *const __m256i);
@@ -962,7 +1489,29 @@ fn sub_add_i16(src: &[i16], w_rem: &[i16], w_add: &[i16], dst: &mut [i16]) {
         let ap = w_add.as_ptr();
         let dp = dst.as_mut_ptr();
         let mut i = 0;
-        while i < n {
+        while i + 32 <= n {
+            let s0 = v128_load(sp.add(i) as *const v128);
+            let r0 = v128_load(rp.add(i) as *const v128);
+            let a0 = v128_load(ap.add(i) as *const v128);
+            v128_store(dp.add(i) as *mut v128, i16x8_add(i16x8_sub(s0, r0), a0));
+
+            let s1 = v128_load(sp.add(i + 8) as *const v128);
+            let r1 = v128_load(rp.add(i + 8) as *const v128);
+            let a1 = v128_load(ap.add(i + 8) as *const v128);
+            v128_store(dp.add(i + 8) as *mut v128, i16x8_add(i16x8_sub(s1, r1), a1));
+
+            let s2 = v128_load(sp.add(i + 16) as *const v128);
+            let r2 = v128_load(rp.add(i + 16) as *const v128);
+            let a2 = v128_load(ap.add(i + 16) as *const v128);
+            v128_store(dp.add(i + 16) as *mut v128, i16x8_add(i16x8_sub(s2, r2), a2));
+
+            let s3 = v128_load(sp.add(i + 24) as *const v128);
+            let r3 = v128_load(rp.add(i + 24) as *const v128);
+            let a3 = v128_load(ap.add(i + 24) as *const v128);
+            v128_store(dp.add(i + 24) as *mut v128, i16x8_add(i16x8_sub(s3, r3), a3));
+            i += 32;
+        }
+        while i + 8 <= n {
             let s = v128_load(sp.add(i) as *const v128);
             let r = v128_load(rp.add(i) as *const v128);
             let a = v128_load(ap.add(i) as *const v128);
@@ -979,6 +1528,29 @@ fn sub_add_i16(src: &[i16], w_rem: &[i16], w_add: &[i16], dst: &mut [i16]) {
         let ap = w_add.as_ptr();
         let dp = dst.as_mut_ptr();
         let mut i = 0;
+        while i + 64 <= n {
+            let v0 = _mm256_add_epi16(
+                _mm256_sub_epi16(_mm256_loadu_si256(sp.add(i) as *const __m256i), _mm256_loadu_si256(rp.add(i) as *const __m256i)),
+                _mm256_loadu_si256(ap.add(i) as *const __m256i),
+            );
+            let v1 = _mm256_add_epi16(
+                _mm256_sub_epi16(_mm256_loadu_si256(sp.add(i + 16) as *const __m256i), _mm256_loadu_si256(rp.add(i + 16) as *const __m256i)),
+                _mm256_loadu_si256(ap.add(i + 16) as *const __m256i),
+            );
+            let v2 = _mm256_add_epi16(
+                _mm256_sub_epi16(_mm256_loadu_si256(sp.add(i + 32) as *const __m256i), _mm256_loadu_si256(rp.add(i + 32) as *const __m256i)),
+                _mm256_loadu_si256(ap.add(i + 32) as *const __m256i),
+            );
+            let v3 = _mm256_add_epi16(
+                _mm256_sub_epi16(_mm256_loadu_si256(sp.add(i + 48) as *const __m256i), _mm256_loadu_si256(rp.add(i + 48) as *const __m256i)),
+                _mm256_loadu_si256(ap.add(i + 48) as *const __m256i),
+            );
+            _mm256_storeu_si256(dp.add(i) as *mut __m256i, v0);
+            _mm256_storeu_si256(dp.add(i + 16) as *mut __m256i, v1);
+            _mm256_storeu_si256(dp.add(i + 32) as *mut __m256i, v2);
+            _mm256_storeu_si256(dp.add(i + 48) as *mut __m256i, v3);
+            i += 64;
+        }
         while i + 16 <= n {
             let s = _mm256_loadu_si256(sp.add(i) as *const __m256i);
             let r = _mm256_loadu_si256(rp.add(i) as *const __m256i);
@@ -1021,7 +1593,17 @@ fn sub_sub_add_i16(src: &[i16], r0: &[i16], r1: &[i16], a0: &[i16], dst: &mut [i
         let a0p = a0.as_ptr();
         let dp = dst.as_mut_ptr();
         let mut i = 0;
-        while i < n {
+        while i + 32 <= n {
+            for k in [0usize, 8, 16, 24] {
+                let s = v128_load(sp.add(i + k) as *const v128);
+                let x = i16x8_sub(s, v128_load(r0p.add(i + k) as *const v128));
+                let y = i16x8_sub(x, v128_load(r1p.add(i + k) as *const v128));
+                let z = i16x8_add(y, v128_load(a0p.add(i + k) as *const v128));
+                v128_store(dp.add(i + k) as *mut v128, z);
+            }
+            i += 32;
+        }
+        while i + 8 <= n {
             let s = v128_load(sp.add(i) as *const v128);
             let x = i16x8_sub(s, v128_load(r0p.add(i) as *const v128));
             let y = i16x8_sub(x, v128_load(r1p.add(i) as *const v128));
@@ -1040,6 +1622,16 @@ fn sub_sub_add_i16(src: &[i16], r0: &[i16], r1: &[i16], a0: &[i16], dst: &mut [i
         let a0p = a0.as_ptr();
         let dp = dst.as_mut_ptr();
         let mut i = 0;
+        while i + 64 <= n {
+            for k in [0usize, 16, 32, 48] {
+                let s = _mm256_loadu_si256(sp.add(i + k) as *const __m256i);
+                let x = _mm256_sub_epi16(s, _mm256_loadu_si256(r0p.add(i + k) as *const __m256i));
+                let y = _mm256_sub_epi16(x, _mm256_loadu_si256(r1p.add(i + k) as *const __m256i));
+                let z = _mm256_add_epi16(y, _mm256_loadu_si256(a0p.add(i + k) as *const __m256i));
+                _mm256_storeu_si256(dp.add(i + k) as *mut __m256i, z);
+            }
+            i += 64;
+        }
         while i + 16 <= n {
             let s = _mm256_loadu_si256(sp.add(i) as *const __m256i);
             let x = _mm256_sub_epi16(s, _mm256_loadu_si256(r0p.add(i) as *const __m256i));

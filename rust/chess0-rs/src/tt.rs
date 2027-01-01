@@ -1,14 +1,19 @@
 //! Lockless 4-way XOR-keyed transposition table (64-byte buckets).
-//! - 100% all-zero initial state -> lives in .bss (0 bytes in .wasm binary!)
-//! - TtSlot = key_xor:u64 + data:u64 (16B); 4 slots = exact 64B cache line
-//! - 524,288 buckets × 4 entries = 2,097,152 entries = exact 32 MiB
-//! - Stockfish-style XOR keying: probe is tear-safe under Relaxed races
-//! - Native Lazy SMP uses AtomicU64; wasm32-unknown-unknown uses a 2×AtomicU32
-//!   pair with identical layout (64-bit atomics need the wasm atomics proposal)
+//! - wasm32: 100% all-zero 32 MiB static table in `.bss` (0 bytes in `.wasm` binary, `no_std`).
+//! - native: dynamically resizable `1..=4096 MiB` 64-byte-aligned table using Lemire fast-range
+//!   indexing (`(hash as u128 * len as u128) >> 64`), zero-copy OS zero-page allocation, and
+//!   lock-free `Relaxed` probe/store/prefetch for Lazy SMP (`Threads 1..=64`).
+//! - TtSlot = key_xor:u64 + data:u64 (16B); 4 slots = exact 64B cache line.
+//! - Stockfish-style XOR keying: probe is tear-safe under Relaxed races.
 
 use crate::types::Move;
-use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU8, Ordering};
+
+#[cfg(target_arch = "wasm32")]
+use core::mem::MaybeUninit;
+
+#[cfg(not(target_arch = "wasm32"))]
+use core::sync::atomic::{AtomicPtr, AtomicUsize};
 
 #[cfg(target_has_atomic = "64")]
 use core::sync::atomic::AtomicU64;
@@ -22,8 +27,13 @@ pub const BOUND_UPPER: u8 = 3;
 
 pub const BOUND_MASK: u8 = 3;
 pub const HAS_EVAL_BIT: u8 = 4;
-pub const AGE_SHIFT: u8 = 3;
-pub const AGE_MASK: u8 = 31;
+pub const TT_PV_BIT: u8 = 8;
+pub const AGE_SHIFT: u8 = 4;
+pub const AGE_MASK: u8 = 15;
+
+pub const TT_WAYS: usize = 4;
+pub const DEFAULT_HASH_MB: usize = 32;
+pub const MAX_HASH_MB: usize = 4096;
 
 /// 64-bit atomic word. Native targets use `AtomicU64`; wasm32 uses two `AtomicU32`s.
 #[repr(C, align(8))]
@@ -118,6 +128,11 @@ impl TtHit {
     }
 
     #[inline(always)]
+    pub const fn is_pv(self) -> bool {
+        (self.gen_bound & TT_PV_BIT) != 0
+    }
+
+    #[inline(always)]
     pub const fn age(self) -> u8 {
         self.gen_bound >> AGE_SHIFT
     }
@@ -131,16 +146,12 @@ pub struct TtBucket {
     pub slots: [TtSlot; 4],
 }
 
-/// 524,288 buckets × 64 bytes = 32 MiB (2,097,152 entries).
+#[cfg(target_arch = "wasm32")]
 pub const TT_BUCKET_BITS: usize = 19;
+#[cfg(target_arch = "wasm32")]
 pub const TT_BUCKETS: usize = 1 << TT_BUCKET_BITS;
+#[cfg(target_arch = "wasm32")]
 pub const TT_MASK: usize = TT_BUCKETS - 1;
-pub const TT_WAYS: usize = 4;
-
-pub struct TranspositionTable {
-    pub buckets: [TtBucket; TT_BUCKETS],
-    pub age: AtomicU8,
-}
 
 #[inline(always)]
 fn pack_data(mv: u16, score: i16, eval: i16, depth: i8, gen_bound: u8) -> u64 {
@@ -162,13 +173,117 @@ fn unpack_data(d: u64) -> TtHit {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+pub struct TranspositionTable {
+    pub buckets: [TtBucket; TT_BUCKETS],
+    pub age: AtomicU8,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[repr(C, align(64))]
+pub struct TranspositionTable {
+    ptr: AtomicPtr<TtBucket>,
+    len: AtomicUsize,
+    _pad_ro: [u8; 48],
+    pub age: AtomicU8,
+    resize_lock: std::sync::Mutex<()>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+unsafe impl Sync for TranspositionTable {}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+fn bucket_index(hash: u64, len: usize) -> usize {
+    (((hash as u128).wrapping_mul(len as u128)) >> 64) as usize
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn alloc_buckets(n_buckets: usize) -> *mut TtBucket {
+    let layout = std::alloc::Layout::array::<TtBucket>(n_buckets).expect("valid TT layout");
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    if raw.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    raw as *mut TtBucket
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+unsafe fn dealloc_buckets(ptr: *mut TtBucket, n_buckets: usize) {
+    if !ptr.is_null() && n_buckets > 0 {
+        let layout = std::alloc::Layout::array::<TtBucket>(n_buckets).expect("valid TT layout");
+        std::alloc::dealloc(ptr as *mut u8, layout);
+    }
+}
+
 impl TranspositionTable {
-    /// Strict all-zero const initializer so the entire 32 MiB table lives in .bss.
+    /// Strict all-zero const initializer (lives in `.bss` on wasm32; lazy-allocated on native).
     pub const fn zeroed() -> Self {
-        Self {
-            buckets: unsafe { MaybeUninit::<[TtBucket; TT_BUCKETS]>::zeroed().assume_init() },
-            age: AtomicU8::new(0),
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self {
+                buckets: unsafe { MaybeUninit::<[TtBucket; TT_BUCKETS]>::zeroed().assume_init() },
+                age: AtomicU8::new(0),
+            }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self {
+                ptr: AtomicPtr::new(core::ptr::null_mut()),
+                len: AtomicUsize::new(0),
+                _pad_ro: [0; 48],
+                age: AtomicU8::new(0),
+                resize_lock: std::sync::Mutex::new(()),
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn ensure_init(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.ptr.load(Ordering::Acquire).is_null() {
+                self.resize_mb(DEFAULT_HASH_MB);
+            }
+        }
+    }
+
+    pub fn resize_mb(&self, mb: usize) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = mb;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let clamped = mb.clamp(1, MAX_HASH_MB);
+            let n_buckets = ((clamped * 1024 * 1024) / core::mem::size_of::<TtBucket>()).max(1024);
+            let _guard = self.resize_lock.lock().unwrap();
+            let old_ptr = self.ptr.load(Ordering::Relaxed);
+            let old_len = self.len.load(Ordering::Relaxed);
+            if !old_ptr.is_null() && old_len == n_buckets {
+                self.clear_locked(old_ptr, old_len);
+                return;
+            }
+            let new_ptr = alloc_buckets(n_buckets);
+            self.len.store(n_buckets, Ordering::Release);
+            self.ptr.store(new_ptr, Ordering::Release);
+            self.age.store(1, Ordering::Release);
+            if !old_ptr.is_null() {
+                unsafe { dealloc_buckets(old_ptr, old_len) };
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn clear_locked(&self, ptr: *mut TtBucket, len: usize) {
+        for b in 0..len {
+            let bucket = unsafe { &*ptr.add(b) };
+            for slot in bucket.slots.iter() {
+                slot.key_xor.store(0, Ordering::Relaxed);
+                slot.data.store(0, Ordering::Relaxed);
+            }
+        }
+        self.age.store(1, Ordering::Relaxed);
     }
 
     #[inline(always)]
@@ -182,17 +297,31 @@ impl TranspositionTable {
     }
 
     pub fn clear(&self) {
-        for bucket in self.buckets.iter() {
-            for slot in bucket.slots.iter() {
-                slot.key_xor.store(0, Ordering::Relaxed);
-                slot.data.store(0, Ordering::Relaxed);
+        #[cfg(target_arch = "wasm32")]
+        {
+            for bucket in self.buckets.iter() {
+                for slot in bucket.slots.iter() {
+                    slot.key_xor.store(0, Ordering::Relaxed);
+                    slot.data.store(0, Ordering::Relaxed);
+                }
+            }
+            self.age.store(1, Ordering::Relaxed);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.ensure_init();
+            let _guard = self.resize_lock.lock().unwrap();
+            let ptr = self.ptr.load(Ordering::Acquire);
+            let len = self.len.load(Ordering::Acquire);
+            if !ptr.is_null() && len > 0 {
+                self.clear_locked(ptr, len);
             }
         }
-        self.age.store(1, Ordering::Relaxed);
     }
 
     #[inline(always)]
     pub fn new_search(&self) {
+        self.ensure_init();
         let next = self.age.fetch_add(1, Ordering::Relaxed).wrapping_add(1) & AGE_MASK;
         if next == 0 {
             self.age.store(1, Ordering::Relaxed);
@@ -203,19 +332,41 @@ impl TranspositionTable {
     pub fn prefetch(&self, hash: u64) {
         #[cfg(target_arch = "x86_64")]
         unsafe {
-            let idx = (hash as usize) & TT_MASK;
-            let ptr = self.buckets.as_ptr().add(idx) as *const i8;
-            core::arch::x86_64::_mm_prefetch(ptr, core::arch::x86_64::_MM_HINT_T0);
+            let ptr = self.ptr.load(Ordering::Relaxed);
+            let len = self.len.load(Ordering::Relaxed);
+            if !ptr.is_null() && len > 0 {
+                let idx = bucket_index(hash, len);
+                let p = ptr.add(idx) as *const i8;
+                core::arch::x86_64::_mm_prefetch(p, core::arch::x86_64::_MM_HINT_T0);
+            }
         }
         #[cfg(not(target_arch = "x86_64"))]
         let _ = hash;
     }
 
     #[inline(always)]
+    fn bucket_ref(&self, hash: u64) -> Option<&TtBucket> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let idx = (hash as usize) & TT_MASK;
+            Some(unsafe { self.buckets.get_unchecked(idx) })
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ptr = self.ptr.load(Ordering::Relaxed);
+            let len = self.len.load(Ordering::Relaxed);
+            if ptr.is_null() || len == 0 {
+                return None;
+            }
+            let idx = bucket_index(hash, len);
+            Some(unsafe { &*ptr.add(idx) })
+        }
+    }
+
+    #[inline(always)]
     pub fn probe(&self, hash: u64, ply: i32) -> Option<TtHit> {
         let _ = ply;
-        let idx = (hash as usize) & TT_MASK;
-        let bucket = unsafe { self.buckets.get_unchecked(idx) };
+        let bucket = self.bucket_ref(hash)?;
         for i in 0..TT_WAYS {
             let slot = unsafe { bucket.slots.get_unchecked(i) };
             let d = slot.data.load(Ordering::Relaxed);
@@ -237,10 +388,12 @@ impl TranspositionTable {
         has_eval: bool,
         depth: i8,
         bound: u8,
+        tt_pv: bool,
     ) {
-        let idx = (hash as usize) & TT_MASK;
+        let Some(bucket) = self.bucket_ref(hash) else {
+            return;
+        };
         let cur_age = self.cur_age();
-        let bucket = unsafe { self.buckets.get_unchecked(idx) };
 
         let mut replace_idx = 0usize;
         let mut worst_quality = i32::MAX;
@@ -294,7 +447,9 @@ impl TranspositionTable {
             (0, false)
         };
 
+        let kept_pv = tt_pv || (same_key && old.is_pv());
         let gen_bound = (cur_age << AGE_SHIFT)
+            | (if kept_pv { TT_PV_BIT } else { 0 })
             | (if kept_has_eval { HAS_EVAL_BIT } else { 0 })
             | (bound & BOUND_MASK);
         let d = pack_data(kept_mv, score, kept_eval, depth, gen_bound);
@@ -304,22 +459,48 @@ impl TranspositionTable {
     }
 
     pub fn hashfull(&self) -> usize {
-        let mut filled = 0usize;
-        let sample = 250usize.min(TT_BUCKETS);
-        for b in 0..sample {
-            let bucket = unsafe { self.buckets.get_unchecked(b) };
-            for i in 0..TT_WAYS {
-                let d = unsafe { bucket.slots.get_unchecked(i) }
-                    .data
-                    .load(Ordering::Relaxed);
-                if d != 0 {
-                    filled += 1;
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut filled = 0usize;
+            let sample = 250usize.min(TT_BUCKETS);
+            for b in 0..sample {
+                let bucket = unsafe { self.buckets.get_unchecked(b) };
+                for i in 0..TT_WAYS {
+                    let d = unsafe { bucket.slots.get_unchecked(i) }
+                        .data
+                        .load(Ordering::Relaxed);
+                    if d != 0 {
+                        filled += 1;
+                    }
                 }
             }
+            filled * 1000 / (sample * TT_WAYS)
         }
-        filled * 1000 / (sample * TT_WAYS)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ptr = self.ptr.load(Ordering::Acquire);
+            let len = self.len.load(Ordering::Acquire);
+            if ptr.is_null() || len == 0 {
+                return 0;
+            }
+            let cur_age = self.cur_age();
+            let mut filled = 0usize;
+            let sample = 250usize.min(len);
+            for b in 0..sample {
+                let bucket = unsafe { &*ptr.add(b) };
+                for i in 0..TT_WAYS {
+                    let d = unsafe { bucket.slots.get_unchecked(i) }
+                        .data
+                        .load(Ordering::Relaxed);
+                    if d != 0 && unpack_data(d).age() == cur_age {
+                        filled += 1;
+                    }
+                }
+            }
+            filled * 1000 / (sample * TT_WAYS)
+        }
     }
 }
 
-/// Shared 32 MiB lockless TT. Zero-initialized, lives in `.bss`.
+/// Shared lockless TT. Static 32 MiB `.bss` on wasm32; dynamic 1..=4096 MiB on native.
 pub static SHARED_TT: TranspositionTable = TranspositionTable::zeroed();

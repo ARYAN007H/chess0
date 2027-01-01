@@ -1,0 +1,108 @@
+name: SPSA Search Parameter Auto-Tuner (Cloud 4-Core)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'GitHub Release tag containing NNUE .bin'
+        default: 'nnue-v4-10m-rc1'
+      asset_name:
+        description: 'NNUE asset filename'
+        default: 'nnue-v4-halfk32-416-10m.bin'
+      tc:
+        description: 'Time control per game'
+        default: '2+0.02'
+      iterations:
+        description: 'SPSA iterations'
+        default: '160'
+      rounds_per_iter:
+        description: 'Paired rounds per iteration (2 games/round)'
+        default: '8'
+      max_minutes:
+        description: 'Wall-clock budget in minutes'
+        default: '48'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spsa-tune
+  cancel-in-progress: false
+
+jobs:
+  spsa:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Download Candidate NNUE Net
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/net
+          gh release download "${{ inputs.release_tag }}" -p "${{ inputs.asset_name }}" -D /tmp/net --clobber
+          ls -lh "/tmp/net/${{ inputs.asset_name }}"
+
+      - name: Build Tunable Native AVX2 Chess0-Rust (--features tune)
+        working-directory: rust/chess0-rs
+        run: |
+          mkdir -p /tmp/spsa-bins
+          RUSTFLAGS="-D warnings -C target-cpu=native" cargo build --release --bin chess0-cli --features tune
+          cp target/release/chess0-cli /tmp/spsa-bins/chess0-tune
+          /tmp/spsa-bins/chess0-tune spsa-params | head -n 20
+
+      - name: Cache fastchess
+        id: cache-fastchess
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/bin/fastchess
+          key: fastchess-linux-x86-64-v2
+
+      - name: Build fastchess (if not cached)
+        if: steps.cache-fastchess.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p ~/.local/bin
+          gh repo clone Disservin/fastchess /tmp/fastchess -- --depth 1
+          make -C /tmp/fastchess build=release -j$(nproc)
+          cp /tmp/fastchess/fastchess ~/.local/bin/fastchess
+          chmod +x ~/.local/bin/fastchess
+
+      - name: Checkout Stockfish 8moves_v3 Opening Book
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/book
+          gh repo clone official-stockfish/books /tmp/books -- --depth 1
+          unzip -o /tmp/books/8moves_v3.pgn.zip -d /tmp/book
+
+      - name: Run Cloud SPSA Tuning Session
+        run: |
+          mkdir -p /tmp/spsa-out
+          python3 -u training/spsa_tune.py \
+            --engine /tmp/spsa-bins/chess0-tune \
+            --nnue "/tmp/net/${{ inputs.asset_name }}" \
+            --fastchess ~/.local/bin/fastchess \
+            --book /tmp/book/8moves_v3.pgn \
+            --tc "${{ inputs.tc || '2+0.02' }}" \
+            --hash-mb 32 \
+            --iterations "${{ inputs.iterations || '160' }}" \
+            --rounds "${{ inputs.rounds_per_iter || '8' }}" \
+            --concurrency "$(nproc)" \
+            --max-minutes "${{ inputs.max_minutes || '48' }}" \
+            --state /tmp/spsa-out/spsa_state.json \
+            --out-rust /tmp/spsa-out/params_tuned.rs
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: spsa-tune-result
+          path: /tmp/spsa-out/*

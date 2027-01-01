@@ -1226,7 +1226,7 @@ def main():
             return cosine_lr(step, total, args.lr, args.lr_min)
         return wsd_lr(step, total, args.warmup_steps, args.decay_frac, args.lr, args.lr_min)
 
-    def train_step(fu, ft, ob, yb, wb, step, total_steps) -> Tuple[torch.Tensor, int]:
+    def train_step(fu, ft, ob, yb, wb, step, total_steps, split_at=0) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
         fu = fu.to(dev, non_blocking=True)
         ft = ft.to(dev, non_blocking=True)
         ob = ob.to(dev, non_blocking=True)
@@ -1246,14 +1246,31 @@ def main():
         opt.zero_grad(set_to_none=True)
         with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
             pred = model(fu, ft, ob)
-            loss = compute_loss(pred, yb, wb_d)
+            p_wdl = torch.sigmoid(pred * (SCALE / args.wdl_scale))
+            t_eval = torch.sigmoid(yb / args.wdl_scale)
+            if wb_d is not None and args.wdl_lambda < 1.0:
+                tgt = args.wdl_lambda * t_eval + (1.0 - args.wdl_lambda) * wb_d
+            else:
+                tgt = t_eval
+            if abs(args.loss_power - 2.0) < 1e-12:
+                elem_loss = (p_wdl - tgt).pow(2)
+            else:
+                elem_loss = torch.abs(p_wdl - tgt).pow(args.loss_power)
+            loss = elem_loss.mean()
         scaler.scale(loss).backward()
         scaler.step(opt)
         scaler.update()
         base_model.clamp_weights_()
         if ema is not None and ((step + 1) % 8 == 0):
             ema.update(base_model)
-        return loss.detach(), int(fu.size(0))
+        loss_val = loss.detach()
+        if 0 < split_at < elem_loss.size(0):
+            main_loss = elem_loss[:split_at].detach().mean()
+            mix_loss = elem_loss[split_at:].detach().mean()
+        else:
+            main_loss = loss_val
+            mix_loss = loss_val
+        return loss_val, main_loss, mix_loss, int(fu.size(0))
 
     def export_weights():
         if not is_main:
@@ -1349,7 +1366,11 @@ def main():
                 model.train()
                 t0 = time.perf_counter()
                 loss_accum = torch.zeros((), dtype=torch.float64, device=dev)
+                main_loss_acc = torch.zeros((), dtype=torch.float64, device=dev)
+                mix_loss_acc = torch.zeros((), dtype=torch.float64, device=dev)
                 seen = 0
+                main_seen = 0
+                mix_seen = 0
                 it = iter(pref)
                 while True:
                     batch = next(it, None)
@@ -1372,6 +1393,8 @@ def main():
                         if batch is None:
                             break
                     fu, ft, ob, yb, wb = batch
+                    main_n = fu.size(0)
+                    split_at = 0
                     if mixer is not None:
                         mb = mixer.next_batch()
                         if mb is not None:
@@ -1381,20 +1404,40 @@ def main():
                             ob = torch.cat([ob, mob], dim=0)
                             yb = torch.cat([yb, myb], dim=0)
                             wb = torch.cat([wb, mwb], dim=0)
-                    loss_v, bs = train_step(fu, ft, ob, yb, wb, step, total_steps)
+                            split_at = main_n
+                    loss_v, main_v, mix_v, bs = train_step(
+                        fu, ft, ob, yb, wb, step, total_steps, split_at=split_at
+                    )
                     step += 1
                     global_bs = bs * WORLD_SIZE
                     positions_seen += global_bs
                     super_seen += global_bs
                     loss_accum += loss_v.to(torch.float64) * bs
                     seen += bs
+                    if split_at > 0:
+                        mix_n = bs - split_at
+                        main_loss_acc += main_v.to(torch.float64) * split_at
+                        mix_loss_acc += mix_v.to(torch.float64) * mix_n
+                        main_seen += split_at
+                        mix_seen += mix_n
+                    elif mixer is not None:
+                        main_loss_acc += main_v.to(torch.float64) * bs
+                        main_seen += bs
                     if super_seen >= args.superbatch_size:
                         dt = max(1e-6, time.perf_counter() - t0)
                         raw, kept = feeder.stats(ptr)
                         if is_main:
+                            log = (
+                                f"superbatch | pos {positions_seen:,} | "
+                                f"loss {float(loss_accum.item()) / max(1, seen):.6f}"
+                            )
+                            if mixer is not None:
+                                main_avg = float(main_loss_acc.item()) / max(1, main_seen)
+                                mix_avg = float(mix_loss_acc.item()) / max(1, mix_seen)
+                                log += f" | main {main_avg:.6f} mix {mix_avg:.6f}"
                             print(
-                                f"superbatch | pos {positions_seen:,} | loss {float(loss_accum.item()) / max(1, seen):.6f} | "
-                                f"lr {current_lr(step, total_steps):.2e} | {(seen * WORLD_SIZE) / dt:,.0f} pos/s | "
+                                f"{log} | lr {current_lr(step, total_steps):.2e} | "
+                                f"{(seen * WORLD_SIZE) / dt:,.0f} pos/s | "
                                 f"feeder raw={raw:,} kept={kept:,}"
                             )
                         save_checkpoint(step, positions_seen)
@@ -1402,7 +1445,11 @@ def main():
                         super_seen = 0
                         t0 = time.perf_counter()
                         loss_accum.zero_()
+                        main_loss_acc.zero_()
+                        mix_loss_acc.zero_()
                         seen = 0
+                        main_seen = 0
+                        mix_seen = 0
                 return True
             finally:
                 pref.close()
@@ -1519,7 +1566,7 @@ def main():
         for fu, ft, ob, yb, wb in AsyncBatchIter(
             feat_us, feat_them, out_bkt, cp, wdl, trn_idx, args.batch, use_cuda, shuffle=True
         ):
-            loss_v, bs = train_step(fu, ft, ob, yb, wb, step, total_steps)
+            loss_v, _main_v, _mix_v, bs = train_step(fu, ft, ob, yb, wb, step, total_steps)
             step += 1
             positions_seen += bs
             loss_sum += float(loss_v.item()) * bs

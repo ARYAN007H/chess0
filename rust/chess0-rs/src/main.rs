@@ -1,10 +1,15 @@
 use chess0_rs::attacks::init_attacks;
 use chess0_rs::board::Board;
 use chess0_rs::movegen::gen_legal;
-use chess0_rs::nnue::{clear_nnue, eval_nnue_white_pov, load_nnue_bytes, nnue_loaded};
+use chess0_rs::nnue::{
+    clear_nnue, eval_nnue_white_pov, eval_nnue_white_pov_with_vol, nnue_has_volatility,
+    nnue_loaded,
+};
+#[allow(unused_imports)]
+use chess0_rs::nnue::load_nnue_bytes;
 use chess0_rs::perft::{perft_bulk, perft_nobulk_undo, CPW_SUITE};
 use chess0_rs::search::{engine_mut, EngineState, SearchLimits, MATE, MATE_BOUND, MAX_PLY};
-use chess0_rs::tt::SHARED_TT;
+use chess0_rs::tt::{SHARED_TT, DEFAULT_HASH_MB, MAX_HASH_MB};
 use chess0_rs::types::{Move, MoveList, NONE, WHITE};
 use std::collections::HashMap;
 use std::env;
@@ -138,8 +143,17 @@ fn write_datagen_record(out: &mut Vec<u8>, board: &Board, score: i32) {
     out[start + 35] = 0;
 }
 
-fn play_datagen_game(eng: &mut EngineState, rng: &mut SplitMix64, limits: SearchLimits, opening_plies: usize) -> Vec<u8> {
+fn write_datagen_record_v2(out: &mut Vec<u8>, board: &Board, deep_score: i32, static_score: i32) {
+    write_datagen_record(out, board, deep_score);
+    let st = static_score.clamp(-DATAGEN_LABEL_CLAMP, DATAGEN_LABEL_CLAMP) as i16;
+    let swing = (deep_score - static_score).abs().min(2000) as u16;
+    out.extend_from_slice(&st.to_le_bytes());
+    out.extend_from_slice(&swing.to_le_bytes());
+}
+
+fn play_datagen_game(eng: &mut EngineState, rng: &mut SplitMix64, limits: SearchLimits, opening_plies: usize, ndd2: bool) -> Vec<u8> {
     let mut out = Vec::new();
+    let rec_size: usize = if ndd2 { 40 } else { 36 };
     let mut board;
     let mut hashes;
     let mut rep: HashMap<u64, u16>;
@@ -211,7 +225,13 @@ fn play_datagen_game(eng: &mut EngineState, rng: &mut SplitMix64, limits: Search
             && res.score.abs() < 2500
             && board.occ().count_ones() >= 5
         {
-            write_datagen_record(&mut out, &board, res.score);
+            if ndd2 {
+                let raw_wpov = eval_nnue_white_pov(&board);
+                let static_stm = if board.stm as usize == WHITE { raw_wpov } else { -raw_wpov };
+                write_datagen_record_v2(&mut out, &board, res.score, static_stm);
+            } else {
+                write_datagen_record(&mut out, &board, res.score);
+            }
         }
 
         let score_abs = res.score.abs();
@@ -261,7 +281,7 @@ fn play_datagen_game(eng: &mut EngineState, rng: &mut SplitMix64, limits: Search
     }
 
     let rw = result_white.unwrap();
-    for i in (0..out.len()).step_by(36) {
+    for i in (0..out.len()).step_by(rec_size) {
         let stm_white = out[i] == WHITE as u8;
         out[i + 35] = if rw == 0.5 {
             1
@@ -283,6 +303,7 @@ fn datagen_worker(
     sink: &Mutex<(BufWriter<fs::File>, usize)>,
     done_games: &AtomicUsize,
     t0: Instant,
+    ndd2: bool,
 ) {
     let mut eng = EngineState::new_boxed();
     // Helper-style id so concurrent new_game() calls never wipe SHARED_TT.
@@ -290,16 +311,17 @@ fn datagen_worker(
     eng.external_stop = None;
     let mut rng = SplitMix64::new(seed);
     let mut local_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let rec_size: usize = if ndd2 { 40 } else { 36 };
 
     for _ in 0..games {
-        let rec = play_datagen_game(&mut eng, &mut rng, limits, opening_plies);
+        let rec = play_datagen_game(&mut eng, &mut rng, limits, opening_plies, ndd2);
         local_buf.extend_from_slice(&rec);
         let completed = done_games.fetch_add(1, Ordering::Relaxed) + 1;
 
         if local_buf.len() >= 64 * 1024 || completed % 500 == 0 || completed == total_games {
             let mut guard = sink.lock().unwrap();
             guard.0.write_all(&local_buf).expect("write datagen chunk");
-            guard.1 += local_buf.len() / 36;
+            guard.1 += local_buf.len() / rec_size;
             let total_pos = guard.1;
             drop(guard);
             local_buf.clear();
@@ -321,7 +343,7 @@ fn datagen_worker(
     if !local_buf.is_empty() {
         let mut guard = sink.lock().unwrap();
         guard.0.write_all(&local_buf).expect("flush datagen tail");
-        guard.1 += local_buf.len() / 36;
+        guard.1 += local_buf.len() / rec_size;
     }
 }
 
@@ -333,6 +355,8 @@ fn run_datagen(args: &[String], use_nnue: bool, eval_file: &str) {
     let opening_plies = arg_usize(args, "--opening-plies", DATAGEN_OPENING_PLIES).min(24);
     let out_path = arg_string(args, "--out", "data/rust-datagen.bin");
     let seed = arg_u64(args, "--seed", 12345);
+    let format = arg_string(args, "--format", "ndd1");
+    let ndd2 = format.eq_ignore_ascii_case("ndd2");
 
     if use_nnue {
         if try_load_nnue(eval_file) {
@@ -359,7 +383,7 @@ fn run_datagen(args: &[String], use_nnue: bool, eval_file: &str) {
     }
     let tmp_path = format!("{}.tmp", out_path);
     let mut file = fs::File::create(&tmp_path).expect("create datagen output");
-    file.write_all(b"NDD1").unwrap();
+    file.write_all(if ndd2 { b"NDD2" } else { b"NDD1" }).unwrap();
     file.write_all(&0u32.to_le_bytes()).unwrap();
     let sink = Mutex::new((BufWriter::with_capacity(1 << 20, file), 0usize));
     let done_games = AtomicUsize::new(0);
@@ -381,7 +405,7 @@ fn run_datagen(args: &[String], use_nnue: bool, eval_file: &str) {
             let sink_ref = &sink;
             let done_ref = &done_games;
             handles.push(s.spawn(move || {
-                datagen_worker(g, tseed, limits, opening_plies, games, sink_ref, done_ref, t0)
+                datagen_worker(g, tseed, limits, opening_plies, games, sink_ref, done_ref, t0, ndd2)
             }));
         }
         for h in handles {
@@ -526,7 +550,11 @@ fn run_nnue_parity(path: &str) {
     ];
     for fen in fens {
         let b = Board::from_fen(fen);
-        println!("PARITY {} | {}", eval_nnue_white_pov(&b), fen);
+        let (wpov, vol) = eval_nnue_white_pov_with_vol(&b);
+        println!("PARITY {} | {}", wpov, fen);
+        if nnue_has_volatility() {
+            println!("PARITY_VOL {} | {}", vol, fen);
+        }
     }
 
     // Also verify lazy accumulator stack matches fresh full recompute across a 24-ply sequence!
@@ -547,15 +575,17 @@ fn run_nnue_parity(path: &str) {
 
         // Deliberately skip calling eval on odd plies to test multi-ply lazy resolution!
         if ply % 2 == 1 {
-            let lazy_stm = eng.acc.eval_stm(ply + 1, &b);
+            let (lazy_stm, lazy_vol) = eng.acc.eval_stm_with_vol(ply + 1, &b);
             let lazy_wpov = if b.stm as usize == WHITE { lazy_stm } else { -lazy_stm };
-            let fresh_wpov = eval_nnue_white_pov(&b);
-            assert_eq!(
-                lazy_wpov, fresh_wpov,
-                "LAZY ACC MISMATCH at ply {}: lazy={} fresh={}",
+            let (fresh_wpov, fresh_vol) = eval_nnue_white_pov_with_vol(&b);
+            assert!(
+                lazy_wpov == fresh_wpov && lazy_vol == fresh_vol,
+                "LAZY ACC MISMATCH at ply {}: lazy=({},{}) fresh=({},{})",
                 ply + 1,
                 lazy_wpov,
-                fresh_wpov
+                lazy_vol,
+                fresh_wpov,
+                fresh_vol
             );
             println!("LINE_PLY {} {} {}", ply + 1, uci, lazy_wpov);
         }
@@ -563,9 +593,26 @@ fn run_nnue_parity(path: &str) {
     println!("LAZY_PARITY_OK");
 }
 
+#[cfg(feature = "embed-nnue")]
+static EMBEDDED_NNUE: &[u8] = include_bytes!(env!("CHESS0_EMBED_NNUE"));
+
+fn load_default_or_file_nnue(eval_file: &str) -> bool {
+    if !eval_file.is_empty() && eval_file != "<embedded>" && try_load_nnue(eval_file) {
+        return true;
+    }
+    #[cfg(feature = "embed-nnue")]
+    {
+        if load_nnue_bytes(EMBEDDED_NNUE) == 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn run_uci(mut use_nnue: bool, mut eval_file: String) {
+    SHARED_TT.ensure_init();
     if use_nnue {
-        if !try_load_nnue(&eval_file) {
+        if !load_default_or_file_nnue(&eval_file) {
             clear_nnue();
         }
     } else {
@@ -597,13 +644,18 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
         let tokens: Vec<&str> = trimmed.split_whitespace().collect();
         match tokens[0] {
             "uci" => {
-                let _ = writeln!(stdout, "id name Chess0-rs M2.2");
+                let _ = writeln!(stdout, "id name Chess0 1.0");
                 let _ = writeln!(stdout, "id author Aryan Chaudhary");
-                let _ = writeln!(stdout, "option name Hash type spin default 32 min 32 max 32");
+                let _ = writeln!(
+                    stdout,
+                    "option name Hash type spin default {} min 1 max {}",
+                    DEFAULT_HASH_MB, MAX_HASH_MB
+                );
+                let _ = writeln!(stdout, "option name Clear Hash type button");
                 let _ = writeln!(stdout, "option name Threads type spin default 1 min 1 max 64");
                 let _ = writeln!(
                     stdout,
-                    "option name MoveOverhead type spin default 20 min 0 max 2000"
+                    "option name Move Overhead type spin default 20 min 0 max 2000"
                 );
                 let _ = writeln!(
                     stdout,
@@ -611,36 +663,57 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                     if use_nnue { "true" } else { "false" }
                 );
                 let _ = writeln!(stdout, "option name EvalFile type string default {}", eval_file);
+                #[cfg(feature = "tune")]
+                for opt_line in chess0_rs::params::uci_options_lines() {
+                    let _ = writeln!(stdout, "{}", opt_line);
+                }
                 let _ = writeln!(stdout, "uciok");
                 let _ = stdout.flush();
             }
             "setoption" => {
                 stop_and_join_search();
-                if let (Some(ni), Some(vi)) = (
-                    tokens.iter().position(|&t| t == "name"),
-                    tokens.iter().position(|&t| t == "value"),
-                ) {
-                    if vi > ni + 1 {
-                        let name = tokens[ni + 1..vi].join(" ").to_lowercase();
-                        let val = tokens[vi + 1..].join(" ");
-                        if name == "usennue" {
-                            use_nnue = val.eq_ignore_ascii_case("true");
-                            if use_nnue {
-                                if !try_load_nnue(&eval_file) {
+                if let Some(ni) = tokens.iter().position(|&t| t == "name") {
+                    if let Some(vi) = tokens.iter().position(|&t| t == "value") {
+                        if vi > ni + 1 {
+                            let name = tokens[ni + 1..vi].join(" ").to_lowercase();
+                            let val = tokens[vi + 1..].join(" ");
+                            if name == "clear hash" || name == "clearhash" {
+                                SHARED_TT.clear();
+                            } else if name == "hash" {
+                                let mb = val
+                                    .parse::<usize>()
+                                    .unwrap_or(DEFAULT_HASH_MB)
+                                    .clamp(1, MAX_HASH_MB);
+                                SHARED_TT.resize_mb(mb);
+                            } else if name == "usennue" {
+                                use_nnue = val.eq_ignore_ascii_case("true");
+                                if use_nnue {
+                                    if !load_default_or_file_nnue(&eval_file) {
+                                        clear_nnue();
+                                    }
+                                } else {
                                     clear_nnue();
                                 }
+                            } else if name == "evalfile" {
+                                eval_file = val;
+                                if use_nnue && !load_default_or_file_nnue(&eval_file) {
+                                    clear_nnue();
+                                }
+                            } else if name == "threads" {
+                                threads = val.parse::<usize>().unwrap_or(1).clamp(1, 64);
+                            } else if name == "move overhead" || name == "moveoverhead" {
+                                move_overhead = val.parse::<u64>().unwrap_or(20).min(2000);
                             } else {
-                                clear_nnue();
+                                #[cfg(feature = "tune")]
+                                if let Ok(iv) = val.parse::<i32>() {
+                                    let _ = chess0_rs::params::set_param(&name, iv);
+                                }
                             }
-                        } else if name == "evalfile" {
-                            eval_file = val;
-                            if use_nnue && !try_load_nnue(&eval_file) {
-                                clear_nnue();
-                            }
-                        } else if name == "threads" {
-                            threads = val.parse::<usize>().unwrap_or(1).clamp(1, 64);
-                        } else if name == "moveoverhead" {
-                            move_overhead = val.parse::<u64>().unwrap_or(20).min(2000);
+                        }
+                    } else {
+                        let name = tokens[ni + 1..].join(" ").to_lowercase();
+                        if name == "clear hash" || name == "clearhash" {
+                            SHARED_TT.clear();
                         }
                     }
                 }
@@ -813,12 +886,13 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                         let mut out = io::stdout();
                         let _ = writeln!(
                             out,
-                            "info depth {} seldepth {} multipv 1 score {} nodes {} nps {} time {} pv {}",
+                            "info depth {} seldepth {} multipv 1 score {} nodes {} nps {} hashfull {} time {} pv {}",
                             info.depth,
                             info.seldepth,
                             format_score(info.score),
                             info.nodes,
                             nps,
+                            SHARED_TT.hashfull(),
                             info.time_ms,
                             pv_str.join(" ")
                         );
@@ -860,6 +934,9 @@ fn main() {
     let args: Vec<String> = env::args().collect();
 
     let mut use_nnue = true;
+    #[cfg(feature = "embed-nnue")]
+    let mut eval_file = "<embedded>".to_string();
+    #[cfg(not(feature = "embed-nnue"))]
     let mut eval_file = "public/nnue-v1.bin".to_string();
     let mut i = 1usize;
     while i < args.len() {
@@ -901,7 +978,7 @@ fn main() {
                 .and_then(|a| a.parse().ok())
                 .unwrap_or(12);
             if use_nnue {
-                assert!(try_load_nnue(&eval_file), "failed to load {}", eval_file);
+                assert!(load_default_or_file_nnue(&eval_file), "failed to load {}", eval_file);
             } else {
                 clear_nnue();
             }
@@ -912,6 +989,10 @@ fn main() {
             run_nnue_parity(path);
         }
         "datagen" => run_datagen(&args, use_nnue, &eval_file),
+        #[cfg(feature = "tune")]
+        "spsa-params" => {
+            println!("{}", chess0_rs::params::spsa_manifest_json());
+        }
         _ => run_uci(use_nnue, eval_file),
     }
 }
