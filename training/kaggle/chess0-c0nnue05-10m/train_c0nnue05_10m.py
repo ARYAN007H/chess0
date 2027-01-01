@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """
-Kaggle 2xT4 Runner — Chess0 C0NNUE05 HalfK32-416 (10.23M) dual-head + PSQT + volatility.
+Kaggle 2xT4 Runner — Chess0 C0NNUE05 HalfK32-416 (10.23M) Dual-Head Eval+Volatility + PSQT Bypass.
 
 Pipeline:
-  1. Downloads the proven C0NNUE04 10M release net (nnue-v4-10m-ft if present, else nnue-v4-10m-rc1).
-  2. Compiles native AVX2 chess0-cli and libchess0_feeder.so.
-  3. Generates ~1.8M fresh NDD2 positions (25k games, 6k nodes) with static_eval + swing_cp.
-  4. Warm-starts C0NNUE05 from the C0NNUE04 binary and trains 4.0B positions on 2xT4 DDP:
-     92% unseen test80-ft + 8% NDD2 volatility mix.
+  1. Downloads best available C0NNUE04 10M release net (`nnue-v4-10m-ft` if published, else `nnue-v4-10m-rc1`).
+  2. Compiles native AVX2 `chess0-cli` and `libchess0_feeder.so`.
+  3. Generates 25,000 on-policy Chess0-10M self-play games (~1.8M quiet NDD2 positions with
+     exact `static_eval` + `swing_cp = |deep_cp - static_cp|` targets, O(1) RAM).
+  4. Warm-starts C0NNUE05 bit-exactly (or auto-resumes from `/kaggle/input/**/*.pt`) and runs
+     zero-sync FP16 AMP `torchrun` 2xT4 DDP on 4.0B positions: 92% unseen `test80-ft` + 8% VRAM-resident NDD2.
 """
+import glob
 import os
 import subprocess
 import sys
@@ -16,10 +18,18 @@ import sys
 REPO_OWNER = "ARYAN007H"
 REPO_NAME = "chess0"
 BRANCH = os.environ.get("CHESS0_BRANCH", "main")
-ASSET_NAME = os.environ.get("CHESS0_NNUE_ASSET", "nnue-v4-halfk32-416-10m.bin")
-RELEASE_TAG_FT = os.environ.get("CHESS0_NNUE_TAG_FT", "nnue-v4-10m-ft")
-RELEASE_TAG_RC = os.environ.get("CHESS0_NNUE_TAG_RC", "nnue-v4-10m-rc1")
 RELEASE_TAG = os.environ.get("CHESS0_NNUE_TAG", "")
+ASSET_NAME = os.environ.get("CHESS0_NNUE_ASSET", "")
+
+CANDIDATES = (
+    [(RELEASE_TAG, ASSET_NAME or "nnue-v4-halfk32-416-10m.bin")]
+    if RELEASE_TAG
+    else [
+        ("nnue-v4-10m-ft", "nnue-v4-halfk32-416-10m-ft.bin"),
+        ("nnue-v4-10m-ft", "nnue-v4-halfk32-416-10m.bin"),
+        ("nnue-v4-10m-rc1", "nnue-v4-halfk32-416-10m.bin"),
+    ]
+)
 
 REPO_URL = f"https://github.com/{REPO_OWNER}/{REPO_NAME}.git"
 REPO_DIR = "/kaggle/tmp/chess0"
@@ -46,15 +56,14 @@ def detect_gpu_count() -> int:
 
 
 def download_base_net() -> str:
-    tags = [RELEASE_TAG] if RELEASE_TAG else [RELEASE_TAG_FT, RELEASE_TAG_RC]
     last_rc = 1
-    for tag in tags:
-        url = f"https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{tag}/{ASSET_NAME}"
-        print(f"trying base net {tag}/{ASSET_NAME}", flush=True)
+    for tag, asset in CANDIDATES:
+        url = f"https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{tag}/{asset}"
+        print(f"trying base net {tag}/{asset}", flush=True)
         last_rc = run(f"curl -fSL --retry 3 --retry-delay 4 -o {BASE_BIN} {url}", check=False)
-        if last_rc == 0 and os.path.isfile(BASE_BIN) and os.path.getsize(BASE_BIN) > 1024:
-            print(f"downloaded base C0NNUE04 net from {tag}", flush=True)
-            return tag
+        if last_rc == 0 and os.path.isfile(BASE_BIN) and os.path.getsize(BASE_BIN) > 1024 * 1024:
+            print(f"downloaded base C0NNUE04 net from {tag}/{asset}", flush=True)
+            return f"{tag}/{asset}"
     raise SystemExit(f"failed to download base C0NNUE04 net (last curl rc={last_rc})")
 
 
@@ -102,6 +111,13 @@ def main() -> None:
     )
     assert os.path.isfile(NDD2_BIN) and os.path.getsize(NDD2_BIN) > 4096, f"missing {NDD2_BIN}"
 
+    resume_candidates = sorted(glob.glob("/kaggle/input/**/c0nnue05-halfk32-416-10m*.pt", recursive=True))
+    init_or_resume = (
+        f"--resume {resume_candidates[-1]}"
+        if resume_candidates
+        else f"--init-from-v4-bin {BASE_BIN}"
+    )
+
     n_gpus = detect_gpu_count()
     train_script = os.path.join(REPO_DIR, "training", "train_c0nnue05.py")
     launcher = (
@@ -115,13 +131,14 @@ def main() -> None:
         f"{launcher} {train_script} "
         f"--hf-manifest test80-ft "
         f"--ndd2-vol {NDD2_BIN} --vol-mix-ratio 0.08 "
-        f"--init-from-v4-bin {BASE_BIN} "
+        f"{init_or_resume} "
         f"--feeder-lib {feeder_lib} "
         f"--scratch-dir {SCRATCH_DIR} "
         f"--features halfk32 --h1 416 --buckets 8 "
         f"--batch 16384 --lr 3.0e-4 --lr-min 1.0e-5 "
-        f"--schedule cosine --weight-decay 0.001 --vol-weight 0.05 "
-        f"--total-positions 4000000000 --max-hours 9.8 "
+        f"--schedule cosine --weight-decay 0.001 --vol-weight 0.05 --ema-decay 0.999 "
+        f"--total-positions 4000000000 --superbatch-size 100000000 --max-hours 9.8 "
+        f"--reservoir 1048576 --feeder-threads 4 "
         f"--checkpoint {WORK_DIR}/c0nnue05-halfk32-416-10m.pt "
         f"--out {OUT_BIN} --parity-check"
     )

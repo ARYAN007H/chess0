@@ -12,9 +12,15 @@ on:
       tc:
         description: 'Time control'
         default: '5+0.05'
-      rounds_per_opponent:
-        description: 'Paired rounds per CCRL anchor (2 games per round)'
+      peer_rounds:
+        description: 'Paired rounds vs Weiss 2.0 (~3270 peer anchor; 2 games/round)'
+        default: '60'
+      sf_rounds:
+        description: 'Paired rounds vs Stockfish 19 UCI_Elo=3190 (2 games/round)'
         default: '40'
+      ceiling_rounds:
+        description: 'Paired rounds vs Clover 9.1 & Stormphrax 8.0 (2 games/round)'
+        default: '20'
       hash_mb:
         description: 'Hash table size in MB for every engine'
         default: '64'
@@ -58,7 +64,7 @@ jobs:
           ../../dist-ccrl/chess0-avx2.exe bench 12
           printf 'uci\nquit\n' | ../../dist-ccrl/chess0-avx2.exe | grep -E "id name"
 
-      - name: Download prebuilt fastchess, opening book, and CCRL anchors
+      - name: Download Prebuilt fastchess, Opening Book & CCRL Anchors
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -67,20 +73,15 @@ jobs:
           mkdir -p /tmp/gauntlet /tmp/book /tmp/anchors
           cd /tmp/gauntlet
 
-          echo "=== fastchess Windows x86-64 ==="
           gh release download -R Disservin/fastchess -p "fastchess-windows-x86-64.zip" --clobber
           unzip -o fastchess-windows-x86-64.zip
           FAST="$(find . -iname 'fastchess*.exe' | head -n 1)"
           test -n "$FAST"
           cp "$FAST" /tmp/gauntlet/fastchess.exe
-          /tmp/gauntlet/fastchess.exe --help >/dev/null || true
 
-          echo "=== 8moves_v3 opening book ==="
           gh repo clone official-stockfish/books /tmp/books -- --depth 1
           unzip -o /tmp/books/8moves_v3.pgn.zip -d /tmp/book
-          ls -lh /tmp/book/8moves_v3.pgn
 
-          echo "=== Weiss 2.0 ==="
           gh release download v2.0 -R TerjeKir/weiss -p "Weiss-2.0-windows-collection.zip" -D /tmp/anchors --clobber
           mkdir -p /tmp/anchors/weiss
           unzip -o /tmp/anchors/Weiss-2.0-windows-collection.zip -d /tmp/anchors/weiss
@@ -91,19 +92,12 @@ jobs:
           test -n "$WEISS"
           cp "$WEISS" /tmp/anchors/weiss.exe
 
-          echo "=== Clover 9.1 AVX2 ==="
           gh release download v9.1 -R lucametehau/CloverEngine -p "Clover.9.1-avx2.exe" -D /tmp/anchors --clobber
           cp /tmp/anchors/Clover.9.1-avx2.exe /tmp/anchors/clover.exe
 
-          echo "=== Alexandria 9.1.0 AVX2 ==="
-          gh release download v9.1.0 -R PGG106/Alexandria -p "Alexandria-9.1.0-avx2.exe" -D /tmp/anchors --clobber
-          cp /tmp/anchors/Alexandria-9.1.0-avx2.exe /tmp/anchors/alexandria.exe
-
-          echo "=== Stormphrax 8.0.0 AVX2-BMI2 ==="
           gh release download v8.0.0 -R Ciekce/Stormphrax -p "stormphrax-8.0.0-avx2-bmi2.exe" -D /tmp/anchors --clobber
           cp /tmp/anchors/stormphrax-8.0.0-avx2-bmi2.exe /tmp/anchors/stormphrax.exe
 
-          echo "=== Stockfish 19 Windows universal ==="
           gh release download sf_19 -R official-stockfish/Stockfish -p "stockfish-windows-x86-64-universal.zip" -D /tmp/anchors --clobber
           mkdir -p /tmp/anchors/sf
           unzip -o /tmp/anchors/stockfish-windows-x86-64-universal.zip -d /tmp/anchors/sf
@@ -118,61 +112,58 @@ jobs:
         run: |
           set -euo pipefail
           TC="${{ inputs.tc || '5+0.05' }}"
-          ROUNDS="${{ inputs.rounds_per_opponent || '40' }}"
+          PEER_R="${{ inputs.peer_rounds || '60' }}"
+          SF_R="${{ inputs.sf_rounds || '40' }}"
+          CEIL_R="${{ inputs.ceiling_rounds || '20' }}"
           HASH="${{ inputs.hash_mb || '64' }}"
           CHESS0="$(cygpath -w "$GITHUB_WORKSPACE/dist-ccrl/chess0-avx2.exe")"
           BOOK="$(cygpath -w /tmp/book/8moves_v3.pgn)"
           FAST=/tmp/gauntlet/fastchess.exe
-          PGN=ccrl-gauntlet.pgn
-          rm -f "$PGN" /tmp/gauntlet/summary.txt
+          mkdir -p pgns
+          rm -f pgns/*.pgn /tmp/gauntlet/summary.txt
 
           run_match() {
             local name="$1"
-            local cmd="$2"
-            shift 2
+            local rounds="$2"
+            local cmd="$3"
+            shift 3
+            local pgn_win
+            pgn_win="$(cygpath -w "$GITHUB_WORKSPACE/pgns/chess0-vs-${name}.pgn")"
             echo ""
-            echo "=== Chess0 1.0 vs ${name} | tc=${TC} rounds=${ROUNDS} hash=${HASH} ==="
+            echo "=== Chess0 1.0 vs ${name} | tc=${TC} rounds=${rounds} ($((rounds*2)) games) hash=${HASH}MB ==="
             "$FAST" \
               -engine cmd="$CHESS0" name=Chess0-1.0 option.Hash="$HASH" \
               -engine cmd="$cmd" name="$name" option.Hash="$HASH" "$@" \
-              -each tc="$TC" timemargin=200 \
+              -each tc="$TC" timemargin=250 \
               -openings file="$BOOK" format=pgn order=random \
-              -rounds "$ROUNDS" -repeat \
-              -concurrency 4 \
+              -rounds "$rounds" -repeat \
+              -concurrency 3 \
               -recover \
-              -ratinginterval 10 \
-              -pgnout file="$PGN" \
+              -draw movenumber=40 movecount=8 score=10 \
+              -resign movecount=4 score=750 \
+              -ratinginterval 20 \
+              -pgnout file="$pgn_win" \
               | tee "/tmp/gauntlet/${name}.log"
             echo "${name}" >> /tmp/gauntlet/summary.txt
-            grep -E "Results of|Elo:|LOS:|Games:|Ptnml" "/tmp/gauntlet/${name}.log" | tail -n 8 >> /tmp/gauntlet/summary.txt
+            grep -E "Results of|Elo:|LOS:|Games:|Ptnml|Total Time" "/tmp/gauntlet/${name}.log" | tail -n 8 >> /tmp/gauntlet/summary.txt
             echo "" >> /tmp/gauntlet/summary.txt
           }
 
-          run_match "Weiss-2.0" "$(cygpath -w /tmp/anchors/weiss.exe)"
-          run_match "Clover-9.1" "$(cygpath -w /tmp/anchors/clover.exe)"
-          run_match "Alexandria-9.1" "$(cygpath -w /tmp/anchors/alexandria.exe)"
-          run_match "Stormphrax-8.0" "$(cygpath -w /tmp/anchors/stormphrax.exe)"
-          run_match "Stockfish-19-3190" "$(cygpath -w /tmp/anchors/stockfish.exe)" \
+          run_match "Weiss-2.0" "$PEER_R" "$(cygpath -w /tmp/anchors/weiss.exe)"
+          run_match "Stockfish-19-3190" "$SF_R" "$(cygpath -w /tmp/anchors/stockfish.exe)" \
             option.UCI_LimitStrength=true option.UCI_Elo=3190
+          run_match "Clover-9.1" "$CEIL_R" "$(cygpath -w /tmp/anchors/clover.exe)"
+          run_match "Stormphrax-8.0" "$CEIL_R" "$(cygpath -w /tmp/anchors/stormphrax.exe)"
+
+          cat pgns/chess0-vs-*.pgn > pgns/ccrl-gauntlet-all.pgn
 
           echo ""
           echo "========== CCRL Anchor Gauntlet Summary =========="
-          printf '%-22s %s\n' "Anchor" "Result"
-          printf '%-22s %s\n' "----------------------" "------------------------------"
-          awk '
-            /^Weiss-2.0$|^Clover-9.1$|^Alexandria-9.1$|^Stormphrax-8.0$|^Stockfish-19-3190$/ { name=$0; next }
-            /^Elo:/ { elo=$0 }
-            /^Games:/ { games=$0 }
-            /^LOS:/ { los=$0 }
-            /^Ptnml/ {
-              printf "%-22s %s | %s | %s\n", name, elo, games, los
-            }
-          ' /tmp/gauntlet/summary.txt
-          echo "=================================================="
           cat /tmp/gauntlet/summary.txt
+          echo "=================================================="
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ccrl-gauntlet-pgn
-          path: ccrl-gauntlet.pgn
+          name: ccrl-gauntlet-pgns
+          path: pgns/*.pgn

@@ -179,6 +179,20 @@ jobs:
           assert len(py_vol) == 5 and len(rs_vol) == 5 and py_vol == rs_vol, f"C0NNUE05 vol MISMATCH:\nPY={py_vol}\nRS={rs_vol}"
           print("PASS [C0NNUE05 Dual-Head Eval+Volatility + PSQT]: Python == Native AVX2 + 24-ply Finny (0 cp, 0 vol diff)")
           PY
+          timeout 30 python3 training/train_c0nnue05.py \
+            --binpack /tmp/p3-smoke.bin \
+            --ndd2-vol /tmp/p5-ndd2.bin --vol-mix-ratio 0.25 \
+            --feeder-lib /tmp/p3-bins/libchess0_feeder.so \
+            --features halfk32 --h1 416 --buckets 8 \
+            --init-from-v4-bin /tmp/c0nnue04-halfk32-416.bin \
+            --batch 64 --lr 2e-4 --lr-min 1e-5 --schedule cosine \
+            --weight-decay 0.001 --vol-weight 0.05 --ema-decay 0.99 \
+            --total-positions 256 --superbatch-size 256 \
+            --reservoir 64 --feeder-threads 2 --checkpoint "" \
+            --out /tmp/c0nnue05-stream-smoke.bin --parity-check > /tmp/py-v5-stream.txt
+          /tmp/p3-bins/chess0-rs nnue-parity /tmp/c0nnue05-stream-smoke.bin | tee /tmp/rs-v5-stream.txt
+          grep -q "LAZY_PARITY_OK" /tmp/rs-v5-stream.txt
+          echo "PASS [C0NNUE05 streaming + GPU/VRAM NDD2 vol mix]: 0-cp/0-vol parity & clean exit"
 
       - name: 3. Speed & WASM Parity Proof — Legacy 102K vs HalfK32-256 (6.30M) vs HalfK32-416 (10.23M)
         run: |
