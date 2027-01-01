@@ -636,7 +636,7 @@ impl AccStack {
     pub fn refresh_v4_persp(&mut self, ply: usize, b: &Board, persp: usize) {
         let net = unsafe { &*NET.get() };
         let h1 = net.h1;
-        let base = persp * MAX_H1_V4;
+        let base = persp * h1;
         let persp_white = persp == 0;
         let w1 = &net.w1.0;
 
@@ -739,7 +739,7 @@ impl AccStack {
 
         let h1 = net.h1;
         let w1 = &net.w1.0;
-        let base = persp * MAX_H1_V4;
+        let base = persp * h1;
 
         while p < ply {
             let next_p = p + 1;
@@ -817,6 +817,184 @@ impl AccStack {
                 }
             }
             right[0].computed_pair[persp] = true;
+            p = next_p;
+        }
+    }
+
+    /// Fused single-walk lazy update for both perspectives simultaneously when both are dirty.
+    /// Eliminates redundant ply-chain walks, delta loads, and keeps White [0..h1] + Black [h1..2*h1] hot in L1.
+    #[inline(always)]
+    fn ensure_v4_both(&mut self, ply: usize, b: &Board) {
+        let cp = unsafe { self.entries.get_unchecked(ply).computed_pair };
+        if cp[0] && cp[1] {
+            return;
+        }
+        if cp[0] {
+            self.ensure_v4_persp(ply, b, 1);
+            return;
+        }
+        if cp[1] {
+            self.ensure_v4_persp(ply, b, 0);
+            return;
+        }
+
+        let net = unsafe { &*NET.get() };
+        let mut p = ply;
+        let mut need_refresh_w = false;
+        let mut need_refresh_b = false;
+
+        while p > 0 {
+            let e = unsafe { self.entries.get_unchecked(p) };
+            if e.computed_pair[0] && e.computed_pair[1] {
+                break;
+            }
+            if e.computed_pair[0] || e.computed_pair[1] {
+                self.ensure_v4_persp(ply, b, 0);
+                self.ensure_v4_persp(ply, b, 1);
+                return;
+            }
+            if net.half_k && e.delta.king_moved != 0 {
+                let d = e.delta;
+                let from_sq = d.rem[0].2 as usize;
+                let to_sq = d.add[0].2 as usize;
+                if (d.king_moved & 1) != 0
+                    && halfk_bucket_mirror(from_sq, true, net.king_buckets)
+                        != halfk_bucket_mirror(to_sq, true, net.king_buckets)
+                {
+                    need_refresh_w = true;
+                }
+                if (d.king_moved & 2) != 0
+                    && halfk_bucket_mirror(from_sq, false, net.king_buckets)
+                        != halfk_bucket_mirror(to_sq, false, net.king_buckets)
+                {
+                    need_refresh_b = true;
+                }
+                if need_refresh_w || need_refresh_b {
+                    break;
+                }
+            }
+            p -= 1;
+        }
+
+        if need_refresh_w || need_refresh_b {
+            if need_refresh_w {
+                self.refresh_v4_persp(ply, b, 0);
+            } else {
+                self.ensure_v4_persp(ply, b, 0);
+            }
+            if need_refresh_b {
+                self.refresh_v4_persp(ply, b, 1);
+            } else {
+                self.ensure_v4_persp(ply, b, 1);
+            }
+            return;
+        }
+
+        let anc = unsafe { self.entries.get_unchecked(p).computed_pair };
+        if !anc[0] || !anc[1] {
+            self.ensure_v4_persp(ply, b, 0);
+            self.ensure_v4_persp(ply, b, 1);
+            return;
+        }
+
+        let h1 = net.h1;
+        let w1 = &net.w1.0;
+        let has_psqt = net.has_psqt;
+        let nb = net.h2;
+
+        while p < ply {
+            let next_p = p + 1;
+            let d = unsafe { self.entries.get_unchecked(next_p).delta };
+            let (left, right) = self.entries.split_at_mut(next_p);
+            let src_all = &left[p].v[..2 * h1];
+            let dst_all = &mut right[0].v[..2 * h1];
+            let (src_w, src_b) = src_all.split_at(h1);
+            let (dst_w, dst_b) = dst_all.split_at_mut(h1);
+
+            if d.rem_len == 0 && d.add_len == 0 {
+                dst_w.copy_from_slice(src_w);
+                dst_b.copy_from_slice(src_b);
+                if has_psqt {
+                    right[0].psqt = left[p].psqt;
+                }
+            } else if d.rem_len == 1 && d.add_len == 1 {
+                let (rc, rp, rs) = d.rem[0];
+                let (ac, ap, asq) = d.add[0];
+                let (rfw, rfb) = feature_pair(net, b, rc as usize, rp as usize, rs as usize);
+                let (afw, afb) = feature_pair(net, b, ac as usize, ap as usize, asq as usize);
+                sub_add_i16(src_w, &w1[rfw * h1..rfw * h1 + h1], &w1[afw * h1..afw * h1 + h1], dst_w);
+                sub_add_i16(src_b, &w1[rfb * h1..rfb * h1 + h1], &w1[afb * h1..afb * h1 + h1], dst_b);
+                if has_psqt {
+                    let mut pqw = left[p].psqt[0];
+                    let mut pqb = left[p].psqt[1];
+                    sub_psqt_row(&mut pqw, &net.psqt.0, rfw, nb);
+                    add_psqt_row(&mut pqw, &net.psqt.0, afw, nb);
+                    sub_psqt_row(&mut pqb, &net.psqt.0, rfb, nb);
+                    add_psqt_row(&mut pqb, &net.psqt.0, afb, nb);
+                    right[0].psqt = [pqw, pqb];
+                }
+            } else if d.rem_len == 2 && d.add_len == 1 {
+                let (r0c, r0p, r0s) = d.rem[0];
+                let (r1c, r1p, r1s) = d.rem[1];
+                let (ac, ap, asq) = d.add[0];
+                let (r0w, r0b) = feature_pair(net, b, r0c as usize, r0p as usize, r0s as usize);
+                let (r1w, r1b) = feature_pair(net, b, r1c as usize, r1p as usize, r1s as usize);
+                let (afw, afb) = feature_pair(net, b, ac as usize, ap as usize, asq as usize);
+                sub_sub_add_i16(
+                    src_w,
+                    &w1[r0w * h1..r0w * h1 + h1],
+                    &w1[r1w * h1..r1w * h1 + h1],
+                    &w1[afw * h1..afw * h1 + h1],
+                    dst_w,
+                );
+                sub_sub_add_i16(
+                    src_b,
+                    &w1[r0b * h1..r0b * h1 + h1],
+                    &w1[r1b * h1..r1b * h1 + h1],
+                    &w1[afb * h1..afb * h1 + h1],
+                    dst_b,
+                );
+                if has_psqt {
+                    let mut pqw = left[p].psqt[0];
+                    let mut pqb = left[p].psqt[1];
+                    sub_psqt_row(&mut pqw, &net.psqt.0, r0w, nb);
+                    sub_psqt_row(&mut pqw, &net.psqt.0, r1w, nb);
+                    add_psqt_row(&mut pqw, &net.psqt.0, afw, nb);
+                    sub_psqt_row(&mut pqb, &net.psqt.0, r0b, nb);
+                    sub_psqt_row(&mut pqb, &net.psqt.0, r1b, nb);
+                    add_psqt_row(&mut pqb, &net.psqt.0, afb, nb);
+                    right[0].psqt = [pqw, pqb];
+                }
+            } else {
+                dst_w.copy_from_slice(src_w);
+                dst_b.copy_from_slice(src_b);
+                let mut pqw = left[p].psqt[0];
+                let mut pqb = left[p].psqt[1];
+                for k in 0..(d.rem_len as usize) {
+                    let (c, pc, sq) = d.rem[k];
+                    let (fw, fb) = feature_pair(net, b, c as usize, pc as usize, sq as usize);
+                    sub_row_i16(dst_w, &w1[fw * h1..fw * h1 + h1]);
+                    sub_row_i16(dst_b, &w1[fb * h1..fb * h1 + h1]);
+                    if has_psqt {
+                        sub_psqt_row(&mut pqw, &net.psqt.0, fw, nb);
+                        sub_psqt_row(&mut pqb, &net.psqt.0, fb, nb);
+                    }
+                }
+                for k in 0..(d.add_len as usize) {
+                    let (c, pc, sq) = d.add[k];
+                    let (fw, fb) = feature_pair(net, b, c as usize, pc as usize, sq as usize);
+                    add_row_i16(dst_w, &w1[fw * h1..fw * h1 + h1]);
+                    add_row_i16(dst_b, &w1[fb * h1..fb * h1 + h1]);
+                    if has_psqt {
+                        add_psqt_row(&mut pqw, &net.psqt.0, fw, nb);
+                        add_psqt_row(&mut pqb, &net.psqt.0, fb, nb);
+                    }
+                }
+                if has_psqt {
+                    right[0].psqt = [pqw, pqb];
+                }
+            }
+            right[0].computed_pair = [true, true];
             p = next_p;
         }
     }
@@ -959,14 +1137,13 @@ impl AccStack {
     pub fn eval_stm(&mut self, ply: usize, b: &Board) -> i32 {
         let net = unsafe { &*NET.get() };
         if net.is_v4 {
-            self.ensure_v4_persp(ply, b, 0);
-            self.ensure_v4_persp(ply, b, 1);
+            self.ensure_v4_both(ply, b);
             let e = unsafe { self.entries.get_unchecked(ply) };
             let h1 = net.h1;
             let (us, them, pq_us, pq_them) = if b.stm as usize == WHITE {
-                (&e.v[0..h1], &e.v[MAX_H1_V4..MAX_H1_V4 + h1], &e.psqt[0], &e.psqt[1])
+                (&e.v[0..h1], &e.v[h1..2 * h1], &e.psqt[0], &e.psqt[1])
             } else {
-                (&e.v[MAX_H1_V4..MAX_H1_V4 + h1], &e.v[0..h1], &e.psqt[1], &e.psqt[0])
+                (&e.v[h1..2 * h1], &e.v[0..h1], &e.psqt[1], &e.psqt[0])
             };
             let pcs = b.occ().count_ones() as usize;
             let bucket = (pcs.saturating_sub(2) / 4).min(net.h2 - 1);
@@ -994,14 +1171,13 @@ impl AccStack {
     pub fn eval_stm_with_vol(&mut self, ply: usize, b: &Board) -> (i32, i32) {
         let net = unsafe { &*NET.get() };
         if net.is_v4 {
-            self.ensure_v4_persp(ply, b, 0);
-            self.ensure_v4_persp(ply, b, 1);
+            self.ensure_v4_both(ply, b);
             let e = unsafe { self.entries.get_unchecked(ply) };
             let h1 = net.h1;
             let (us, them, pq_us, pq_them) = if b.stm as usize == WHITE {
-                (&e.v[0..h1], &e.v[MAX_H1_V4..MAX_H1_V4 + h1], &e.psqt[0], &e.psqt[1])
+                (&e.v[0..h1], &e.v[h1..2 * h1], &e.psqt[0], &e.psqt[1])
             } else {
-                (&e.v[MAX_H1_V4..MAX_H1_V4 + h1], &e.v[0..h1], &e.psqt[1], &e.psqt[0])
+                (&e.v[h1..2 * h1], &e.v[0..h1], &e.psqt[1], &e.psqt[0])
             };
             let pcs = b.occ().count_ones() as usize;
             let bucket = (pcs.saturating_sub(2) / 4).min(net.h2 - 1);

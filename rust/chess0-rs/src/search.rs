@@ -9,7 +9,7 @@
 
 use crate::board::{Board, NnueDelta, SEE_VAL};
 use crate::eval::eval_pesto_stm;
-use crate::movegen::{gen_captures, gen_legal};
+use crate::movegen::{checkers_and_pinned_pub, gen_captures, gen_captures_cp, gen_legal, gen_quiets_cp};
 use crate::nnue::{nnue_loaded, AccStack, MAX_ACC_PLY};
 use crate::params;
 use crate::tt::{SHARED_TT, BOUND_EXACT, BOUND_LOWER, BOUND_UPPER};
@@ -170,6 +170,10 @@ pub struct EngineState {
     /// 0 = main thread, 1..N = Lazy SMP helpers
     pub thread_id: u16,
     pub external_stop: Option<fn() -> bool>,
+    pub ponder_active: Option<fn() -> bool>,
+    pub ponder_hit_pending: bool,
+    pub ponder_hit_ms: u64,
+    pub saved_hard_ms: u64,
 }
 
 /// 100% all-zero static initializer -> 0 bytes in .wasm binary!
@@ -209,6 +213,10 @@ static ENGINE: SyncCell<EngineState> = SyncCell::new(EngineState {
     now_fn: None,
     thread_id: 0,
     external_stop: None,
+    ponder_active: None,
+    ponder_hit_pending: false,
+    ponder_hit_ms: 0,
+    saved_hard_ms: 0,
 });
 
 #[inline(always)]
@@ -332,15 +340,31 @@ impl EngineState {
                     return true;
                 }
             }
-            if self.max_nodes != 0 && self.nodes >= self.max_nodes {
-                self.stopped = true;
-                return true;
+            let pondering = self.ponder_active.is_some_and(|f| f());
+            if !pondering {
+                if self.ponder_hit_pending {
+                    self.ponder_hit_pending = false;
+                    let now = self.now_ms();
+                    self.ponder_hit_ms = now;
+                    self.hard_deadline_ms = if self.saved_hard_ms > 0 {
+                        now.saturating_add(self.saved_hard_ms).max(1)
+                    } else {
+                        0
+                    };
+                }
+                if self.max_nodes != 0 && self.nodes >= self.max_nodes {
+                    self.stopped = true;
+                    return true;
+                }
+                if self.hard_deadline_ms != 0 && self.now_ms() >= self.hard_deadline_ms {
+                    self.stopped = true;
+                    return true;
+                }
             }
-            if self.hard_deadline_ms != 0 && self.now_ms() >= self.hard_deadline_ms {
-                self.stopped = true;
-                return true;
-            }
-        } else if self.max_nodes != 0 && self.nodes >= self.max_nodes {
+        } else if self.max_nodes != 0
+            && self.nodes >= self.max_nodes
+            && !self.ponder_active.is_some_and(|f| f())
+        {
             self.stopped = true;
             return true;
         }
@@ -561,6 +585,83 @@ impl EngineState {
         }
     }
 
+    /// Ultra-lean capture scorer for QSearch & Stage 1 (zero killer/counter/pawn-threat/cont-hist work).
+    #[inline(always)]
+    fn score_captures(&self, b: &Board, list: &MoveList, scores: &mut ScoreBuf, tt_move: Move) {
+        let us = b.stm as usize;
+        for i in 0..list.len {
+            let m = list.get(i);
+            if m == tt_move {
+                scores.set(i, 1 << 30);
+                continue;
+            }
+            let from = m.from();
+            let to = m.to();
+            let pc = (unsafe { *b.mailbox.get_unchecked(from) }) as usize;
+            let is_cap = m.is_capture();
+            let is_promo = m.is_promo();
+            let cap_pc = if m.flags() == FLAG_EP {
+                PAWN as usize
+            } else if is_cap {
+                (unsafe { *b.mailbox.get_unchecked(to) }) as usize
+            } else {
+                PAWN as usize
+            };
+            let victim_val = if is_cap { SEE_VAL[cap_pc] } else { 0 };
+            let promo_val = if is_promo { SEE_VAL[m.promo_piece() as usize] } else { 0 };
+            let mvv_lva = victim_val * 16 - SEE_VAL[pc] + promo_val * 8;
+            let ch = self.cap_hist[(us * 6 + pc) * 64 + to][cap_pc.min(5)] as i32 >> 3;
+            scores.set(i, (1 << 27) + mvv_lva + ch);
+        }
+    }
+
+    /// Quiet scorer for Stage 3 (called ONLY when TT, Good Captures, and Killers/Counter failed to cut off).
+    #[inline(always)]
+    fn score_quiets(
+        &self,
+        b: &Board,
+        list: &MoveList,
+        scores: &mut ScoreBuf,
+        ply: usize,
+        pawn_threats: u64,
+    ) {
+        let us = b.stm as usize;
+        let prev1 = if ply >= 1 { self.ply_pt1[ply - 1] as usize } else { 0 };
+        let prev2 = if ply >= 2 { self.ply_pt1[ply - 2] as usize } else { 0 };
+        let prev4 = if ply >= 4 { self.ply_pt1[ply - 4] as usize } else { 0 };
+
+        for i in 0..list.len {
+            let m = list.get(i);
+            let from = m.from();
+            let to = m.to();
+            let pc = (unsafe { *b.mailbox.get_unchecked(from) }) as usize;
+            if m.is_promo() {
+                let promo_val = SEE_VAL[m.promo_piece() as usize];
+                scores.set(i, (1 << 26) + promo_val * 8);
+                continue;
+            }
+            let pt = pc * 64 + to;
+            let mut s = self.history[us][from][to] as i32;
+            if prev1 > 0 {
+                s += self.cont_hist[prev1 - 1][pt] as i32;
+            }
+            if prev2 > 0 {
+                s += (self.cont_hist[prev2 - 1][pt] as i32) >> 1;
+            }
+            if prev4 > 0 {
+                s += (self.cont_hist[prev4 - 1][pt] as i32) >> 2;
+            }
+            if pc != PAWN as usize {
+                if ((pawn_threats >> from) & 1) != 0 && ((pawn_threats >> to) & 1) == 0 {
+                    s += 3500;
+                } else if ((pawn_threats >> to) & 1) != 0 {
+                    s -= 3500;
+                }
+            }
+            scores.set(i, s);
+        }
+    }
+
     fn score_moves(
         &self,
         b: &Board,
@@ -673,7 +774,8 @@ impl EngineState {
             return self.eval_raw(b, ply) + self.corr_at(b, ply);
         }
 
-        let checked = b.in_check();
+        let (checkers, pinned) = checkers_and_pinned_pub(b);
+        let checked = checkers != 0;
         let alpha_orig = alpha;
 
         let mut tt_move = Move::NULL;
@@ -720,13 +822,17 @@ impl EngineState {
         }
 
         let mut list = MoveList::new();
-        gen_captures(b, &mut list);
-        if checked && list.len == 0 {
-            return -MATE + (ply as i32);
+        gen_captures_cp(b, &mut list, checkers, pinned);
+        if list.len == 0 {
+            return if checked { -MATE + (ply as i32) } else { best_score };
         }
 
         let mut scores = ScoreBuf::new();
-        self.score_moves(b, &list, &mut scores, tt_move, ply, true);
+        if checked {
+            self.score_moves(b, &list, &mut scores, tt_move, ply, true);
+        } else {
+            self.score_captures(b, &list, &mut scores, tt_move);
+        }
 
         let mut best_move = Move::NULL;
         let next_ply = ply + 1;
@@ -858,7 +964,8 @@ impl EngineState {
             }
         }
 
-        let checked = b.in_check();
+        let (checkers, pinned) = checkers_and_pinned_pub(b);
+        let checked = checkers != 0;
         if checked && depth < MAX_PLY as i32 - 4 {
             depth += 1;
         }
@@ -1264,37 +1371,205 @@ impl EngineState {
             }
         }
 
-        // Stage 1: Generate all remaining strictly legal moves
+        // True Staged Move Generation (single reused MoveList + ScoreBuf -> -1.75 KiB/ply stack):
+        //   !checked: Stage 1 Good Captures -> Stage 2 Killers/Counter -> Stage 3 Quiets -> Stage 4 Bad Captures
+        //    checked: Stage 5 All Evasions
+        let us = b.stm as usize;
+        let mut stage: u8 = if checked { 5 } else { 1 };
+        let mut stage_init = false;
         let mut list = MoveList::new();
-        gen_legal(b, &mut list);
-        if list.len == 0 {
-            return if checked { -MATE + (ply as i32) } else { 0 };
-        }
-
         let mut scores = ScoreBuf::new();
-        self.score_moves(b, &list, &mut scores, Move::NULL, ply, false);
+        let mut idx: usize = 0;
+        let mut bad_caps: [MaybeUninit<(Move, i32)>; 32] = [MaybeUninit::uninit(); 32];
+        let mut bad_len: usize = 0;
+        let mut bad_idx: usize = 0;
+        let mut special_moves: [(Move, i32); 3] = [(Move::NULL, 0); 3];
+        let mut special_len: usize = 0;
+        let mut special_idx: usize = 0;
+        let mut any_legal = tried_tt != Move::NULL;
 
-        for i in 0..list.len {
-            let (mv, m_score) = loop {
-                let (cand, cs) = Self::pick_best(&mut list, &mut scores, i);
-                if cs >= (1 << 27) && cand.is_capture() && !cand.is_promo() {
-                    let from_pc = (unsafe { *b.mailbox.get_unchecked(cand.from()) }) as usize;
-                    let cap_pc = if cand.flags() == FLAG_EP {
-                        PAWN as usize
+        loop {
+            let (mv, m_score) = match stage {
+                1 => {
+                    if !stage_init {
+                        stage_init = true;
+                        idx = 0;
+                        gen_captures_cp(b, &mut list, 0, pinned);
+                        if list.len > 0 {
+                            any_legal = true;
+                            self.score_captures(b, &list, &mut scores, Move::NULL);
+                        }
+                    }
+                    let mut picked: Option<(Move, i32)> = None;
+                    while idx < list.len {
+                        let (cand, cs) = Self::pick_best(&mut list, &mut scores, idx);
+                        idx += 1;
+                        if cand == tried_tt
+                            || cand == excluded_mv
+                            || (is_root && self.is_root_excluded(cand))
+                        {
+                            continue;
+                        }
+                        if cand.is_capture() && !cand.is_promo() {
+                            let from_pc = (unsafe { *b.mailbox.get_unchecked(cand.from()) }) as usize;
+                            let cap_pc = if cand.flags() == FLAG_EP {
+                                PAWN as usize
+                            } else {
+                                (unsafe { *b.mailbox.get_unchecked(cand.to()) }) as usize
+                            };
+                            if SEE_VAL[from_pc] > SEE_VAL[cap_pc] && !b.see_ge(cand, 0) {
+                                if bad_len < 32 {
+                                    let payload = cs - (1 << 27);
+                                    unsafe {
+                                        bad_caps
+                                            .get_unchecked_mut(bad_len)
+                                            .write((cand, -(1 << 20) + payload));
+                                    }
+                                    bad_len += 1;
+                                }
+                                continue;
+                            }
+                        }
+                        picked = Some((cand, cs));
+                        break;
+                    }
+                    if let Some(pair) = picked {
+                        pair
                     } else {
-                        (unsafe { *b.mailbox.get_unchecked(cand.to()) }) as usize
-                    };
-                    if SEE_VAL[from_pc] > SEE_VAL[cap_pc] && !b.see_ge(cand, 0) {
-                        let payload = cs - (1 << 27);
-                        scores.set(i, -(1 << 20) + payload);
+                        stage = 2;
+                        stage_init = false;
                         continue;
                     }
                 }
-                break (cand, cs);
+                2 => {
+                    if !stage_init {
+                        stage_init = true;
+                        let k1 = self.killers[ply][0];
+                        let k2 = self.killers[ply][1];
+                        let counter = if ply >= 1 && self.ply_move[ply - 1] != Move::NULL {
+                            let pm = self.ply_move[ply - 1];
+                            self.counter_moves[us][pm.from()][pm.to()]
+                        } else {
+                            Move::NULL
+                        };
+                        for (sm, sc) in [
+                            (k1, 1 << 25),
+                            (k2, (1 << 25) - 1),
+                            (counter, (1 << 25) - 2),
+                        ] {
+                            if sm == Move::NULL
+                                || sm.is_capture()
+                                || sm.is_promo()
+                                || sm == tried_tt
+                                || sm == excluded_mv
+                                || (is_root && self.is_root_excluded(sm))
+                            {
+                                continue;
+                            }
+                            let mut dup = false;
+                            for j in 0..special_len {
+                                if special_moves[j].0 == sm {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if !dup && b.is_legal_tt_move(sm) {
+                                special_moves[special_len] = (sm, sc);
+                                special_len += 1;
+                                any_legal = true;
+                            }
+                        }
+                    }
+                    if special_idx < special_len {
+                        let pair = special_moves[special_idx];
+                        special_idx += 1;
+                        pair
+                    } else {
+                        stage = 3;
+                        stage_init = false;
+                        continue;
+                    }
+                }
+                3 => {
+                    if !stage_init {
+                        stage_init = true;
+                        idx = 0;
+                        gen_quiets_cp(b, &mut list, pinned);
+                        if list.len > 0 {
+                            any_legal = true;
+                            self.score_quiets(b, &list, &mut scores, ply, pawn_threats);
+                        }
+                    }
+                    let mut picked: Option<(Move, i32)> = None;
+                    while idx < list.len {
+                        let (cand, cs) = Self::pick_best(&mut list, &mut scores, idx);
+                        idx += 1;
+                        if cand == tried_tt
+                            || cand == excluded_mv
+                            || (is_root && self.is_root_excluded(cand))
+                        {
+                            continue;
+                        }
+                        let mut dup = false;
+                        for j in 0..special_len {
+                            if special_moves[j].0 == cand {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if dup {
+                            continue;
+                        }
+                        picked = Some((cand, cs));
+                        break;
+                    }
+                    if let Some(pair) = picked {
+                        pair
+                    } else {
+                        stage = 4;
+                        continue;
+                    }
+                }
+                4 => {
+                    if bad_idx < bad_len {
+                        let pair = unsafe { bad_caps.get_unchecked(bad_idx).assume_init() };
+                        bad_idx += 1;
+                        pair
+                    } else {
+                        break;
+                    }
+                }
+                _ => {
+                    if !stage_init {
+                        stage_init = true;
+                        idx = 0;
+                        gen_captures_cp(b, &mut list, checkers, pinned);
+                        if list.len == 0 {
+                            return -MATE + (ply as i32);
+                        }
+                        any_legal = true;
+                        self.score_moves(b, &list, &mut scores, Move::NULL, ply, false);
+                    }
+                    let mut picked: Option<(Move, i32)> = None;
+                    while idx < list.len {
+                        let (cand, cs) = Self::pick_best(&mut list, &mut scores, idx);
+                        idx += 1;
+                        if cand == tried_tt
+                            || cand == excluded_mv
+                            || (is_root && self.is_root_excluded(cand))
+                        {
+                            continue;
+                        }
+                        picked = Some((cand, cs));
+                        break;
+                    }
+                    if let Some(pair) = picked {
+                        pair
+                    } else {
+                        break;
+                    }
+                }
             };
-            if mv == tried_tt || mv == excluded_mv || (is_root && self.is_root_excluded(mv)) {
-                continue;
-            }
 
             let is_quiet = !mv.is_capture() && !mv.is_promo();
 
@@ -1419,7 +1694,7 @@ impl EngineState {
                     let d = (depth as usize).min(63);
                     let m_idx = moves_searched.min(63);
                     let ch = if cap_pc < 6 {
-                        self.cap_hist[(b.stm as usize * 6 + pc) * 64 + to][cap_pc] as i32
+                        self.cap_hist[(us * 6 + pc) * 64 + to][cap_pc] as i32
                     } else {
                         0
                     };
@@ -1506,6 +1781,10 @@ impl EngineState {
             }
         }
 
+        if !any_legal {
+            return if checked { -MATE + (ply as i32) } else { 0 };
+        }
+
         if moves_searched == 0 {
             return if excluded_mv != Move::NULL {
                 alpha
@@ -1577,16 +1856,22 @@ impl EngineState {
         }
         self.now_fn = now_fn;
         let start_ms = self.now_ms();
-        self.hard_deadline_ms = if limits.hard_ms > 0 {
+        let init_pondering = self.ponder_active.is_some_and(|f| f());
+        self.ponder_hit_pending = init_pondering;
+        self.ponder_hit_ms = 0;
+        self.saved_hard_ms = limits.hard_ms;
+        self.hard_deadline_ms = if !init_pondering && limits.hard_ms > 0 {
             start_ms.saturating_add(limits.hard_ms).max(1)
         } else {
             0
         };
-        let soft_deadline_ms = if limits.soft_ms > 0 {
+        let mut active_start_ms = start_ms;
+        let mut soft_deadline_ms = if !init_pondering && limits.soft_ms > 0 {
             start_ms.saturating_add(limits.soft_ms).max(1)
         } else {
             0
         };
+        let mut ponder_resumed = !init_pondering;
         self.max_nodes = limits.max_nodes;
         self.nodes = 0;
         self.seldepth = 0;
@@ -1712,50 +1997,76 @@ impl EngineState {
                 on_info(&info);
             }
 
-            if root_list.len == 1 && depth >= 4 && limits.max_depth == 0 {
-                break;
-            }
-            if best_score.abs() > MATE_BOUND && depth >= 4 && limits.max_depth == 0 {
-                break;
-            }
-            if soft_deadline_ms != 0 {
-                let now = self.now_ms();
-                if limits.soft_ms > 0 && limits.hard_ms > limits.soft_ms && depth >= 5 {
-                    let bm_nodes = self.root_node_counts[(best_move.from() << 6) | best_move.to()];
-                    let bm_frac = (bm_nodes as f64) / (self.nodes.max(1) as f64);
-                    let node_base = (params::tm_node_base() as f64) * 0.01;
-                    let node_slope = (params::tm_node_slope() as f64) * 0.01;
-                    let node_scale = if depth >= 7 {
-                        (node_base - node_slope * bm_frac).clamp(0.55, node_base)
+            let pondering_now = self.ponder_active.is_some_and(|f| f());
+            if !pondering_now {
+                if self.ponder_hit_pending {
+                    self.ponder_hit_pending = false;
+                    let now = self.now_ms();
+                    self.ponder_hit_ms = now;
+                    self.hard_deadline_ms = if self.saved_hard_ms > 0 {
+                        now.saturating_add(self.saved_hard_ms).max(1)
                     } else {
-                        1.0
+                        0
                     };
-                    let stab_scale = match bm_stability {
-                        0 => 1.25,
-                        1 => 1.05,
-                        2 => 0.94,
-                        3 => 0.85,
-                        _ => 0.78,
-                    };
-                    let drop_scale = if score_drop > 15 {
-                        1.0 + (score_drop.min(120) as f64) * (params::tm_drop_scale() as f64) * 0.0001
+                }
+                if !ponder_resumed {
+                    ponder_resumed = true;
+                    active_start_ms = if self.ponder_hit_ms != 0 {
+                        self.ponder_hit_ms
                     } else {
-                        1.0
+                        self.now_ms()
                     };
-                    let vol_scale = if self.root_vol_x > 0 {
-                        let rvol = self.root_vol_x - 1;
-                        (1.0 + ((rvol - 30) as f64) * (params::tm_vol_w() as f64) * 0.0001).clamp(0.85, 1.35)
+                    soft_deadline_ms = if limits.soft_ms > 0 {
+                        active_start_ms.saturating_add(limits.soft_ms).max(1)
                     } else {
-                        1.0
+                        0
                     };
-                    let eff_soft = ((limits.soft_ms as f64) * node_scale * stab_scale * drop_scale * vol_scale)
-                        .clamp((limits.soft_ms as f64) * 0.35, (limits.hard_ms as f64) * 0.85)
-                        as u64;
-                    if now.saturating_sub(start_ms) >= eff_soft {
+                }
+                if root_list.len == 1 && depth >= 4 && limits.max_depth == 0 {
+                    break;
+                }
+                if best_score.abs() > MATE_BOUND && depth >= 4 && limits.max_depth == 0 {
+                    break;
+                }
+                if soft_deadline_ms != 0 {
+                    let now = self.now_ms();
+                    if limits.soft_ms > 0 && limits.hard_ms > limits.soft_ms && depth >= 5 {
+                        let bm_nodes = self.root_node_counts[(best_move.from() << 6) | best_move.to()];
+                        let bm_frac = (bm_nodes as f64) / (self.nodes.max(1) as f64);
+                        let node_base = (params::tm_node_base() as f64) * 0.01;
+                        let node_slope = (params::tm_node_slope() as f64) * 0.01;
+                        let node_scale = if depth >= 7 {
+                            (node_base - node_slope * bm_frac).clamp(0.55, node_base)
+                        } else {
+                            1.0
+                        };
+                        let stab_scale = match bm_stability {
+                            0 => 1.25,
+                            1 => 1.05,
+                            2 => 0.94,
+                            3 => 0.85,
+                            _ => 0.78,
+                        };
+                        let drop_scale = if score_drop > 15 {
+                            1.0 + (score_drop.min(120) as f64) * (params::tm_drop_scale() as f64) * 0.0001
+                        } else {
+                            1.0
+                        };
+                        let vol_scale = if self.root_vol_x > 0 {
+                            let rvol = self.root_vol_x - 1;
+                            (1.0 + ((rvol - 30) as f64) * (params::tm_vol_w() as f64) * 0.0001).clamp(0.85, 1.35)
+                        } else {
+                            1.0
+                        };
+                        let eff_soft = ((limits.soft_ms as f64) * node_scale * stab_scale * drop_scale * vol_scale)
+                            .clamp((limits.soft_ms as f64) * 0.35, (limits.hard_ms as f64) * 0.85)
+                            as u64;
+                        if now.saturating_sub(active_start_ms) >= eff_soft {
+                            break;
+                        }
+                    } else if now >= soft_deadline_ms {
                         break;
                     }
-                } else if now >= soft_deadline_ms {
-                    break;
                 }
             }
         }

@@ -24,6 +24,11 @@ mod native_pool;
 use native_pool::NativeSmpPool;
 
 static UCI_STOP: AtomicBool = AtomicBool::new(false);
+static UCI_PONDERING: AtomicBool = AtomicBool::new(false);
+
+fn uci_is_pondering() -> bool {
+    UCI_PONDERING.load(Ordering::Relaxed)
+}
 static SEARCH_HANDLE: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 static SMP_POOL: OnceLock<Mutex<NativeSmpPool>> = OnceLock::new();
 
@@ -36,6 +41,7 @@ fn uci_should_stop() -> bool {
 }
 
 fn stop_and_join_search() {
+    UCI_PONDERING.store(false, Ordering::Release);
     UCI_STOP.store(true, Ordering::Release);
     if let Ok(mut slot) = SEARCH_HANDLE.lock() {
         if let Some(handle) = slot.take() {
@@ -661,6 +667,7 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                 );
                 let _ = writeln!(stdout, "option name Clear Hash type button");
                 let _ = writeln!(stdout, "option name Threads type spin default 1 min 1 max 64");
+                let _ = writeln!(stdout, "option name Ponder type check default false");
                 let _ = writeln!(
                     stdout,
                     "option name Move Overhead type spin default 20 min 0 max 2000"
@@ -714,6 +721,7 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                                 }
                             } else if name == "move overhead" || name == "moveoverhead" {
                                 move_overhead = val.parse::<u64>().unwrap_or(20).min(2000);
+                            } else if name == "ponder" {
                             } else {
                                 #[cfg(feature = "tune")]
                                 if let Ok(iv) = val.parse::<i32>() {
@@ -788,6 +796,7 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                 let mut movestogo = 0u64;
                 let mut max_nodes = 0u64;
                 let mut infinite = false;
+                let mut ponder = false;
 
                 let mut i = 1usize;
                 while i < tokens.len() {
@@ -826,6 +835,9 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                         }
                         "infinite" => {
                             infinite = true;
+                        }
+                        "ponder" => {
+                            ponder = true;
                         }
                         _ => {}
                     }
@@ -869,6 +881,8 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                     pool.resize(helper_count);
                 }
 
+                UCI_PONDERING.store(ponder, Ordering::Release);
+
                 let handle = thread::spawn(move || {
                     if helper_count > 0 {
                         if let Ok(pool) = smp_pool().lock() {
@@ -879,6 +893,7 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                     let eng = engine_mut();
                     eng.thread_id = 0;
                     eng.external_stop = Some(uci_should_stop);
+                    eng.ponder_active = Some(uci_is_pondering);
                     eng.set_game_history(&hist_prefix);
                     let mut mb = search_board;
                     let res = eng.search(&mut mb, limits, Some(now_ms), |info| {
@@ -915,8 +930,20 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                     };
                     let _ = res.nodes.saturating_add(helper_nodes);
 
+                    while UCI_PONDERING.load(Ordering::Acquire) && !UCI_STOP.load(Ordering::Acquire) {
+                        thread::sleep(std::time::Duration::from_millis(2));
+                    }
                     let mut out = io::stdout();
-                    let _ = writeln!(out, "bestmove {}", move_to_uci(res.best_move));
+                    if res.pv_len >= 2 && res.pv[1] != Move::NULL && res.pv[0] == res.best_move {
+                        let _ = writeln!(
+                            out,
+                            "bestmove {} ponder {}",
+                            move_to_uci(res.best_move),
+                            move_to_uci(res.pv[1])
+                        );
+                    } else {
+                        let _ = writeln!(out, "bestmove {}", move_to_uci(res.best_move));
+                    }
                     let _ = out.flush();
                 });
 
@@ -924,7 +951,11 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                     *slot = Some(handle);
                 }
             }
+            "ponderhit" => {
+                UCI_PONDERING.store(false, Ordering::Release);
+            }
             "stop" => {
+                UCI_PONDERING.store(false, Ordering::Release);
                 UCI_STOP.store(true, Ordering::Release);
             }
             "quit" => {
@@ -1027,7 +1058,7 @@ fn main() {
                 pool.resize(helper_count);
             }
             let mut total_nodes = 0u64;
-            let t_all = Instant::now();
+            let mut total_secs = 0.0f64;
             for (name, fen) in fens {
                 SHARED_TT.clear();
                 UCI_STOP.store(false, Ordering::Release);
@@ -1047,6 +1078,7 @@ fn main() {
                 UCI_STOP.store(true, Ordering::Release);
                 let hn = smp_pool().lock().map(|p| p.wait_search()).unwrap_or(0);
                 let dt = t0.elapsed().as_secs_f64().max(1e-6);
+                total_secs += dt;
                 let pos_nodes = res.nodes.saturating_add(hn);
                 total_nodes = total_nodes.saturating_add(pos_nodes);
                 println!(
@@ -1054,7 +1086,7 @@ fn main() {
                     name, th, res.depth, res.seldepth, pos_nodes, dt, (pos_nodes as f64 / 1e6) / dt, move_to_uci(res.best_move)
                 );
             }
-            let dt_all = t_all.elapsed().as_secs_f64().max(1e-6);
+            let dt_all = total_secs.max(1e-6);
             println!(
                 "TOTAL_SMP  threads={:<2} nodes={:>10} time={:>6.3}s {:>7.2} M/s",
                 th, total_nodes, dt_all, (total_nodes as f64 / 1e6) / dt_all

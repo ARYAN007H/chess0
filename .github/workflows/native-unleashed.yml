@@ -95,3 +95,13 @@ jobs:
           echo "=== Multi-Move Warm Persistent SMP UCI Smoke (Threads=4, Hash=128) ==="
           printf 'uci\nsetoption name Hash value 128\nsetoption name Threads value 4\nisready\nposition startpos\ngo depth 10\nposition startpos moves e2e4 e7e5\ngo depth 10\nucinewgame\nisready\nquit\n' \
             | /tmp/nu-bins/chess0-pgo --nnue "/tmp/net/$ASSET" | grep -E "id name|readyok|bestmove"
+
+          echo "=== UCI Ponder + Ponderhit + bestmove ponder Smoke (Threads=4) ==="
+          (
+            printf 'uci\nsetoption name Ponder value true\nsetoption name Threads value 4\nisready\n'
+            printf 'position startpos moves e2e4 e7e5\ngo ponder wtime 30000 btime 30000 winc 1000 binc 1000\n'
+            sleep 0.4
+            printf 'ponderhit\n'
+            sleep 2.0
+            printf 'stop\nquit\n'
+          ) | timeout 15s /tmp/nu-bins/chess0-pgo --nnue "/tmp/net/$ASSET" | grep -E "option name Ponder|readyok|bestmove"

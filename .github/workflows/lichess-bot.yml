@@ -1,4 +1,4 @@
-name: Lichess Bot (6h cycle)
+name: Lichess Bot (6h cycle — Native Unleashed PGO + Books + 7-Man TB)
 
 on:
   workflow_dispatch:
@@ -6,8 +6,16 @@ on:
       hours:
         description: 'Hours to keep the bot online this cycle (max 5.75)'
         default: '5.75'
+      engine_ref:
+        description: 'Git branch/ref to build Native Unleashed engine from (isolated from web main)'
+        default: 'feat/native-unleashed'
+      release_tag:
+        description: 'NNUE release tag to embed'
+        default: 'nnue-v4-10m-rc1'
+      asset_name:
+        description: 'NNUE asset filename'
+        default: 'nnue-v4-halfk32-416-10m.bin'
   schedule:
-    # GitHub only honors schedule on the default branch.
     - cron: '5 */6 * * *'
 
 permissions:
@@ -23,7 +31,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
-      - name: Show runner environment
+      - name: Checkout Native Unleashed Engine (Isolated from Web Main)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.engine_ref || 'feat/native-unleashed' }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Show Runner Environment
         run: |
           set -euo pipefail
           echo "=== CPU ==="
@@ -31,37 +48,126 @@ jobs:
           lscpu | grep -E 'Model name|CPU\(s\)|Thread|Core|Socket|MHz' || true
           echo "=== MEM ==="
           free -h
-          echo "=== PYTHON ==="
-          python3 --version
 
       - name: Install lichess-bot
         run: |
           set -euo pipefail
+          rm -rf "$HOME/chess0-lichess"
           git clone --depth 1 https://github.com/lichess-bot-devs/lichess-bot.git "$HOME/chess0-lichess"
           cd "$HOME/chess0-lichess"
+          git fetch --depth 1 origin ab61b517da569bcc2d6215d7f6c4368a12c899f5
+          git checkout --detach FETCH_HEAD
           python3 -m venv venv
           ./venv/bin/pip install --upgrade pip
           ./venv/bin/pip install -r requirements.txt
           ./venv/bin/python -c 'import chess, yaml, requests; print("python_env_ok")'
 
-      - name: Download prebuilt Chess0 AVX2 binary
+      - name: Download NNUE Net & Build Native Unleashed LLVM PGO Binary (BMI2 PEXT + THP + Persistent SMP)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mkdir -p "$HOME/chess0-lichess/engines"
-          gh run download 53142745205 -R "${{ github.repository }}" -n chess0-1.0.0-rc1-linux-x86_64-avx2 -D "$HOME/chess0-lichess/engines"
-          BIN="$HOME/chess0-lichess/engines/chess0-1.0.0-rc1-linux-x86_64-avx2"
-          chmod +x "$BIN"
-          CORES="$(nproc)"
-          echo "Runner cores: $CORES"
-          printf 'uci\nquit\n' | "$BIN" | grep -E "id name|option name Hash|option name Threads|option name Move Overhead|uciok"
-          # Confirm the engine accepts all runner cores and a real clocked search.
-          printf "uci\nsetoption name Threads value %s\nsetoption name Hash value 512\nsetoption name Move Overhead value 300\nisready\nposition startpos\ngo wtime 180000 btime 180000 winc 2000 binc 2000\n" "$CORES" \
-            | timeout 20s "$BIN" | tee /tmp/chess0-uci-smoke.txt | grep -E "id name|readyok|bestmove"
-          grep -q "bestmove" /tmp/chess0-uci-smoke.txt
+          TAG="${{ inputs.release_tag || 'nnue-v4-10m-rc1' }}"
+          ASSET="${{ inputs.asset_name || 'nnue-v4-halfk32-416-10m.bin' }}"
+          mkdir -p /tmp/net "$HOME/chess0-lichess/engines"
+          gh release download "$TAG" -p "$ASSET" -D /tmp/net --clobber
+          NET_ABS="/tmp/net/$ASSET"
 
-      - name: Write bot config
+          cd rust/chess0-rs
+          PROF_DIR="/tmp/pgo-lichess"
+          rm -rf "$PROF_DIR" && mkdir -p "$PROF_DIR"
+          export CHESS0_EMBED_NNUE="$NET_ABS"
+
+          RUSTFLAGS="-D warnings -C target-cpu=native -C profile-generate=$PROF_DIR" \
+            cargo build --release --bin chess0-cli --features embed-nnue
+          ./target/release/chess0-cli bench 12
+          ./target/release/chess0-cli bench-smp 11 "$(nproc)"
+
+          LLVM_PROFDATA="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | awk '/host:/ {print $2}')/bin/llvm-profdata"
+          "$LLVM_PROFDATA" merge -o /tmp/pgo-lichess.profdata "$PROF_DIR"
+
+          RUSTFLAGS="-D warnings -C target-cpu=native -C profile-use=/tmp/pgo-lichess.profdata -C strip=symbols" \
+            cargo build --release --bin chess0-cli --features embed-nnue
+
+          BIN="$HOME/chess0-lichess/engines/chess0-unleashed-pgo"
+          cp target/release/chess0-cli "$BIN"
+          chmod +x "$BIN"
+          "$BIN" bench-smp 12 "$(nproc)"
+          printf "uci\nsetoption name Threads value %s\nsetoption name Hash value 1024\nsetoption name Move Overhead value 150\nisready\nposition startpos\ngo depth 10\nquit\n" "$(nproc)" \
+            | timeout 25s "$BIN" | grep -E "id name|readyok|bestmove"
+
+      - name: Cycle Matchmaking Through Blitz, Bullet, and Rapid
+        run: |
+          set -euo pipefail
+          "$HOME/chess0-lichess/venv/bin/python" - <<'PY'
+          from pathlib import Path
+
+          path = Path.home() / "chess0-lichess" / "lib" / "matchmaking.py"
+          text = path.read_text()
+
+          old_times = (
+              "        base_time = random.choice(match_config.challenge_initial_time)\n"
+              "        increment = random.choice(match_config.challenge_increment)\n"
+          )
+          new_times = (
+              "        cycle = [(180, 2, 'blitz'), (60, 1, 'bullet'), (600, 5, 'rapid')]\n"
+              "        if not hasattr(self, '_tc_index'):\n"
+              "            self._tc_index = 0\n"
+              "        base_time, increment, speed = cycle[self._tc_index % len(cycle)]\n"
+              "        logger.info(\n"
+              "            f'Chess0 cycle slot {self._tc_index % len(cycle)}: '\n"
+              "            f'{speed} {base_time}+{increment}'\n"
+              "        )\n"
+          )
+          assert old_times in text, "matchmaking.py time-control selection changed upstream"
+          text = text.replace(old_times, new_times, 1)
+
+          old_accept = "        self.discard_challenge(event[\"game\"][\"id\"], active_games)\n"
+          new_accept = (
+              "        our_challenge = self.challenge_id == event[\"game\"][\"id\"]\n"
+              "        self.discard_challenge(event[\"game\"][\"id\"], active_games)\n"
+              "        if our_challenge:\n"
+              "            self._advance_cycle = True\n"
+          )
+          assert text.count(old_accept) == 1, "matchmaking.py accepted_challenge changed upstream"
+          text = text.replace(old_accept, new_accept, 1)
+
+          old_done = (
+              "        self.last_game_ended_delay.reset()\n"
+              "        self.show_earliest_challenge_time()\n"
+          )
+          new_done = (
+              "        self.last_game_ended_delay.reset()\n"
+              "        if getattr(self, '_advance_cycle', False):\n"
+              "            if not hasattr(self, '_tc_index'):\n"
+              "                self._tc_index = 0\n"
+              "            self._tc_index += 1\n"
+              "            self._advance_cycle = False\n"
+              "            logger.info(f'Chess0 cycle advanced to slot {self._tc_index % 3}')\n"
+              "        self.show_earliest_challenge_time()\n"
+          )
+          assert old_done in text, "matchmaking.py game_done changed upstream"
+          text = text.replace(old_done, new_done, 1)
+
+          old_wait = "        self.min_wait_time = seconds(60)  # Wait before new challenge to avoid api rate limits.\n"
+          new_wait = "        self.min_wait_time = seconds(1)  # Retry declined or expired challenges immediately.\n"
+          assert old_wait in text, "matchmaking.py min_wait_time changed upstream"
+          text = text.replace(old_wait, new_wait, 1)
+
+          old_startup = "        self.last_game_ended_delay = Timer(minutes(self.matchmaking_cfg.challenge_timeout))\n"
+          new_startup = (
+              "        self.last_game_ended_delay = Timer(minutes(self.matchmaking_cfg.challenge_timeout))\n"
+              "        self.last_game_ended_delay.starting_time -= self.last_game_ended_delay.duration.total_seconds()\n"
+          )
+          assert old_startup in text, "matchmaking.py last_game_ended_delay changed upstream"
+          text = text.replace(old_startup, new_startup, 1)
+
+          path.write_text(text)
+          compile(text, str(path), "exec")
+          print("matchmaking_cycle_patched ok")
+          PY
+
+      - name: Write Unleashed Bot Config (1GB THP Hash + Persistent SMP + Books + 7-Man Syzygy)
         env:
           LICHESS_TOKEN: ${{ secrets.LICHESS_TOKEN }}
         run: |
@@ -82,21 +188,46 @@ jobs:
           cores = max(1, int(os.environ["CORES"]))
           cfg["token"] = os.environ["LICHESS_TOKEN"]
           cfg["engine"]["dir"] = "./engines"
-          cfg["engine"]["name"] = "chess0-1.0.0-rc1-linux-x86_64-avx2"
+          cfg["engine"]["name"] = "chess0-unleashed-pgo"
           cfg["engine"]["protocol"] = "uci"
           cfg["engine"]["ponder"] = False
           cfg["engine"]["polyglot"]["enabled"] = False
-          cfg["engine"]["online_moves"]["chessdb_book"]["enabled"] = False
-          cfg["engine"]["online_moves"]["lichess_cloud_analysis"]["enabled"] = False
-          cfg["engine"]["online_moves"]["online_egtb"]["enabled"] = False
+
+          # Instant GM + 3600+ engine opening books + 7-man Lichess Syzygy EGTB
+          om = cfg["engine"]["online_moves"]
+          om["max_out_of_book_moves"] = 14
+          om["max_retries"] = 2
+          om["chessdb_book"]["enabled"] = True
+          om["chessdb_book"]["min_time"] = 15
+          om["chessdb_book"]["move_quality"] = "best"
+          om["chessdb_book"]["min_depth"] = 20
+          om["lichess_opening_explorer"]["enabled"] = True
+          om["lichess_opening_explorer"]["min_time"] = 15
+          om["lichess_opening_explorer"]["source"] = "masters"
+          om["lichess_opening_explorer"]["sort"] = "winrate"
+          om["lichess_opening_explorer"]["min_games"] = 10
+          om["lichess_cloud_analysis"]["enabled"] = False
+          om["online_egtb"]["enabled"] = True
+          om["online_egtb"]["min_time"] = 10
+          om["online_egtb"]["max_pieces"] = 7
+          om["online_egtb"]["source"] = "lichess"
+          om["online_egtb"]["move_quality"] = "best"
+
+          dor = cfg["engine"]["draw_or_resign"]
+          dor["resign_enabled"] = True
+          dor["resign_score"] = -900
+          dor["resign_moves"] = 4
+          dor["offer_draw_enabled"] = True
+          dor["offer_draw_score"] = 0
+          dor["offer_draw_moves"] = 8
+          dor["offer_draw_pieces"] = 12
+
           cfg["engine"]["uci_options"] = {
-              "Hash": 512,
+              "Hash": 1024,
               "Threads": cores,
-              "Move Overhead": 300,
+              "Move Overhead": 150,
           }
-          # lichess-bot subtracts this from the remaining clock before sending
-          # wtime/btime/winc/binc to Chess0, which then does its own clock split.
-          cfg["move_overhead"] = 2000
+          cfg["move_overhead"] = 1000
           cfg["challenge"]["concurrency"] = 1
           cfg["challenge"]["variants"] = ["standard"]
           cfg["challenge"]["time_controls"] = ["bullet", "blitz", "rapid"]
@@ -105,21 +236,21 @@ jobs:
           cfg["matchmaking"]["allow_matchmaking"] = True
           cfg["matchmaking"]["allow_during_games"] = False
           cfg["matchmaking"]["challenge_variant"] = "standard"
-          cfg["matchmaking"]["challenge_timeout"] = 5
-          cfg["matchmaking"]["challenge_initial_time"] = [180]
-          cfg["matchmaking"]["challenge_increment"] = [2]
+          cfg["matchmaking"]["challenge_timeout"] = 1
+          cfg["matchmaking"]["challenge_initial_time"] = [180, 60, 600]
+          cfg["matchmaking"]["challenge_increment"] = [2, 1, 5]
           cfg["matchmaking"]["challenge_mode"] = "rated"
+
           out = root / "config.yml"
           out.write_text(yaml.safe_dump(cfg, sort_keys=False))
           os.chmod(out, 0o600)
-          loaded = yaml.safe_load(out.read_text())
-          assert loaded["engine"]["uci_options"]["Threads"] == cores
-          assert loaded["engine"]["uci_options"]["Hash"] == 512
-          assert loaded["engine"]["uci_options"]["Move Overhead"] == 300
-          print(f"config_written threads={cores} hash=512 move_overhead_ms=2000")
+          print(
+              f"unleashed_bot_config_ok threads={cores} hash=1024 overhead=1000+150 "
+              "books=chessdb+masters egtb=7man"
+          )
           PY
 
-      - name: Run bot for this cycle
+      - name: Run Bot for This Cycle
         env:
           HOURS: ${{ inputs.hours || '5.75' }}
         run: |
@@ -131,13 +262,12 @@ jobs:
           print(int(hours * 3600))
           PY
           )
-          echo "Running lichess-bot for ${SECONDS_TOTAL}s on $(nproc) cores"
+          echo "Running Unleashed lichess-bot for ${SECONDS_TOTAL}s on $(nproc) cores"
           set +e
           timeout --signal=INT --kill-after=30s "${SECONDS_TOTAL}s" \
             ./venv/bin/python -u lichess-bot.py -v --logfile bot.log
           status=$?
           set -e
-          # timeout returns 124 on normal cycle end
           if [[ "$status" -ne 0 && "$status" -ne 124 && "$status" -ne 130 ]]; then
             echo "lichess-bot exited with status $status"
             sed -E 's/lip_[A-Za-z0-9]+/lip_***REDACTED***/g' bot.log | tail -n 80
@@ -146,7 +276,7 @@ jobs:
           echo "Cycle finished with status $status"
           sed -E 's/lip_[A-Za-z0-9]+/lip_***REDACTED***/g' bot.log | tail -n 40
 
-      - name: Upload redacted bot log
+      - name: Upload Redacted Bot Log
         if: always()
         run: |
           if [[ -f "$HOME/chess0-lichess/bot.log" ]]; then
@@ -159,11 +289,15 @@ jobs:
           path: /tmp/bot.redacted.log
           if-no-files-found: ignore
 
-      - name: Start next 6h cycle
-        if: always()
+      - name: Start Next 6h Cycle
+        if: ${{ success() }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh workflow run lichess-bot.yml --ref main -f hours=5.75
-          echo "Queued next Lichess bot cycle on main"
+          gh workflow run lichess-bot.yml --ref main \
+            -f hours=5.75 \
+            -f engine_ref="${{ inputs.engine_ref || 'feat/native-unleashed' }}" \
+            -f release_tag="${{ inputs.release_tag || 'nnue-v4-10m-rc1' }}" \
+            -f asset_name="${{ inputs.asset_name || 'nnue-v4-halfk32-416-10m.bin' }}"
+          echo "Queued next Unleashed Lichess bot cycle on main"

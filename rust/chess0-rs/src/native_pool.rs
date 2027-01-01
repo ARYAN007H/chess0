@@ -135,7 +135,13 @@ impl NativeSmpPool {
                             PoolCmd::Search => {
                                 helper.init();
                                 helper.set_game_history(&hist);
-                                let _ = helper.search(&mut board, limits, Some(now_fn), |_| {});
+                                let helper_limits = SearchLimits {
+                                    max_depth: limits.max_depth,
+                                    soft_ms: 0,
+                                    hard_ms: 0,
+                                    max_nodes: 0,
+                                };
+                                let _ = helper.search(&mut board, helper_limits, Some(now_fn), |_| {});
                                 let nodes = helper.nodes;
                                 let mut st = inner.mu.lock().unwrap();
                                 st.helper_nodes = st.helper_nodes.saturating_add(nodes);
