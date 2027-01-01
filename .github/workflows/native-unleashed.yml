@@ -1,0 +1,96 @@
+name: Native Unleashed (BMI2 PEXT + THP + Persistent SMP + AVX-512 + LLVM PGO)
+
+on:
+  push:
+    branches:
+      - feat/native-unleashed
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'NNUE release tag for PGO profiling & bench'
+        default: 'nnue-v4-10m-rc1'
+      asset_name:
+        description: 'NNUE asset filename'
+        default: 'nnue-v4-halfk32-416-10m.bin'
+
+permissions:
+  contents: read
+
+jobs:
+  native-unleashed-bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: llvm-tools-preview
+
+      - name: Verify Zero Web Impact (wasm32 SIMD128 + Scalar 0-Warning Build)
+        working-directory: rust/chess0-rs
+        run: |
+          RUSTFLAGS="-D warnings -C target-feature=+simd128" cargo build --release --lib --target wasm32-unknown-unknown
+          RUSTFLAGS="-D warnings" cargo build --release --lib --target wasm32-unknown-unknown
+          echo "PASS [wasm32 isolation]: 0-warning SIMD128 + Scalar builds clean"
+
+      - name: Verify AVX-512BW (x86-64-v4) + BMI2 PEXT 0-Warning Compilation
+        working-directory: rust/chess0-rs
+        run: |
+          RUSTFLAGS="-D warnings -C target-cpu=x86-64-v4" cargo build --release --bin chess0-cli
+          echo "PASS [x86-64-v4 AVX-512BW + BMI2 PEXT]: 0-warning binary built"
+
+      - name: Download 10M NNUE Net for Exact Bench & PGO
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/net
+          TAG="${{ inputs.release_tag || 'nnue-v4-10m-rc1' }}"
+          ASSET="${{ inputs.asset_name || 'nnue-v4-halfk32-416-10m.bin' }}"
+          gh release download "$TAG" -p "$ASSET" -D /tmp/net --clobber
+          ls -lh "/tmp/net/$ASSET"
+
+      - name: Build Standard Native AVX2+BMI2 PEXT Binary (No PGO)
+        working-directory: rust/chess0-rs
+        run: |
+          mkdir -p /tmp/nu-bins
+          RUSTFLAGS="-D warnings -C target-cpu=native" cargo build --release --bin chess0-cli
+          cp target/release/chess0-cli /tmp/nu-bins/chess0-nopgo
+
+      - name: Build LLVM Profile-Guided Optimized (PGO) Binary
+        working-directory: rust/chess0-rs
+        run: |
+          ASSET="${{ inputs.asset_name || 'nnue-v4-halfk32-416-10m.bin' }}"
+          PROF_DIR="/tmp/pgo-data"
+          rm -rf "$PROF_DIR" && mkdir -p "$PROF_DIR"
+
+          RUSTFLAGS="-D warnings -C target-cpu=native -C profile-generate=$PROF_DIR" cargo build --release --bin chess0-cli
+          ./target/release/chess0-cli --nnue "/tmp/net/$ASSET" bench 13
+          ./target/release/chess0-cli --nnue "/tmp/net/$ASSET" bench-smp 12 4
+
+          LLVM_PROFDATA="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | awk '/host:/ {print $2}')/bin/llvm-profdata"
+          "$LLVM_PROFDATA" merge -o /tmp/pgo-merged.profdata "$PROF_DIR"
+
+          RUSTFLAGS="-D warnings -C target-cpu=native -C profile-use=/tmp/pgo-merged.profdata" cargo build --release --bin chess0-cli
+          cp target/release/chess0-cli /tmp/nu-bins/chess0-pgo
+
+      - name: Correctness (Perft 5 + Parity + 4T Persistent SMP) & Same-Runner PGO Speedup Proof
+        run: |
+          ASSET="${{ inputs.asset_name || 'nnue-v4-halfk32-416-10m.bin' }}"
+          echo "=== Perft 5 (BMI2 PEXT verification) ==="
+          /tmp/nu-bins/chess0-pgo perft 5
+          echo "=== NNUE Parity (24-ply Finny + Heap H1=1536) ==="
+          /tmp/nu-bins/chess0-pgo nnue-parity "/tmp/net/$ASSET" | grep -E "PARITY|LAZY_PARITY_OK"
+
+          echo "=== 1-Thread Bench d=13: Standard AVX2+PEXT (No PGO) ==="
+          /tmp/nu-bins/chess0-nopgo --nnue "/tmp/net/$ASSET" bench 13
+          echo "=== 1-Thread Bench d=13: Unleashed AVX2+PEXT + LLVM PGO ==="
+          /tmp/nu-bins/chess0-pgo --nnue "/tmp/net/$ASSET" bench 13
+
+          echo "=== 4-Thread Persistent Lazy SMP Bench d=13: Unleashed PGO ==="
+          /tmp/nu-bins/chess0-pgo --nnue "/tmp/net/$ASSET" bench-smp 13 4
+
+          echo "=== Multi-Move Warm Persistent SMP UCI Smoke (Threads=4, Hash=128) ==="
+          printf 'uci\nsetoption name Hash value 128\nsetoption name Threads value 4\nisready\nposition startpos\ngo depth 10\nposition startpos moves e2e4 e7e5\ngo depth 10\nucinewgame\nisready\nquit\n' \
+            | /tmp/nu-bins/chess0-pgo --nnue "/tmp/net/$ASSET" | grep -E "id name|readyok|bestmove"

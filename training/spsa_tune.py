@@ -127,7 +127,7 @@ def main() -> None:
     ap.add_argument("--iterations", type=int, default=200, help="Total SPSA iterations")
     ap.add_argument("--rounds", type=int, default=8, help="Paired rounds per iteration (2*rounds games)")
     ap.add_argument("--concurrency", type=int, default=4, help="Parallel fastchess games")
-    ap.add_argument("--r-end", type=float, default=0.002, help="End learning rate ratio (OpenBench standard 0.002)")
+    ap.add_argument("--step-scale", type=float, default=0.30, help="Scale-invariant SPSA step factor at final iter (moves ~1.5-4*c_end over 120-160 iters)")
     ap.add_argument("--alpha", type=float, default=0.602, help="Spall step-size decay exponent")
     ap.add_argument("--gamma", type=float, default=0.101, help="Spall perturbation decay exponent")
     ap.add_argument("--seed", type=int, default=20270101)
@@ -215,10 +215,8 @@ def main() -> None:
                 hi = float(p["max"])
                 c_end = float(p["c_end"])
                 ck = c_k[name]
-                # OpenBench-normalized step: R_k = r_end * c_end^2 * a_scale
-                step_k = args.r_end * (c_end * c_end) * a_scale * (diff / (2.0 * ck * float(delta[name])))
-                # Guard single-step jumps to <= 2.5 * c_end
-                max_jump = 2.5 * c_end
+                step_k = args.step_scale * c_end * (a_scale / max(1e-6, c_scale)) * diff * float(delta[name])
+                max_jump = 2.0 * c_end
                 step_k = max(-max_jump, min(max_jump, step_k))
                 theta[name] = max(lo, min(hi, theta[name] + step_k))
 
@@ -239,7 +237,7 @@ def main() -> None:
                 "iteration": last_iter,
                 "total_games": total_games,
                 "tc": args.tc,
-                "r_end": args.r_end,
+                "step_scale": args.step_scale,
                 "theta": theta,
                 "manifest": manifest,
             },

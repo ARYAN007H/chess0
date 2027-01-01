@@ -4,8 +4,10 @@ use core::cell::UnsafeCell;
 #[derive(Copy, Clone)]
 pub struct Magic {
     pub mask: u64,
+    #[allow(dead_code)]
     pub magic: u64,
     pub offset: usize,
+    #[allow(dead_code)]
     pub shift: u32,
 }
 
@@ -31,6 +33,18 @@ static PAWN_ATK: SyncCell<[[u64; 64]; 2]> = SyncCell::new([[0; 64]; 2]);
 static BETWEEN: SyncCell<[[u64; 64]; 64]> = SyncCell::new([[0; 64]; 64]);
 static LINE: SyncCell<[[u64; 64]; 64]> = SyncCell::new([[0; 64]; 64]);
 static INITIALIZED: SyncCell<bool> = SyncCell::new(false);
+
+#[inline(always)]
+fn slider_index(occ: u64, m: &Magic) -> usize {
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    unsafe {
+        core::arch::x86_64::_pext_u64(occ, m.mask) as usize
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+    {
+        ((occ & m.mask).wrapping_mul(m.magic) >> m.shift) as usize
+    }
+}
 
 fn rook_attacks_slow(sq: usize, occ: u64) -> u64 {
     let r = (sq / 8) as i32;
@@ -131,7 +145,7 @@ pub fn init_attacks() {
             let rm = ROOK_MAGICS[sq];
             let mut sub = 0u64;
             loop {
-                let idx = (sub.wrapping_mul(rm.magic) >> rm.shift) as usize;
+                let idx = slider_index(sub, &rm);
                 atk_tbl[rm.offset + idx] = rook_attacks_slow(sq, sub);
                 sub = sub.wrapping_sub(rm.mask) & rm.mask;
                 if sub == 0 {
@@ -142,7 +156,7 @@ pub fn init_attacks() {
             let bm = BISHOP_MAGICS[sq];
             let mut sub = 0u64;
             loop {
-                let idx = (sub.wrapping_mul(bm.magic) >> bm.shift) as usize;
+                let idx = slider_index(sub, &bm);
                 atk_tbl[bm.offset + idx] = bishop_attacks_slow(sq, sub);
                 sub = sub.wrapping_sub(bm.mask) & bm.mask;
                 if sub == 0 {
@@ -177,7 +191,7 @@ pub fn init_attacks() {
 pub fn rook_attacks(sq: usize, occ: u64) -> u64 {
     unsafe {
         let m = ROOK_MAGICS.get_unchecked(sq);
-        let idx = ((occ & m.mask).wrapping_mul(m.magic) >> m.shift) as usize;
+        let idx = slider_index(occ, m);
         *(*ATTACK_TABLE.get()).get_unchecked(m.offset + idx)
     }
 }
@@ -186,7 +200,7 @@ pub fn rook_attacks(sq: usize, occ: u64) -> u64 {
 pub fn bishop_attacks(sq: usize, occ: u64) -> u64 {
     unsafe {
         let m = BISHOP_MAGICS.get_unchecked(sq);
-        let idx = ((occ & m.mask).wrapping_mul(m.magic) >> m.shift) as usize;
+        let idx = slider_index(occ, m);
         *(*ATTACK_TABLE.get()).get_unchecked(m.offset + idx)
     }
 }

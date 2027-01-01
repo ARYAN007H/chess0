@@ -13,19 +13,24 @@ use core::cell::UnsafeCell;
 
 pub const MAX_IN: usize = 24576;
 pub const MAX_H1_LEGACY: usize = 256;
+#[cfg(target_arch = "wasm32")]
 pub const MAX_H1_V4: usize = 512;
+#[cfg(not(target_arch = "wasm32"))]
+pub const MAX_H1_V4: usize = 1536;
+pub const MAX_ACC_V: usize = 2 * MAX_H1_V4;
 pub const MAX_H2: usize = 64;
 pub const MAX_BUCKETS: usize = 8;
 pub const MAX_ACC_PLY: usize = 128;
 
-/// Shared W1 capacity: covers both legacy 2 * 6144 * 256 and V4 1 * 6144 * 512.
+#[cfg(target_arch = "wasm32")]
 pub const MAX_W1_LEN: usize = MAX_IN * MAX_H1_V4;
 pub const FLAG_V5_VOL_HEAD: u16 = 1;
 pub const FLAG_V5_PSQT: u16 = 2;
 pub const PSQT_Q: i64 = 16;
+#[cfg(target_arch = "wasm32")]
 pub const MAX_PSQT_LEN: usize = MAX_IN * MAX_BUCKETS;
 
-#[repr(align(32))]
+#[repr(align(64))]
 pub struct Aligned<T>(pub T);
 
 struct SyncCell<T>(UnsafeCell<T>);
@@ -49,7 +54,7 @@ pub struct NnueNet {
     pub screlu: bool,
     pub input: usize,
     pub h1: usize,
-    pub h2: usize, // legacy h2, or V4 output bucket count (1..=8)
+    pub h2: usize, // legacy h2, or V4/V5 output bucket count (1..=8)
     pub qa: i32,
     pub qb: i32,
     pub scale: i32,
@@ -57,19 +62,34 @@ pub struct NnueNet {
     pub has_vol: bool,
     pub has_psqt: bool,
     pub vol_scale: i32,
+    #[cfg(target_arch = "wasm32")]
     pub w1: Aligned<[i16; MAX_W1_LEN]>,
-    pub b1: Aligned<[i16; 2 * MAX_H1_LEGACY]>, // 512 i16s = 2*256 (legacy) OR 1*512 (V4)
+    #[cfg(not(target_arch = "wasm32"))]
+    pub w1: Aligned<Vec<i16>>,
+    #[cfg(target_arch = "wasm32")]
+    pub b1: Aligned<[i16; 2 * MAX_H1_LEGACY]>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub b1: Aligned<Vec<i16>>,
     pub w2: Aligned<[i8; 2 * MAX_H1_LEGACY * MAX_H2]>,
     pub w2_i32: Aligned<[i32; 2 * MAX_H1_LEGACY * MAX_H2]>,
     pub w3: Aligned<[i8; MAX_H2]>,
+    #[cfg(target_arch = "wasm32")]
     pub w2_v4: Aligned<[i16; MAX_BUCKETS * 2 * MAX_H1_V4]>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub w2_v4: Aligned<Vec<i16>>,
     pub b2_v4: [i32; MAX_BUCKETS],
+    #[cfg(target_arch = "wasm32")]
     pub psqt: Aligned<[i16; MAX_PSQT_LEN]>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub psqt: Aligned<Vec<i16>>,
+    #[cfg(target_arch = "wasm32")]
     pub w2_vol: Aligned<[i16; MAX_BUCKETS * 2 * MAX_H1_V4]>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub w2_vol: Aligned<Vec<i16>>,
     pub b2_vol: [i32; MAX_BUCKETS],
 }
 
-/// Strict all-zero initializer so the entire static lives in .bss (0 bytes in .wasm).
+/// Strict all-zero initializer: static `.bss` on wasm32 (0 bytes in .wasm), heap Vec on native (H1 up to 1536).
 static NET: SyncCell<NnueNet> = SyncCell::new(NnueNet {
     loaded: false,
     is_v4: false,
@@ -87,15 +107,30 @@ static NET: SyncCell<NnueNet> = SyncCell::new(NnueNet {
     has_vol: false,
     has_psqt: false,
     vol_scale: 0,
+    #[cfg(target_arch = "wasm32")]
     w1: Aligned([0; MAX_W1_LEN]),
+    #[cfg(not(target_arch = "wasm32"))]
+    w1: Aligned(Vec::new()),
+    #[cfg(target_arch = "wasm32")]
     b1: Aligned([0; 2 * MAX_H1_LEGACY]),
+    #[cfg(not(target_arch = "wasm32"))]
+    b1: Aligned(Vec::new()),
     w2: Aligned([0; 2 * MAX_H1_LEGACY * MAX_H2]),
     w2_i32: Aligned([0; 2 * MAX_H1_LEGACY * MAX_H2]),
     w3: Aligned([0; MAX_H2]),
+    #[cfg(target_arch = "wasm32")]
     w2_v4: Aligned([0; MAX_BUCKETS * 2 * MAX_H1_V4]),
+    #[cfg(not(target_arch = "wasm32"))]
+    w2_v4: Aligned(Vec::new()),
     b2_v4: [0; MAX_BUCKETS],
+    #[cfg(target_arch = "wasm32")]
     psqt: Aligned([0; MAX_PSQT_LEN]),
+    #[cfg(not(target_arch = "wasm32"))]
+    psqt: Aligned(Vec::new()),
+    #[cfg(target_arch = "wasm32")]
     w2_vol: Aligned([0; MAX_BUCKETS * 2 * MAX_H1_V4]),
+    #[cfg(not(target_arch = "wasm32"))]
+    w2_vol: Aligned(Vec::new()),
     b2_vol: [0; MAX_BUCKETS],
 });
 
@@ -208,6 +243,14 @@ pub fn load_nnue_bytes(bytes: &[u8]) -> i32 {
             net.scale = scale;
             net.vol_scale = vol_scale;
 
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                net.w1.0.resize(w1_len, 0);
+                net.b1.0.resize(h1, 0);
+                net.psqt.0.resize(psqt_len, 0);
+                net.w2_v4.0.resize(w2_len, 0);
+                net.w2_vol.0.resize(vol_w2_len, 0);
+            }
             let mut off = 32usize;
             for i in 0..w1_len {
                 net.w1.0[i] = read_i16_le(bytes, off);
@@ -288,6 +331,14 @@ pub fn load_nnue_bytes(bytes: &[u8]) -> i32 {
             net.qb = qb;
             net.scale = scale;
 
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                net.w1.0.resize(w1_len, 0);
+                net.b1.0.resize(h1, 0);
+                net.w2_v4.0.resize(w2_len, 0);
+                net.psqt.0.clear();
+                net.w2_vol.0.clear();
+            }
             let mut off = 26usize;
             for i in 0..w1_len {
                 net.w1.0[i] = read_i16_le(bytes, off);
@@ -351,6 +402,11 @@ pub fn load_nnue_bytes(bytes: &[u8]) -> i32 {
         net.qb = qb;
         net.scale = scale;
 
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            net.w1.0.resize(2 * inp * h1, 0);
+            net.b1.0.resize(2 * h1, 0);
+        }
         let mut off = 26usize;
         let w1_len = 2 * inp * h1;
         for i in 0..w1_len {
@@ -437,9 +493,9 @@ fn feature_pair(net: &NnueNet, b: &Board, color: usize, pc: usize, sq: usize) ->
 /// - Legacy V1/V2/V3: 4 slots of 256 -> [0..256]=V0W, [256..512]=V0B, [512..768]=V1W, [768..1024]=V1B
 /// - Phase 3 V4:      2 slots of 512 -> [0..512]=White persp, [512..1024]=Black persp
 #[derive(Copy, Clone)]
-#[repr(align(32))]
+#[repr(align(64))]
 pub struct AccEntry {
-    pub v: [i16; 1024],
+    pub v: [i16; MAX_ACC_V],
     pub delta: NnueDelta,
     pub computed_pair: [bool; 2],
     pub psqt: [[i32; MAX_BUCKETS]; 2],
@@ -448,7 +504,7 @@ pub struct AccEntry {
 impl AccEntry {
     pub const fn zeroed() -> Self {
         Self {
-            v: [0; 1024],
+            v: [0; MAX_ACC_V],
             delta: NnueDelta {
                 rem: [(0, 0, 0); 2],
                 add: [(0, 0, 0); 2],
@@ -463,7 +519,7 @@ impl AccEntry {
 }
 
 #[derive(Copy, Clone)]
-#[repr(align(32))]
+#[repr(align(64))]
 pub struct FinnyEntry {
     pub acc: [i16; MAX_H1_V4],
     pub pieces: [u64; 6],
@@ -1094,7 +1150,65 @@ fn dot_screlu_v4(acc: &[i16], w: &[i16], qa: i32) -> i64 {
             + (i32x4_extract_lane::<3>(s) as i64);
     }
 
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw"))]
+    unsafe {
+        use core::arch::x86_64::*;
+        use core::ptr::read_unaligned;
+        let zero = _mm512_setzero_si512();
+        let qav = _mm512_set1_epi16(qa as i16);
+        let mut s0 = _mm512_setzero_si512();
+        let mut s1 = _mm512_setzero_si512();
+        let mut s2 = _mm512_setzero_si512();
+        let mut s3 = _mm512_setzero_si512();
+        let ap = acc.as_ptr();
+        let wp = w.as_ptr();
+        let mut i = 0usize;
+        while i + 128 <= n {
+            let a0 = read_unaligned(ap.add(i) as *const __m512i);
+            let c0 = _mm512_min_epi16(_mm512_max_epi16(a0, zero), qav);
+            let w0 = read_unaligned(wp.add(i) as *const __m512i);
+            s0 = _mm512_add_epi32(s0, _mm512_madd_epi16(_mm512_mullo_epi16(c0, w0), c0));
+
+            let a1 = read_unaligned(ap.add(i + 32) as *const __m512i);
+            let c1 = _mm512_min_epi16(_mm512_max_epi16(a1, zero), qav);
+            let w1 = read_unaligned(wp.add(i + 32) as *const __m512i);
+            s1 = _mm512_add_epi32(s1, _mm512_madd_epi16(_mm512_mullo_epi16(c1, w1), c1));
+
+            let a2 = read_unaligned(ap.add(i + 64) as *const __m512i);
+            let c2 = _mm512_min_epi16(_mm512_max_epi16(a2, zero), qav);
+            let w2 = read_unaligned(wp.add(i + 64) as *const __m512i);
+            s2 = _mm512_add_epi32(s2, _mm512_madd_epi16(_mm512_mullo_epi16(c2, w2), c2));
+
+            let a3 = read_unaligned(ap.add(i + 96) as *const __m512i);
+            let c3 = _mm512_min_epi16(_mm512_max_epi16(a3, zero), qav);
+            let w3 = read_unaligned(wp.add(i + 96) as *const __m512i);
+            s3 = _mm512_add_epi32(s3, _mm512_madd_epi16(_mm512_mullo_epi16(c3, w3), c3));
+            i += 128;
+        }
+        while i + 32 <= n {
+            let a0 = read_unaligned(ap.add(i) as *const __m512i);
+            let c0 = _mm512_min_epi16(_mm512_max_epi16(a0, zero), qav);
+            let w0 = read_unaligned(wp.add(i) as *const __m512i);
+            s0 = _mm512_add_epi32(s0, _mm512_madd_epi16(_mm512_mullo_epi16(c0, w0), c0));
+            i += 32;
+        }
+        let s = _mm512_add_epi32(_mm512_add_epi32(s0, s1), _mm512_add_epi32(s2, s3));
+        let lanes: [i32; 16] = core::mem::transmute(s);
+        let mut total = 0i64;
+        for j in 0..16 {
+            total += lanes[j] as i64;
+        }
+        while i < n {
+            let raw = *ap.add(i) as i32;
+            let c = raw.clamp(0, qa);
+            let wv = *wp.add(i) as i32;
+            total += ((c * wv) * c) as i64;
+            i += 1;
+        }
+        return total;
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw"))))]
     unsafe {
         use core::arch::x86_64::*;
         let zero = _mm256_setzero_si256();
@@ -1147,7 +1261,8 @@ fn dot_screlu_v4(acc: &[i16], w: &[i16], qa: i32) -> i64 {
 
     #[cfg(not(any(
         all(target_arch = "wasm32", target_feature = "simd128"),
-        all(target_arch = "x86_64", target_feature = "avx2")
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw")
     )))]
     {
         let mut total = 0i64;
@@ -1247,7 +1362,64 @@ fn dot_screlu_v5_dual(acc: &[i16], w_ev: &[i16], w_vol: &[i16], qa: i32) -> (i64
         return (ev_tot, vol_tot);
     }
 
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw"))]
+    unsafe {
+        use core::arch::x86_64::*;
+        use core::ptr::read_unaligned;
+        let zero = _mm512_setzero_si512();
+        let qav = _mm512_set1_epi16(qa as i16);
+        let mut e0 = _mm512_setzero_si512();
+        let mut e1 = _mm512_setzero_si512();
+        let mut v0 = _mm512_setzero_si512();
+        let mut v1 = _mm512_setzero_si512();
+        let ap = acc.as_ptr();
+        let ep = w_ev.as_ptr();
+        let vp = w_vol.as_ptr();
+        let mut i = 0usize;
+        while i + 64 <= n {
+            let a0 = read_unaligned(ap.add(i) as *const __m512i);
+            let c0 = _mm512_min_epi16(_mm512_max_epi16(a0, zero), qav);
+            let we0 = read_unaligned(ep.add(i) as *const __m512i);
+            let wv0 = read_unaligned(vp.add(i) as *const __m512i);
+            e0 = _mm512_add_epi32(e0, _mm512_madd_epi16(_mm512_mullo_epi16(c0, we0), c0));
+            v0 = _mm512_add_epi32(v0, _mm512_madd_epi16(_mm512_mullo_epi16(c0, wv0), c0));
+
+            let a1 = read_unaligned(ap.add(i + 32) as *const __m512i);
+            let c1 = _mm512_min_epi16(_mm512_max_epi16(a1, zero), qav);
+            let we1 = read_unaligned(ep.add(i + 32) as *const __m512i);
+            let wv1 = read_unaligned(vp.add(i + 32) as *const __m512i);
+            e1 = _mm512_add_epi32(e1, _mm512_madd_epi16(_mm512_mullo_epi16(c1, we1), c1));
+            v1 = _mm512_add_epi32(v1, _mm512_madd_epi16(_mm512_mullo_epi16(c1, wv1), c1));
+            i += 64;
+        }
+        while i + 32 <= n {
+            let a0 = read_unaligned(ap.add(i) as *const __m512i);
+            let c0 = _mm512_min_epi16(_mm512_max_epi16(a0, zero), qav);
+            let we0 = read_unaligned(ep.add(i) as *const __m512i);
+            let wv0 = read_unaligned(vp.add(i) as *const __m512i);
+            e0 = _mm512_add_epi32(e0, _mm512_madd_epi16(_mm512_mullo_epi16(c0, we0), c0));
+            v0 = _mm512_add_epi32(v0, _mm512_madd_epi16(_mm512_mullo_epi16(c0, wv0), c0));
+            i += 32;
+        }
+        let el: [i32; 16] = core::mem::transmute(_mm512_add_epi32(e0, e1));
+        let vl: [i32; 16] = core::mem::transmute(_mm512_add_epi32(v0, v1));
+        let mut ev_tot = 0i64;
+        let mut vol_tot = 0i64;
+        for j in 0..16 {
+            ev_tot += el[j] as i64;
+            vol_tot += vl[j] as i64;
+        }
+        while i < n {
+            let raw = *ap.add(i) as i32;
+            let c = raw.clamp(0, qa);
+            ev_tot += ((c * (*ep.add(i) as i32)) * c) as i64;
+            vol_tot += ((c * (*vp.add(i) as i32)) * c) as i64;
+            i += 1;
+        }
+        return (ev_tot, vol_tot);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw"))))]
     unsafe {
         use core::arch::x86_64::*;
         let zero = _mm256_setzero_si256();
@@ -1302,7 +1474,8 @@ fn dot_screlu_v5_dual(acc: &[i16], w_ev: &[i16], w_vol: &[i16], qa: i32) -> (i64
 
     #[cfg(not(any(
         all(target_arch = "wasm32", target_feature = "simd128"),
-        all(target_arch = "x86_64", target_feature = "avx2")
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw")
     )))]
     {
         let mut ev_tot = 0i64;
@@ -1419,7 +1592,34 @@ fn add_row_i16(acc: &mut [i16], w: &[i16]) {
         }
         return;
     }
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw"))]
+    unsafe {
+        use core::arch::x86_64::*;
+        use core::ptr::{read_unaligned, write_unaligned};
+        let ap = acc.as_mut_ptr();
+        let wp = w.as_ptr();
+        let mut i = 0usize;
+        while i + 128 <= n {
+            for k in [0usize, 32, 64, 96] {
+                let a = read_unaligned(ap.add(i + k) as *const __m512i);
+                let b = read_unaligned(wp.add(i + k) as *const __m512i);
+                write_unaligned(ap.add(i + k) as *mut __m512i, _mm512_add_epi16(a, b));
+            }
+            i += 128;
+        }
+        while i + 32 <= n {
+            let a = read_unaligned(ap.add(i) as *const __m512i);
+            let b = read_unaligned(wp.add(i) as *const __m512i);
+            write_unaligned(ap.add(i) as *mut __m512i, _mm512_add_epi16(a, b));
+            i += 32;
+        }
+        while i < n {
+            *ap.add(i) = (*ap.add(i)).wrapping_add(*wp.add(i));
+            i += 1;
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw"))))]
     unsafe {
         use core::arch::x86_64::*;
         let ap = acc.as_mut_ptr();
@@ -1450,7 +1650,8 @@ fn add_row_i16(acc: &mut [i16], w: &[i16]) {
     }
     #[cfg(not(any(
         all(target_arch = "wasm32", target_feature = "simd128"),
-        all(target_arch = "x86_64", target_feature = "avx2")
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw")
     )))]
     {
         for i in 0..n {
@@ -1490,7 +1691,34 @@ fn sub_row_i16(acc: &mut [i16], w: &[i16]) {
         }
         return;
     }
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw"))]
+    unsafe {
+        use core::arch::x86_64::*;
+        use core::ptr::{read_unaligned, write_unaligned};
+        let ap = acc.as_mut_ptr();
+        let wp = w.as_ptr();
+        let mut i = 0usize;
+        while i + 128 <= n {
+            for k in [0usize, 32, 64, 96] {
+                let a = read_unaligned(ap.add(i + k) as *const __m512i);
+                let b = read_unaligned(wp.add(i + k) as *const __m512i);
+                write_unaligned(ap.add(i + k) as *mut __m512i, _mm512_sub_epi16(a, b));
+            }
+            i += 128;
+        }
+        while i + 32 <= n {
+            let a = read_unaligned(ap.add(i) as *const __m512i);
+            let b = read_unaligned(wp.add(i) as *const __m512i);
+            write_unaligned(ap.add(i) as *mut __m512i, _mm512_sub_epi16(a, b));
+            i += 32;
+        }
+        while i < n {
+            *ap.add(i) = (*ap.add(i)).wrapping_sub(*wp.add(i));
+            i += 1;
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw"))))]
     unsafe {
         use core::arch::x86_64::*;
         let ap = acc.as_mut_ptr();
@@ -1521,7 +1749,8 @@ fn sub_row_i16(acc: &mut [i16], w: &[i16]) {
     }
     #[cfg(not(any(
         all(target_arch = "wasm32", target_feature = "simd128"),
-        all(target_arch = "x86_64", target_feature = "avx2")
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw")
     )))]
     {
         for i in 0..n {
@@ -1575,7 +1804,38 @@ fn sub_add_i16(src: &[i16], w_rem: &[i16], w_add: &[i16], dst: &mut [i16]) {
         }
         return;
     }
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw"))]
+    unsafe {
+        use core::arch::x86_64::*;
+        use core::ptr::{read_unaligned, write_unaligned};
+        let sp = src.as_ptr();
+        let rp = w_rem.as_ptr();
+        let ap = w_add.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0usize;
+        while i + 128 <= n {
+            for k in [0usize, 32, 64, 96] {
+                let s = read_unaligned(sp.add(i + k) as *const __m512i);
+                let r = read_unaligned(rp.add(i + k) as *const __m512i);
+                let a = read_unaligned(ap.add(i + k) as *const __m512i);
+                write_unaligned(dp.add(i + k) as *mut __m512i, _mm512_add_epi16(_mm512_sub_epi16(s, r), a));
+            }
+            i += 128;
+        }
+        while i + 32 <= n {
+            let s = read_unaligned(sp.add(i) as *const __m512i);
+            let r = read_unaligned(rp.add(i) as *const __m512i);
+            let a = read_unaligned(ap.add(i) as *const __m512i);
+            write_unaligned(dp.add(i) as *mut __m512i, _mm512_add_epi16(_mm512_sub_epi16(s, r), a));
+            i += 32;
+        }
+        while i < n {
+            *dp.add(i) = (*sp.add(i)).wrapping_sub(*rp.add(i)).wrapping_add(*ap.add(i));
+            i += 1;
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw"))))]
     unsafe {
         use core::arch::x86_64::*;
         let sp = src.as_ptr();
@@ -1622,7 +1882,8 @@ fn sub_add_i16(src: &[i16], w_rem: &[i16], w_add: &[i16], dst: &mut [i16]) {
     }
     #[cfg(not(any(
         all(target_arch = "wasm32", target_feature = "simd128"),
-        all(target_arch = "x86_64", target_feature = "avx2")
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw")
     )))]
     {
         for i in 0..n {
@@ -1668,7 +1929,44 @@ fn sub_sub_add_i16(src: &[i16], r0: &[i16], r1: &[i16], a0: &[i16], dst: &mut [i
         }
         return;
     }
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw"))]
+    unsafe {
+        use core::arch::x86_64::*;
+        use core::ptr::{read_unaligned, write_unaligned};
+        let sp = src.as_ptr();
+        let r0p = r0.as_ptr();
+        let r1p = r1.as_ptr();
+        let a0p = a0.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0usize;
+        while i + 128 <= n {
+            for k in [0usize, 32, 64, 96] {
+                let s = read_unaligned(sp.add(i + k) as *const __m512i);
+                let x = _mm512_sub_epi16(s, read_unaligned(r0p.add(i + k) as *const __m512i));
+                let y = _mm512_sub_epi16(x, read_unaligned(r1p.add(i + k) as *const __m512i));
+                let z = _mm512_add_epi16(y, read_unaligned(a0p.add(i + k) as *const __m512i));
+                write_unaligned(dp.add(i + k) as *mut __m512i, z);
+            }
+            i += 128;
+        }
+        while i + 32 <= n {
+            let s = read_unaligned(sp.add(i) as *const __m512i);
+            let x = _mm512_sub_epi16(s, read_unaligned(r0p.add(i) as *const __m512i));
+            let y = _mm512_sub_epi16(x, read_unaligned(r1p.add(i) as *const __m512i));
+            let z = _mm512_add_epi16(y, read_unaligned(a0p.add(i) as *const __m512i));
+            write_unaligned(dp.add(i) as *mut __m512i, z);
+            i += 32;
+        }
+        while i < n {
+            *dp.add(i) = (*sp.add(i))
+                .wrapping_sub(*r0p.add(i))
+                .wrapping_sub(*r1p.add(i))
+                .wrapping_add(*a0p.add(i));
+            i += 1;
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512f", target_feature = "avx512bw"))))]
     unsafe {
         use core::arch::x86_64::*;
         let sp = src.as_ptr();
@@ -1706,7 +2004,8 @@ fn sub_sub_add_i16(src: &[i16], r0: &[i16], r1: &[i16], a0: &[i16], dst: &mut [i
     }
     #[cfg(not(any(
         all(target_arch = "wasm32", target_feature = "simd128"),
-        all(target_arch = "x86_64", target_feature = "avx2")
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw")
     )))]
     {
         for i in 0..n {

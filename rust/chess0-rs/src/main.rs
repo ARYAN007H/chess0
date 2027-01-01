@@ -20,8 +20,16 @@ use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+mod native_pool;
+use native_pool::NativeSmpPool;
+
 static UCI_STOP: AtomicBool = AtomicBool::new(false);
 static SEARCH_HANDLE: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+static SMP_POOL: OnceLock<Mutex<NativeSmpPool>> = OnceLock::new();
+
+fn smp_pool() -> &'static Mutex<NativeSmpPool> {
+    SMP_POOL.get_or_init(|| Mutex::new(NativeSmpPool::new(uci_should_stop, now_ms)))
+}
 
 fn uci_should_stop() -> bool {
     UCI_STOP.load(Ordering::Relaxed)
@@ -701,6 +709,9 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                                 }
                             } else if name == "threads" {
                                 threads = val.parse::<usize>().unwrap_or(1).clamp(1, 64);
+                                if let Ok(mut pool) = smp_pool().lock() {
+                                    pool.resize(threads.saturating_sub(1));
+                                }
                             } else if name == "move overhead" || name == "moveoverhead" {
                                 move_overhead = val.parse::<u64>().unwrap_or(20).min(2000);
                             } else {
@@ -728,6 +739,9 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                 eng.thread_id = 0;
                 eng.external_stop = Some(uci_should_stop);
                 eng.new_game();
+                if let Ok(pool) = smp_pool().lock() {
+                    pool.new_game();
+                }
                 board = Board::from_fen(Board::STARTPOS_FEN);
                 game_hashes.clear();
                 game_hashes.push(board.hash);
@@ -851,21 +865,15 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                     max_nodes,
                 };
                 let helper_count = threads.saturating_sub(1);
+                if let Ok(mut pool) = smp_pool().lock() {
+                    pool.resize(helper_count);
+                }
 
                 let handle = thread::spawn(move || {
-                    let mut helper_handles = Vec::with_capacity(helper_count);
-                    for tid in 1..=helper_count {
-                        let hist = hist_prefix.clone();
-                        helper_handles.push(thread::spawn(move || {
-                            let mut helper = EngineState::new_boxed();
-                            helper.thread_id = tid as u16;
-                            helper.external_stop = Some(uci_should_stop);
-                            helper.init();
-                            helper.set_game_history(&hist);
-                            let mut hb = search_board;
-                            let _ = helper.search(&mut hb, limits, Some(now_ms), |_| {});
-                            helper.nodes
-                        }));
+                    if helper_count > 0 {
+                        if let Ok(pool) = smp_pool().lock() {
+                            pool.dispatch_search(search_board, limits, hist_prefix.clone());
+                        }
                     }
 
                     let eng = engine_mut();
@@ -900,11 +908,12 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                     });
 
                     UCI_STOP.store(true, Ordering::Release);
-                    let mut total_nodes = res.nodes;
-                    for h in helper_handles {
-                        total_nodes = total_nodes.saturating_add(h.join().unwrap_or(0));
-                    }
-                    let _ = total_nodes;
+                    let helper_nodes = if helper_count > 0 {
+                        smp_pool().lock().map(|p| p.wait_search()).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let _ = res.nodes.saturating_add(helper_nodes);
 
                     let mut out = io::stdout();
                     let _ = writeln!(out, "bestmove {}", move_to_uci(res.best_move));
@@ -920,12 +929,18 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
             }
             "quit" => {
                 stop_and_join_search();
+                if let Ok(mut pool) = smp_pool().lock() {
+                    pool.shutdown_workers();
+                }
                 break;
             }
             _ => {}
         }
     }
     stop_and_join_search();
+    if let Ok(mut pool) = smp_pool().lock() {
+        pool.shutdown_workers();
+    }
 }
 
 fn main() {
@@ -983,6 +998,70 @@ fn main() {
                 clear_nnue();
             }
             run_bench(depth, use_nnue);
+        }
+        "bench-smp" => {
+            let d: i32 = args
+                .iter()
+                .skip_while(|a| a.as_str() != "bench-smp")
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(13);
+            let th: usize = args
+                .iter()
+                .skip_while(|a| a.as_str() != "bench-smp")
+                .nth(2)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(4)
+                .clamp(1, 64);
+            if use_nnue && !load_default_or_file_nnue(&eval_file) {
+                clear_nnue();
+            }
+            SHARED_TT.resize_mb(64);
+            let fens = [
+                ("startpos", Board::STARTPOS_FEN),
+                ("kiwipete", "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"),
+                ("endgame", "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1"),
+            ];
+            let helper_count = th.saturating_sub(1);
+            if let Ok(mut pool) = smp_pool().lock() {
+                pool.resize(helper_count);
+            }
+            let mut total_nodes = 0u64;
+            let t_all = Instant::now();
+            for (name, fen) in fens {
+                SHARED_TT.clear();
+                UCI_STOP.store(false, Ordering::Release);
+                let b = Board::from_fen(fen);
+                let limits = SearchLimits { max_depth: d, soft_ms: 0, hard_ms: 0, max_nodes: 0 };
+                let eng = engine_mut();
+                eng.thread_id = 0;
+                eng.external_stop = Some(uci_should_stop);
+                eng.new_game();
+                if let Ok(pool) = smp_pool().lock() {
+                    pool.new_game();
+                    pool.dispatch_search(b, limits, Vec::new());
+                }
+                let t0 = Instant::now();
+                let mut mb = b;
+                let res = eng.search(&mut mb, limits, Some(now_ms), |_| {});
+                UCI_STOP.store(true, Ordering::Release);
+                let hn = smp_pool().lock().map(|p| p.wait_search()).unwrap_or(0);
+                let dt = t0.elapsed().as_secs_f64().max(1e-6);
+                let pos_nodes = res.nodes.saturating_add(hn);
+                total_nodes = total_nodes.saturating_add(pos_nodes);
+                println!(
+                    "{:<10} threads={:<2} d={}/{:<2} nodes={:>10} time={:>6.3}s {:>7.2} M/s  best={}",
+                    name, th, res.depth, res.seldepth, pos_nodes, dt, (pos_nodes as f64 / 1e6) / dt, move_to_uci(res.best_move)
+                );
+            }
+            let dt_all = t_all.elapsed().as_secs_f64().max(1e-6);
+            println!(
+                "TOTAL_SMP  threads={:<2} nodes={:>10} time={:>6.3}s {:>7.2} M/s",
+                th, total_nodes, dt_all, (total_nodes as f64 / 1e6) / dt_all
+            );
+            if let Ok(mut pool) = smp_pool().lock() {
+                pool.shutdown_workers();
+            }
         }
         "nnue-parity" => {
             let path = args.get(2).map(|s| s.as_str()).unwrap_or("public/nnue-v1.bin");

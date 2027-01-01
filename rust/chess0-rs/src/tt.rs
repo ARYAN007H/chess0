@@ -198,12 +198,43 @@ fn bucket_index(hash: u64, len: usize) -> usize {
     (((hash as u128).wrapping_mul(len as u128)) >> 64) as usize
 }
 
+#[cfg(all(not(target_arch = "wasm32"), target_os = "linux"))]
+extern "C" {
+    fn madvise(addr: *mut core::ffi::c_void, length: usize, advice: core::ffi::c_int) -> core::ffi::c_int;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const HUGE_PAGE_ALIGN: usize = 2 * 1024 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn tt_layout(n_buckets: usize) -> std::alloc::Layout {
+    let bytes = n_buckets
+        .checked_mul(core::mem::size_of::<TtBucket>())
+        .expect("valid TT byte size");
+    #[cfg(target_os = "linux")]
+    let align = if bytes >= HUGE_PAGE_ALIGN {
+        HUGE_PAGE_ALIGN
+    } else {
+        core::mem::align_of::<TtBucket>()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let align = core::mem::align_of::<TtBucket>();
+    std::alloc::Layout::from_size_align(bytes, align).expect("valid TT layout")
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn alloc_buckets(n_buckets: usize) -> *mut TtBucket {
-    let layout = std::alloc::Layout::array::<TtBucket>(n_buckets).expect("valid TT layout");
+    let layout = tt_layout(n_buckets);
     let raw = unsafe { std::alloc::alloc_zeroed(layout) };
     if raw.is_null() {
         std::alloc::handle_alloc_error(layout);
+    }
+    #[cfg(target_os = "linux")]
+    if layout.size() >= HUGE_PAGE_ALIGN {
+        const MADV_HUGEPAGE: core::ffi::c_int = 14;
+        unsafe {
+            let _ = madvise(raw as *mut core::ffi::c_void, layout.size(), MADV_HUGEPAGE);
+        }
     }
     raw as *mut TtBucket
 }
@@ -211,7 +242,7 @@ fn alloc_buckets(n_buckets: usize) -> *mut TtBucket {
 #[cfg(not(target_arch = "wasm32"))]
 unsafe fn dealloc_buckets(ptr: *mut TtBucket, n_buckets: usize) {
     if !ptr.is_null() && n_buckets > 0 {
-        let layout = std::alloc::Layout::array::<TtBucket>(n_buckets).expect("valid TT layout");
+        let layout = tt_layout(n_buckets);
         std::alloc::dealloc(ptr as *mut u8, layout);
     }
 }
