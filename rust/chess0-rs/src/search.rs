@@ -1347,19 +1347,16 @@ impl EngineState {
             }
         }
 
-        // True Staged Move Generation:
+        // True Staged Move Generation (single reused MoveList + ScoreBuf -> -1.75 KiB/ply stack):
         //   !checked: Stage 1 Good Captures -> Stage 2 Killers/Counter -> Stage 3 Quiets -> Stage 4 Bad Captures
         //    checked: Stage 5 All Evasions
         let us = b.stm as usize;
         let mut stage: u8 = if checked { 5 } else { 1 };
         let mut stage_init = false;
-        let mut cap_list = MoveList::new();
-        let mut cap_scores = ScoreBuf::new();
-        let mut cap_idx: usize = 0;
-        let mut quiet_list = MoveList::new();
-        let mut quiet_scores = ScoreBuf::new();
-        let mut quiet_idx: usize = 0;
-        let mut bad_caps: [MaybeUninit<(Move, i32)>; 64] = [MaybeUninit::uninit(); 64];
+        let mut list = MoveList::new();
+        let mut scores = ScoreBuf::new();
+        let mut idx: usize = 0;
+        let mut bad_caps: [MaybeUninit<(Move, i32)>; 32] = [MaybeUninit::uninit(); 32];
         let mut bad_len: usize = 0;
         let mut bad_idx: usize = 0;
         let mut special_moves: [(Move, i32); 3] = [(Move::NULL, 0); 3];
@@ -1372,16 +1369,17 @@ impl EngineState {
                 1 => {
                     if !stage_init {
                         stage_init = true;
-                        gen_captures_cp(b, &mut cap_list, 0, pinned);
-                        if cap_list.len > 0 {
+                        idx = 0;
+                        gen_captures_cp(b, &mut list, 0, pinned);
+                        if list.len > 0 {
                             any_legal = true;
-                            self.score_captures(b, &cap_list, &mut cap_scores, Move::NULL);
+                            self.score_captures(b, &list, &mut scores, Move::NULL);
                         }
                     }
                     let mut picked: Option<(Move, i32)> = None;
-                    while cap_idx < cap_list.len {
-                        let (cand, cs) = Self::pick_best(&mut cap_list, &mut cap_scores, cap_idx);
-                        cap_idx += 1;
+                    while idx < list.len {
+                        let (cand, cs) = Self::pick_best(&mut list, &mut scores, idx);
+                        idx += 1;
                         if cand == tried_tt
                             || cand == excluded_mv
                             || (is_root && self.is_root_excluded(cand))
@@ -1396,7 +1394,7 @@ impl EngineState {
                                 (unsafe { *b.mailbox.get_unchecked(cand.to()) }) as usize
                             };
                             if SEE_VAL[from_pc] > SEE_VAL[cap_pc] && !b.see_ge(cand, 0) {
-                                if bad_len < 64 {
+                                if bad_len < 32 {
                                     let payload = cs - (1 << 27);
                                     unsafe {
                                         bad_caps
@@ -1471,16 +1469,17 @@ impl EngineState {
                 3 => {
                     if !stage_init {
                         stage_init = true;
-                        gen_quiets_cp(b, &mut quiet_list, pinned);
-                        if quiet_list.len > 0 {
+                        idx = 0;
+                        gen_quiets_cp(b, &mut list, pinned);
+                        if list.len > 0 {
                             any_legal = true;
-                            self.score_quiets(b, &quiet_list, &mut quiet_scores, ply, pawn_threats);
+                            self.score_quiets(b, &list, &mut scores, ply, pawn_threats);
                         }
                     }
                     let mut picked: Option<(Move, i32)> = None;
-                    while quiet_idx < quiet_list.len {
-                        let (cand, cs) = Self::pick_best(&mut quiet_list, &mut quiet_scores, quiet_idx);
-                        quiet_idx += 1;
+                    while idx < list.len {
+                        let (cand, cs) = Self::pick_best(&mut list, &mut scores, idx);
+                        idx += 1;
                         if cand == tried_tt
                             || cand == excluded_mv
                             || (is_root && self.is_root_excluded(cand))
@@ -1519,17 +1518,18 @@ impl EngineState {
                 _ => {
                     if !stage_init {
                         stage_init = true;
-                        gen_captures_cp(b, &mut cap_list, checkers, pinned);
-                        if cap_list.len == 0 {
+                        idx = 0;
+                        gen_captures_cp(b, &mut list, checkers, pinned);
+                        if list.len == 0 {
                             return -MATE + (ply as i32);
                         }
                         any_legal = true;
-                        self.score_moves(b, &cap_list, &mut cap_scores, Move::NULL, ply, false);
+                        self.score_moves(b, &list, &mut scores, Move::NULL, ply, false);
                     }
                     let mut picked: Option<(Move, i32)> = None;
-                    while cap_idx < cap_list.len {
-                        let (cand, cs) = Self::pick_best(&mut cap_list, &mut cap_scores, cap_idx);
-                        cap_idx += 1;
+                    while idx < list.len {
+                        let (cand, cs) = Self::pick_best(&mut list, &mut scores, idx);
+                        idx += 1;
                         if cand == tried_tt
                             || cand == excluded_mv
                             || (is_root && self.is_root_excluded(cand))
