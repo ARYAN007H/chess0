@@ -1,10 +1,12 @@
 use chess0_rs::attacks::init_attacks;
 use chess0_rs::board::Board;
 use chess0_rs::movegen::gen_legal;
-use chess0_rs::nnue::{clear_nnue, eval_nnue_white_pov, load_nnue_bytes, nnue_loaded};
+use chess0_rs::nnue::{clear_nnue, eval_nnue_white_pov, nnue_loaded};
+#[allow(unused_imports)]
+use chess0_rs::nnue::load_nnue_bytes;
 use chess0_rs::perft::{perft_bulk, perft_nobulk_undo, CPW_SUITE};
 use chess0_rs::search::{engine_mut, EngineState, SearchLimits, MATE, MATE_BOUND, MAX_PLY};
-use chess0_rs::tt::SHARED_TT;
+use chess0_rs::tt::{SHARED_TT, DEFAULT_HASH_MB, MAX_HASH_MB};
 use chess0_rs::types::{Move, MoveList, NONE, WHITE};
 use std::collections::HashMap;
 use std::env;
@@ -563,9 +565,26 @@ fn run_nnue_parity(path: &str) {
     println!("LAZY_PARITY_OK");
 }
 
+#[cfg(feature = "embed-nnue")]
+static EMBEDDED_NNUE: &[u8] = include_bytes!(env!("CHESS0_EMBED_NNUE"));
+
+fn load_default_or_file_nnue(eval_file: &str) -> bool {
+    if !eval_file.is_empty() && eval_file != "<embedded>" && try_load_nnue(eval_file) {
+        return true;
+    }
+    #[cfg(feature = "embed-nnue")]
+    {
+        if load_nnue_bytes(EMBEDDED_NNUE) == 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn run_uci(mut use_nnue: bool, mut eval_file: String) {
+    SHARED_TT.ensure_init();
     if use_nnue {
-        if !try_load_nnue(&eval_file) {
+        if !load_default_or_file_nnue(&eval_file) {
             clear_nnue();
         }
     } else {
@@ -597,13 +616,18 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
         let tokens: Vec<&str> = trimmed.split_whitespace().collect();
         match tokens[0] {
             "uci" => {
-                let _ = writeln!(stdout, "id name Chess0-rs M2.2");
+                let _ = writeln!(stdout, "id name Chess0 1.0");
                 let _ = writeln!(stdout, "id author Aryan Chaudhary");
-                let _ = writeln!(stdout, "option name Hash type spin default 32 min 32 max 32");
+                let _ = writeln!(
+                    stdout,
+                    "option name Hash type spin default {} min 1 max {}",
+                    DEFAULT_HASH_MB, MAX_HASH_MB
+                );
+                let _ = writeln!(stdout, "option name Clear Hash type button");
                 let _ = writeln!(stdout, "option name Threads type spin default 1 min 1 max 64");
                 let _ = writeln!(
                     stdout,
-                    "option name MoveOverhead type spin default 20 min 0 max 2000"
+                    "option name Move Overhead type spin default 20 min 0 max 2000"
                 );
                 let _ = writeln!(
                     stdout,
@@ -616,31 +640,43 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
             }
             "setoption" => {
                 stop_and_join_search();
-                if let (Some(ni), Some(vi)) = (
-                    tokens.iter().position(|&t| t == "name"),
-                    tokens.iter().position(|&t| t == "value"),
-                ) {
-                    if vi > ni + 1 {
-                        let name = tokens[ni + 1..vi].join(" ").to_lowercase();
-                        let val = tokens[vi + 1..].join(" ");
-                        if name == "usennue" {
-                            use_nnue = val.eq_ignore_ascii_case("true");
-                            if use_nnue {
-                                if !try_load_nnue(&eval_file) {
+                if let Some(ni) = tokens.iter().position(|&t| t == "name") {
+                    if let Some(vi) = tokens.iter().position(|&t| t == "value") {
+                        if vi > ni + 1 {
+                            let name = tokens[ni + 1..vi].join(" ").to_lowercase();
+                            let val = tokens[vi + 1..].join(" ");
+                            if name == "clear hash" || name == "clearhash" {
+                                SHARED_TT.clear();
+                            } else if name == "hash" {
+                                let mb = val
+                                    .parse::<usize>()
+                                    .unwrap_or(DEFAULT_HASH_MB)
+                                    .clamp(1, MAX_HASH_MB);
+                                SHARED_TT.resize_mb(mb);
+                            } else if name == "usennue" {
+                                use_nnue = val.eq_ignore_ascii_case("true");
+                                if use_nnue {
+                                    if !load_default_or_file_nnue(&eval_file) {
+                                        clear_nnue();
+                                    }
+                                } else {
                                     clear_nnue();
                                 }
-                            } else {
-                                clear_nnue();
+                            } else if name == "evalfile" {
+                                eval_file = val;
+                                if use_nnue && !load_default_or_file_nnue(&eval_file) {
+                                    clear_nnue();
+                                }
+                            } else if name == "threads" {
+                                threads = val.parse::<usize>().unwrap_or(1).clamp(1, 64);
+                            } else if name == "move overhead" || name == "moveoverhead" {
+                                move_overhead = val.parse::<u64>().unwrap_or(20).min(2000);
                             }
-                        } else if name == "evalfile" {
-                            eval_file = val;
-                            if use_nnue && !try_load_nnue(&eval_file) {
-                                clear_nnue();
-                            }
-                        } else if name == "threads" {
-                            threads = val.parse::<usize>().unwrap_or(1).clamp(1, 64);
-                        } else if name == "moveoverhead" {
-                            move_overhead = val.parse::<u64>().unwrap_or(20).min(2000);
+                        }
+                    } else {
+                        let name = tokens[ni + 1..].join(" ").to_lowercase();
+                        if name == "clear hash" || name == "clearhash" {
+                            SHARED_TT.clear();
                         }
                     }
                 }
@@ -813,12 +849,13 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                         let mut out = io::stdout();
                         let _ = writeln!(
                             out,
-                            "info depth {} seldepth {} multipv 1 score {} nodes {} nps {} time {} pv {}",
+                            "info depth {} seldepth {} multipv 1 score {} nodes {} nps {} hashfull {} time {} pv {}",
                             info.depth,
                             info.seldepth,
                             format_score(info.score),
                             info.nodes,
                             nps,
+                            SHARED_TT.hashfull(),
                             info.time_ms,
                             pv_str.join(" ")
                         );
@@ -860,6 +897,9 @@ fn main() {
     let args: Vec<String> = env::args().collect();
 
     let mut use_nnue = true;
+    #[cfg(feature = "embed-nnue")]
+    let mut eval_file = "<embedded>".to_string();
+    #[cfg(not(feature = "embed-nnue"))]
     let mut eval_file = "public/nnue-v1.bin".to_string();
     let mut i = 1usize;
     while i < args.len() {
@@ -901,7 +941,7 @@ fn main() {
                 .and_then(|a| a.parse().ok())
                 .unwrap_or(12);
             if use_nnue {
-                assert!(try_load_nnue(&eval_file), "failed to load {}", eval_file);
+                assert!(load_default_or_file_nnue(&eval_file), "failed to load {}", eval_file);
             } else {
                 clear_nnue();
             }

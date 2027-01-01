@@ -898,7 +898,18 @@ fn add_row_i16(acc: &mut [i16], w: &[i16]) {
         let ap = acc.as_mut_ptr();
         let wp = w.as_ptr();
         let mut i = 0;
-        while i < n {
+        while i + 32 <= n {
+            let a0 = v128_load(ap.add(i) as *const v128);
+            let a1 = v128_load(ap.add(i + 8) as *const v128);
+            let a2 = v128_load(ap.add(i + 16) as *const v128);
+            let a3 = v128_load(ap.add(i + 24) as *const v128);
+            v128_store(ap.add(i) as *mut v128, i16x8_add(a0, v128_load(wp.add(i) as *const v128)));
+            v128_store(ap.add(i + 8) as *mut v128, i16x8_add(a1, v128_load(wp.add(i + 8) as *const v128)));
+            v128_store(ap.add(i + 16) as *mut v128, i16x8_add(a2, v128_load(wp.add(i + 16) as *const v128)));
+            v128_store(ap.add(i + 24) as *mut v128, i16x8_add(a3, v128_load(wp.add(i + 24) as *const v128)));
+            i += 32;
+        }
+        while i + 8 <= n {
             let a = v128_load(ap.add(i) as *const v128);
             let b = v128_load(wp.add(i) as *const v128);
             v128_store(ap.add(i) as *mut v128, i16x8_add(a, b));
@@ -912,6 +923,17 @@ fn add_row_i16(acc: &mut [i16], w: &[i16]) {
         let ap = acc.as_mut_ptr();
         let wp = w.as_ptr();
         let mut i = 0;
+        while i + 64 <= n {
+            let a0 = _mm256_loadu_si256(ap.add(i) as *const __m256i);
+            let a1 = _mm256_loadu_si256(ap.add(i + 16) as *const __m256i);
+            let a2 = _mm256_loadu_si256(ap.add(i + 32) as *const __m256i);
+            let a3 = _mm256_loadu_si256(ap.add(i + 48) as *const __m256i);
+            _mm256_storeu_si256(ap.add(i) as *mut __m256i, _mm256_add_epi16(a0, _mm256_loadu_si256(wp.add(i) as *const __m256i)));
+            _mm256_storeu_si256(ap.add(i + 16) as *mut __m256i, _mm256_add_epi16(a1, _mm256_loadu_si256(wp.add(i + 16) as *const __m256i)));
+            _mm256_storeu_si256(ap.add(i + 32) as *mut __m256i, _mm256_add_epi16(a2, _mm256_loadu_si256(wp.add(i + 32) as *const __m256i)));
+            _mm256_storeu_si256(ap.add(i + 48) as *mut __m256i, _mm256_add_epi16(a3, _mm256_loadu_si256(wp.add(i + 48) as *const __m256i)));
+            i += 64;
+        }
         while i + 16 <= n {
             let a = _mm256_loadu_si256(ap.add(i) as *const __m256i);
             let b = _mm256_loadu_si256(wp.add(i) as *const __m256i);
@@ -947,7 +969,18 @@ fn sub_row_i16(acc: &mut [i16], w: &[i16]) {
         let ap = acc.as_mut_ptr();
         let wp = w.as_ptr();
         let mut i = 0;
-        while i < n {
+        while i + 32 <= n {
+            let a0 = v128_load(ap.add(i) as *const v128);
+            let a1 = v128_load(ap.add(i + 8) as *const v128);
+            let a2 = v128_load(ap.add(i + 16) as *const v128);
+            let a3 = v128_load(ap.add(i + 24) as *const v128);
+            v128_store(ap.add(i) as *mut v128, i16x8_sub(a0, v128_load(wp.add(i) as *const v128)));
+            v128_store(ap.add(i + 8) as *mut v128, i16x8_sub(a1, v128_load(wp.add(i + 8) as *const v128)));
+            v128_store(ap.add(i + 16) as *mut v128, i16x8_sub(a2, v128_load(wp.add(i + 16) as *const v128)));
+            v128_store(ap.add(i + 24) as *mut v128, i16x8_sub(a3, v128_load(wp.add(i + 24) as *const v128)));
+            i += 32;
+        }
+        while i + 8 <= n {
             let a = v128_load(ap.add(i) as *const v128);
             let b = v128_load(wp.add(i) as *const v128);
             v128_store(ap.add(i) as *mut v128, i16x8_sub(a, b));
@@ -961,6 +994,17 @@ fn sub_row_i16(acc: &mut [i16], w: &[i16]) {
         let ap = acc.as_mut_ptr();
         let wp = w.as_ptr();
         let mut i = 0;
+        while i + 64 <= n {
+            let a0 = _mm256_loadu_si256(ap.add(i) as *const __m256i);
+            let a1 = _mm256_loadu_si256(ap.add(i + 16) as *const __m256i);
+            let a2 = _mm256_loadu_si256(ap.add(i + 32) as *const __m256i);
+            let a3 = _mm256_loadu_si256(ap.add(i + 48) as *const __m256i);
+            _mm256_storeu_si256(ap.add(i) as *mut __m256i, _mm256_sub_epi16(a0, _mm256_loadu_si256(wp.add(i) as *const __m256i)));
+            _mm256_storeu_si256(ap.add(i + 16) as *mut __m256i, _mm256_sub_epi16(a1, _mm256_loadu_si256(wp.add(i + 16) as *const __m256i)));
+            _mm256_storeu_si256(ap.add(i + 32) as *mut __m256i, _mm256_sub_epi16(a2, _mm256_loadu_si256(wp.add(i + 32) as *const __m256i)));
+            _mm256_storeu_si256(ap.add(i + 48) as *mut __m256i, _mm256_sub_epi16(a3, _mm256_loadu_si256(wp.add(i + 48) as *const __m256i)));
+            i += 64;
+        }
         while i + 16 <= n {
             let a = _mm256_loadu_si256(ap.add(i) as *const __m256i);
             let b = _mm256_loadu_si256(wp.add(i) as *const __m256i);
@@ -998,7 +1042,29 @@ fn sub_add_i16(src: &[i16], w_rem: &[i16], w_add: &[i16], dst: &mut [i16]) {
         let ap = w_add.as_ptr();
         let dp = dst.as_mut_ptr();
         let mut i = 0;
-        while i < n {
+        while i + 32 <= n {
+            let s0 = v128_load(sp.add(i) as *const v128);
+            let r0 = v128_load(rp.add(i) as *const v128);
+            let a0 = v128_load(ap.add(i) as *const v128);
+            v128_store(dp.add(i) as *mut v128, i16x8_add(i16x8_sub(s0, r0), a0));
+
+            let s1 = v128_load(sp.add(i + 8) as *const v128);
+            let r1 = v128_load(rp.add(i + 8) as *const v128);
+            let a1 = v128_load(ap.add(i + 8) as *const v128);
+            v128_store(dp.add(i + 8) as *mut v128, i16x8_add(i16x8_sub(s1, r1), a1));
+
+            let s2 = v128_load(sp.add(i + 16) as *const v128);
+            let r2 = v128_load(rp.add(i + 16) as *const v128);
+            let a2 = v128_load(ap.add(i + 16) as *const v128);
+            v128_store(dp.add(i + 16) as *mut v128, i16x8_add(i16x8_sub(s2, r2), a2));
+
+            let s3 = v128_load(sp.add(i + 24) as *const v128);
+            let r3 = v128_load(rp.add(i + 24) as *const v128);
+            let a3 = v128_load(ap.add(i + 24) as *const v128);
+            v128_store(dp.add(i + 24) as *mut v128, i16x8_add(i16x8_sub(s3, r3), a3));
+            i += 32;
+        }
+        while i + 8 <= n {
             let s = v128_load(sp.add(i) as *const v128);
             let r = v128_load(rp.add(i) as *const v128);
             let a = v128_load(ap.add(i) as *const v128);
@@ -1015,6 +1081,29 @@ fn sub_add_i16(src: &[i16], w_rem: &[i16], w_add: &[i16], dst: &mut [i16]) {
         let ap = w_add.as_ptr();
         let dp = dst.as_mut_ptr();
         let mut i = 0;
+        while i + 64 <= n {
+            let v0 = _mm256_add_epi16(
+                _mm256_sub_epi16(_mm256_loadu_si256(sp.add(i) as *const __m256i), _mm256_loadu_si256(rp.add(i) as *const __m256i)),
+                _mm256_loadu_si256(ap.add(i) as *const __m256i),
+            );
+            let v1 = _mm256_add_epi16(
+                _mm256_sub_epi16(_mm256_loadu_si256(sp.add(i + 16) as *const __m256i), _mm256_loadu_si256(rp.add(i + 16) as *const __m256i)),
+                _mm256_loadu_si256(ap.add(i + 16) as *const __m256i),
+            );
+            let v2 = _mm256_add_epi16(
+                _mm256_sub_epi16(_mm256_loadu_si256(sp.add(i + 32) as *const __m256i), _mm256_loadu_si256(rp.add(i + 32) as *const __m256i)),
+                _mm256_loadu_si256(ap.add(i + 32) as *const __m256i),
+            );
+            let v3 = _mm256_add_epi16(
+                _mm256_sub_epi16(_mm256_loadu_si256(sp.add(i + 48) as *const __m256i), _mm256_loadu_si256(rp.add(i + 48) as *const __m256i)),
+                _mm256_loadu_si256(ap.add(i + 48) as *const __m256i),
+            );
+            _mm256_storeu_si256(dp.add(i) as *mut __m256i, v0);
+            _mm256_storeu_si256(dp.add(i + 16) as *mut __m256i, v1);
+            _mm256_storeu_si256(dp.add(i + 32) as *mut __m256i, v2);
+            _mm256_storeu_si256(dp.add(i + 48) as *mut __m256i, v3);
+            i += 64;
+        }
         while i + 16 <= n {
             let s = _mm256_loadu_si256(sp.add(i) as *const __m256i);
             let r = _mm256_loadu_si256(rp.add(i) as *const __m256i);
@@ -1057,7 +1146,17 @@ fn sub_sub_add_i16(src: &[i16], r0: &[i16], r1: &[i16], a0: &[i16], dst: &mut [i
         let a0p = a0.as_ptr();
         let dp = dst.as_mut_ptr();
         let mut i = 0;
-        while i < n {
+        while i + 32 <= n {
+            for k in [0usize, 8, 16, 24] {
+                let s = v128_load(sp.add(i + k) as *const v128);
+                let x = i16x8_sub(s, v128_load(r0p.add(i + k) as *const v128));
+                let y = i16x8_sub(x, v128_load(r1p.add(i + k) as *const v128));
+                let z = i16x8_add(y, v128_load(a0p.add(i + k) as *const v128));
+                v128_store(dp.add(i + k) as *mut v128, z);
+            }
+            i += 32;
+        }
+        while i + 8 <= n {
             let s = v128_load(sp.add(i) as *const v128);
             let x = i16x8_sub(s, v128_load(r0p.add(i) as *const v128));
             let y = i16x8_sub(x, v128_load(r1p.add(i) as *const v128));
@@ -1076,6 +1175,16 @@ fn sub_sub_add_i16(src: &[i16], r0: &[i16], r1: &[i16], a0: &[i16], dst: &mut [i
         let a0p = a0.as_ptr();
         let dp = dst.as_mut_ptr();
         let mut i = 0;
+        while i + 64 <= n {
+            for k in [0usize, 16, 32, 48] {
+                let s = _mm256_loadu_si256(sp.add(i + k) as *const __m256i);
+                let x = _mm256_sub_epi16(s, _mm256_loadu_si256(r0p.add(i + k) as *const __m256i));
+                let y = _mm256_sub_epi16(x, _mm256_loadu_si256(r1p.add(i + k) as *const __m256i));
+                let z = _mm256_add_epi16(y, _mm256_loadu_si256(a0p.add(i + k) as *const __m256i));
+                _mm256_storeu_si256(dp.add(i + k) as *mut __m256i, z);
+            }
+            i += 64;
+        }
         while i + 16 <= n {
             let s = _mm256_loadu_si256(sp.add(i) as *const __m256i);
             let x = _mm256_sub_epi16(s, _mm256_loadu_si256(r0p.add(i) as *const __m256i));

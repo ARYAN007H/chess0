@@ -221,12 +221,13 @@ fn approx_ln(x: f64) -> f64 {
 
 impl EngineState {
     pub fn init(&mut self) {
+        SHARED_TT.ensure_init();
         if self.lmr_init {
             return;
         }
         for d in 1..64usize {
             for m in 1..64usize {
-                let r = 0.75 + approx_ln(d as f64) * approx_ln(m as f64) / 2.25;
+                let r = (0.78 + approx_ln(d as f64) * approx_ln(m as f64) / 2.20) * 1024.0;
                 self.lmr[d][m] = r as i32;
             }
         }
@@ -564,10 +565,11 @@ impl EngineState {
                 let mvv_lva = victim_val * 16 - SEE_VAL[pc] + promo_val * 8;
                 let ch = self.cap_hist[(us * 6 + pc) * 64 + to][cap_pc.min(5)] as i32 >> 3;
 
-                if in_qs || SEE_VAL[pc] <= victim_val || b.see_ge(m, 0) {
-                    scores.set(i, (1 << 27) + mvv_lva + ch);
+                if in_qs || SEE_VAL[pc] <= victim_val {
+                    scores.set(i, (1 << 28) + mvv_lva + ch);
                 } else {
-                    scores.set(i, -(1 << 20) + mvv_lva + ch);
+                    // Defer SEE until this capture is actually popped by pick_best (skips SEE on early cutoffs).
+                    scores.set(i, (1 << 27) + mvv_lva + ch);
                 }
             } else if m == k1 {
                 scores.set(i, 1 << 25);
@@ -928,9 +930,9 @@ impl EngineState {
             }
 
             // 2. Reverse Futility Pruning
-            let rfp_margin = (if improving { 65 } else { 85 }) * depth + if tt_pv { 25 } else { 0 };
+            let rfp_margin = (if improving { 65 } else { 85 }) * depth + if tt_pv { 20 } else { 0 };
             if depth <= 7 && eval_score - rfp_margin >= beta && beta.abs() < MATE_BOUND {
-                return eval_score;
+                return (eval_score + beta) >> 1;
             }
 
             // 3. Null-Move Pruning
@@ -1205,7 +1207,16 @@ impl EngineState {
         self.score_moves(b, &list, &mut scores, Move::NULL, ply, false);
 
         for i in 0..list.len {
-            let (mv, m_score) = Self::pick_best(&mut list, &mut scores, i);
+            let (mv, m_score) = loop {
+                let (cand, cs) = Self::pick_best(&mut list, &mut scores, i);
+                if cs >= (1 << 27) && cs < (1 << 28) && !b.see_ge(cand, 0) {
+                    // Demote losing capture below quiets so good quiets/killers run first.
+                    let payload = cs - (1 << 27);
+                    scores.set(i, -(1 << 20) + payload);
+                    continue;
+                }
+                break (cand, cs);
+            };
             if mv == tried_tt || mv == excluded_mv || (is_root && self.is_root_excluded(mv)) {
                 continue;
             }
@@ -1225,7 +1236,7 @@ impl EngineState {
                         }
                     }
                     if depth <= 5
-                        && eval_score + FUTILITY_MARGIN[depth as usize] <= alpha
+                        && eval_score + FUTILITY_MARGIN[depth as usize] + (m_score >> 7).clamp(-120, 120) <= alpha
                         && alpha.abs() < MATE_BOUND
                     {
                         continue;
@@ -1294,32 +1305,35 @@ impl EngineState {
                 if depth >= 3 && moves_searched > 2 && is_quiet && !checked {
                     let d = (depth as usize).min(63);
                     let m_idx = moves_searched.min(63);
-                    reduce = self.lmr[d][m_idx];
+                    let mut r = self.lmr[d][m_idx];
                     if tt_pv {
-                        reduce -= 1;
+                        r -= 768;
                     }
-                    if tt_capture {
-                        reduce += 1;
+                    if IS_PV {
+                        r -= 384;
                     }
                     if cut_node {
-                        reduce += 1;
+                        r += 1024;
                     }
                     if !improving {
-                        reduce += 1;
+                        r += 768;
+                    }
+                    if tt_capture {
+                        r += 768;
                     }
                     if m_score >= (1 << 25) - 2 {
-                        reduce -= 1;
+                        r -= 1024;
                     } else {
-                        reduce -= m_score / 6000;
+                        r -= (m_score * 1024) / 7000;
                     }
                     if pc != PAWN as usize {
                         if ((pawn_threats >> from) & 1) != 0 && ((pawn_threats >> to) & 1) == 0 {
-                            reduce -= 1;
+                            r -= 768;
                         } else if ((pawn_threats >> to) & 1) != 0 {
-                            reduce += 1;
+                            r += 768;
                         }
                     }
-                    reduce = reduce.clamp(0, (new_depth - 1).max(0));
+                    reduce = (r >> 10).clamp(0, (new_depth - 1).max(0));
                 } else if !is_quiet && !mv.is_promo() && depth >= 3 && moves_searched > 2 && !checked {
                     let d = (depth as usize).min(63);
                     let m_idx = moves_searched.min(63);
@@ -1328,14 +1342,14 @@ impl EngineState {
                     } else {
                         0
                     };
-                    reduce = (self.lmr[d][m_idx] - 1) + (if m_score < 0 { 1 } else { 0 }) - (ch / 5000);
+                    let mut r = self.lmr[d][m_idx] - 1024 + (if m_score < 0 { 1024 } else { 0 }) - (ch * 1024) / 6000;
                     if tt_pv {
-                        reduce -= 1;
+                        r -= 768;
                     }
                     if cut_node {
-                        reduce += 1;
+                        r += 1024;
                     }
-                    reduce = reduce.clamp(0, (new_depth - 1).max(0));
+                    reduce = (r >> 10).clamp(0, (new_depth - 1).max(0));
                 }
 
                 score = -self.negamax::<false>(

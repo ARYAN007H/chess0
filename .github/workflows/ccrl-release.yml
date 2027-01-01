@@ -1,0 +1,86 @@
+name: Build CCRL Portable Release Binaries (Linux + Windows AVX2/POPCNT)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Engine version string (e.g. 1.0.0)'
+        default: '1.0.0'
+      release_tag:
+        description: 'GitHub Release tag containing NNUE .bin to embed'
+        default: 'nnue-v4-10m-rc1'
+      asset_name:
+        description: 'NNUE asset filename inside release_tag'
+        default: 'nnue-v4-halfk32-416-10m.bin'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch_label: linux-x86_64-avx2
+            cpu_flag: x86-64-v3
+            ext: ''
+          - os: ubuntu-latest
+            arch_label: linux-x86_64-popcnt
+            cpu_flag: x86-64-v2
+            ext: ''
+          - os: windows-latest
+            arch_label: windows-x86_64-avx2
+            cpu_flag: x86-64-v3
+            ext: '.exe'
+          - os: windows-latest
+            arch_label: windows-x86_64-popcnt
+            cpu_flag: x86-64-v2
+            ext: '.exe'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Download NNUE Net to Embed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p net_embed
+          gh release download "${{ inputs.release_tag }}" -p "${{ inputs.asset_name }}" -D net_embed --clobber
+          ls -lh "net_embed/${{ inputs.asset_name }}"
+
+      - name: Build Standalone Portable Binary (${{ matrix.arch_label }})
+        shell: bash
+        working-directory: rust/chess0-rs
+        run: |
+          NET_ABS="$(cd ../../net_embed && pwd)/${{ inputs.asset_name }}"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            NET_ABS="$(cygpath -w "$NET_ABS")"
+          fi
+          export CHESS0_EMBED_NNUE="$NET_ABS"
+          export RUSTFLAGS="-D warnings -C target-cpu=${{ matrix.cpu_flag }} -C strip=symbols"
+          cargo build --release --bin chess0-cli --features embed-nnue
+          mkdir -p ../../dist-ccrl
+          OUT="../../dist-ccrl/chess0-${{ inputs.version }}-${{ matrix.arch_label }}${{ matrix.ext }}"
+          cp "target/release/chess0-cli${{ matrix.ext }}" "$OUT"
+          ls -lh "$OUT"
+
+      - name: Verify Zero-Config UCI, Dynamic Hash, Perft & Bench
+        shell: bash
+        run: |
+          BIN="./dist-ccrl/chess0-${{ inputs.version }}-${{ matrix.arch_label }}${{ matrix.ext }}"
+          "$BIN" perft 4
+          "$BIN" bench 12
+          printf 'uci\nsetoption name Hash value 64\nsetoption name Move Overhead value 25\nisready\nposition startpos\ngo depth 10\nquit\n' | "$BIN" | grep -E "id name|option name Hash|readyok|bestmove"
+          sha256sum "$BIN" > "${BIN}.sha256"
+          cat "${BIN}.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chess0-${{ inputs.version }}-${{ matrix.arch_label }}
+          path: dist-ccrl/*
