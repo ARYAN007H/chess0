@@ -44,6 +44,8 @@ jobs:
               cargo build --release --bin chess0-cli
             cp target/release/chess0-cli /tmp/p3-bins/chess0-rs
 
+            RUSTFLAGS="-D warnings" cargo build --release --bin chess0-cli --features tune && ./target/release/chess0-cli spsa-params | python3 -c "import sys,json; d=json.load(sys.stdin); assert len(d)==32; print(f'PASS [spsa tune build]: {len(d)} tunable params verified')"
+
             RUSTFLAGS="-D warnings -C strip=symbols -C target-feature=+simd128" \
               cargo build --release --target wasm32-unknown-unknown --lib
             wasm-opt -O4 \

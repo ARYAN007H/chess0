@@ -635,6 +635,10 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                     if use_nnue { "true" } else { "false" }
                 );
                 let _ = writeln!(stdout, "option name EvalFile type string default {}", eval_file);
+                #[cfg(feature = "tune")]
+                for opt_line in chess0_rs::params::uci_options_lines() {
+                    let _ = writeln!(stdout, "{}", opt_line);
+                }
                 let _ = writeln!(stdout, "uciok");
                 let _ = stdout.flush();
             }
@@ -671,6 +675,11 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                                 threads = val.parse::<usize>().unwrap_or(1).clamp(1, 64);
                             } else if name == "move overhead" || name == "moveoverhead" {
                                 move_overhead = val.parse::<u64>().unwrap_or(20).min(2000);
+                            } else {
+                                #[cfg(feature = "tune")]
+                                if let Ok(iv) = val.parse::<i32>() {
+                                    let _ = chess0_rs::params::set_param(&name, iv);
+                                }
                             }
                         }
                     } else {
@@ -952,6 +961,10 @@ fn main() {
             run_nnue_parity(path);
         }
         "datagen" => run_datagen(&args, use_nnue, &eval_file),
+        #[cfg(feature = "tune")]
+        "spsa-params" => {
+            println!("{}", chess0_rs::params::spsa_manifest_json());
+        }
         _ => run_uci(use_nnue, eval_file),
     }
 }

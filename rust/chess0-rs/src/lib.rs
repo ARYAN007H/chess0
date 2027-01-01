@@ -5,6 +5,7 @@ pub mod board;
 pub mod eval;
 pub mod movegen;
 pub mod nnue;
+pub mod params;
 pub mod perft;
 pub mod search;
 pub mod tt;

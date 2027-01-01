@@ -11,6 +11,7 @@ use crate::board::{Board, NnueDelta, SEE_VAL};
 use crate::eval::eval_pesto_stm;
 use crate::movegen::{gen_captures, gen_legal};
 use crate::nnue::{nnue_loaded, AccStack, MAX_ACC_PLY};
+use crate::params;
 use crate::tt::{SHARED_TT, BOUND_EXACT, BOUND_LOWER, BOUND_UPPER};
 use crate::types::*;
 use core::cell::UnsafeCell;
@@ -30,7 +31,6 @@ const CORR_GRAIN: i32 = 256;
 const CORR_MAX: i32 = 256 * CORR_GRAIN;
 
 const HIST_MAX: i32 = 16384;
-const FUTILITY_MARGIN: [i32; 6] = [0, 105, 210, 325, 450, 580];
 const LMP_COUNTS: [usize; 5] = [0, 4, 8, 14, 22];
 
 struct SyncCell<T>(UnsafeCell<T>);
@@ -124,7 +124,7 @@ impl MultiPvEntry {
 pub struct EngineState {
     pub acc: AccStack,
     pub lmr: [[i32; 64]; 64],
-    pub lmr_init: bool,
+    pub lmr_epoch: u32,
 
     pub root_excluded: [Move; 4],
     pub root_excluded_len: usize,
@@ -170,7 +170,7 @@ pub struct EngineState {
 static ENGINE: SyncCell<EngineState> = SyncCell::new(EngineState {
     acc: AccStack::zeroed(),
     lmr: [[0; 64]; 64],
-    lmr_init: false,
+    lmr_epoch: 0,
     root_excluded: [Move::NULL; 4],
     root_excluded_len: 0,
     history: [[[0; 64]; 64]; 2],
@@ -222,12 +222,15 @@ fn approx_ln(x: f64) -> f64 {
 impl EngineState {
     pub fn init(&mut self) {
         SHARED_TT.ensure_init();
-        if self.lmr_init {
+        let cur_epoch = params::lmr_epoch();
+        if self.lmr_epoch == cur_epoch {
             return;
         }
+        let base = (params::lmr_base() as f64) * 0.001;
+        let div = (params::lmr_div() as f64) * 0.001;
         for d in 1..64usize {
             for m in 1..64usize {
-                let r = (0.78 + approx_ln(d as f64) * approx_ln(m as f64) / 2.20) * 1024.0;
+                let r = (base + approx_ln(d as f64) * approx_ln(m as f64) / div) * 1024.0;
                 self.lmr[d][m] = r as i32;
             }
         }
@@ -236,7 +239,7 @@ impl EngineState {
                 .age
                 .store(1, core::sync::atomic::Ordering::Relaxed);
         }
-        self.lmr_init = true;
+        self.lmr_epoch = cur_epoch;
     }
 
     pub fn new_game(&mut self) {
@@ -359,14 +362,14 @@ impl EngineState {
         let ma_idx = (b.major_hash as usize) & CORR_MASK;
         let prev1 = if ply >= 1 { self.ply_pt1[ply - 1] as usize } else { 0 };
         let mut sum = unsafe {
-            *self.pawn_corr.get_unchecked(us).get_unchecked(p_idx)
-                + (*self.np_corr.get_unchecked(us).get_unchecked(WHITE).get_unchecked(w_idx) >> 1)
-                + (*self.np_corr.get_unchecked(us).get_unchecked(BLACK).get_unchecked(b_idx) >> 1)
-                + (*self.minor_corr.get_unchecked(us).get_unchecked(mi_idx) >> 1)
-                + (*self.major_corr.get_unchecked(us).get_unchecked(ma_idx) >> 1)
+            ((*self.pawn_corr.get_unchecked(us).get_unchecked(p_idx) * params::corr_pawn_w()) >> 7)
+                + ((*self.np_corr.get_unchecked(us).get_unchecked(WHITE).get_unchecked(w_idx) * params::corr_np_w()) >> 7)
+                + ((*self.np_corr.get_unchecked(us).get_unchecked(BLACK).get_unchecked(b_idx) * params::corr_np_w()) >> 7)
+                + ((*self.minor_corr.get_unchecked(us).get_unchecked(mi_idx) * params::corr_minor_w()) >> 7)
+                + ((*self.major_corr.get_unchecked(us).get_unchecked(ma_idx) * params::corr_major_w()) >> 7)
         };
         if prev1 > 0 {
-            sum += unsafe { *self.cont_corr.get_unchecked(us).get_unchecked(prev1 - 1) } >> 1;
+            sum += (unsafe { *self.cont_corr.get_unchecked(us).get_unchecked(prev1 - 1) } * params::corr_cont_w()) >> 7;
         }
         (sum / CORR_GRAIN).clamp(-350, 350)
     }
@@ -919,7 +922,7 @@ impl EngineState {
         // Pre-move-loop forward pruning (strictly non-PV)
         if !IS_PV && !checked && !is_root && excluded_mv == Move::NULL {
             // 1. Razoring
-            if depth <= 2 && eval_score + 185 * depth <= alpha && alpha > -MATE_BOUND {
+            if depth <= 2 && eval_score + params::razor_mult() * depth <= alpha && alpha > -MATE_BOUND {
                 let qv = self.qsearch(b, alpha, alpha + 1, ply);
                 if self.stopped {
                     return 0;
@@ -930,7 +933,7 @@ impl EngineState {
             }
 
             // 2. Reverse Futility Pruning
-            let rfp_margin = (if improving { 65 } else { 85 }) * depth + if tt_pv { 20 } else { 0 };
+            let rfp_margin = (if improving { params::rfp_imp() } else { params::rfp_nonimp() }) * depth + if tt_pv { params::rfp_ttpv() } else { 0 };
             if depth <= 7 && eval_score - rfp_margin >= beta && beta.abs() < MATE_BOUND {
                 return (eval_score + beta) >> 1;
             }
@@ -941,7 +944,7 @@ impl EngineState {
                 && eval_score >= beta
                 && b.has_non_pawn_material(b.stm as usize)
             {
-                let r = 3 + (depth >> 2) + ((eval_score - beta) / 180).clamp(0, 3);
+                let r = 3 + (depth >> 2) + ((eval_score - beta) / params::nmp_eval_div()).clamp(0, 3);
                 self.ply_move[ply] = Move::NULL;
                 self.ply_pt1[ply] = 0;
                 let (oh, oep) = b.make_null();
@@ -981,7 +984,7 @@ impl EngineState {
 
             // 4. ProbCut
             if depth >= 5 && beta.abs() < MATE_BOUND {
-                let pb_beta = beta + 185;
+                let pb_beta = beta + params::probcut_margin();
                 let mut pb_list = MoveList::new();
                 gen_captures(b, &mut pb_list);
                 let mut pb_scores = ScoreBuf::new();
@@ -1060,7 +1063,7 @@ impl EngineState {
                 && tt_score.abs() < MATE_BOUND
                 && ply + 2 < MAX_PLY
             {
-                let s_beta = (tt_score - depth * 2).max(-MATE_BOUND);
+                let s_beta = (tt_score - (depth * params::sing_beta_mult_x10()) / 10).max(-MATE_BOUND);
                 let s_depth = (depth - 1) >> 1;
                 self.excluded[ply] = tt_move;
                 let s_score = self.negamax::<false>(
@@ -1078,7 +1081,7 @@ impl EngineState {
                 }
                 if s_score < s_beta {
                     ext = 1;
-                    if !IS_PV && s_score < s_beta - 25 && (ply as i32) < self.root_depth * 2 {
+                    if !IS_PV && s_score < s_beta - params::sing_dext_margin() && (ply as i32) < self.root_depth * 2 {
                         ext = 2;
                     }
                 } else if s_beta >= beta {
@@ -1235,16 +1238,19 @@ impl EngineState {
                             continue;
                         }
                     }
+                    let fut_margin = params::fut_base()
+                        + params::fut_lin() * depth
+                        + (params::fut_quad() * depth * (depth - 1)) / 2;
                     if depth <= 5
-                        && eval_score + FUTILITY_MARGIN[depth as usize] + (m_score >> 7).clamp(-120, 120) <= alpha
+                        && eval_score + fut_margin + (m_score >> 7).clamp(-120, 120) <= alpha
                         && alpha.abs() < MATE_BOUND
                     {
                         continue;
                     }
-                    if depth <= 3 && m_score < -2048 * depth {
+                    if depth <= 3 && m_score < -params::hist_prune_mult() * depth {
                         continue;
                     }
-                    if depth <= 6 && !b.see_ge(mv, -18 * depth) {
+                    if depth <= 6 && !b.see_ge(mv, -params::see_quiet_mult() * depth) {
                         continue;
                     }
                 } else if depth <= 4 && m_score < 0 {
@@ -1307,24 +1313,24 @@ impl EngineState {
                     let m_idx = moves_searched.min(63);
                     let mut r = self.lmr[d][m_idx];
                     if tt_pv {
-                        r -= 768;
+                        r -= params::lmr_ttpv();
                     }
                     if IS_PV {
-                        r -= 384;
+                        r -= params::lmr_pv();
                     }
                     if cut_node {
-                        r += 1024;
+                        r += params::lmr_cut();
                     }
                     if !improving {
-                        r += 768;
+                        r += params::lmr_nonimp();
                     }
                     if tt_capture {
-                        r += 768;
+                        r += params::lmr_ttcap();
                     }
                     if m_score >= (1 << 25) - 2 {
                         r -= 1024;
                     } else {
-                        r -= (m_score * 1024) / 7000;
+                        r -= (m_score * 1024) / params::lmr_hist_div();
                     }
                     if pc != PAWN as usize {
                         if ((pawn_threats >> from) & 1) != 0 && ((pawn_threats >> to) & 1) == 0 {
@@ -1342,12 +1348,12 @@ impl EngineState {
                     } else {
                         0
                     };
-                    let mut r = self.lmr[d][m_idx] - 1024 + (if m_score < 0 { 1024 } else { 0 }) - (ch * 1024) / 6000;
+                    let mut r = self.lmr[d][m_idx] - 1024 + (if m_score < 0 { 1024 } else { 0 }) - (ch * 1024) / params::lmr_cap_hist_div();
                     if tt_pv {
-                        r -= 768;
+                        r -= params::lmr_ttpv();
                     }
                     if cut_node {
-                        r += 1024;
+                        r += params::lmr_cut();
                     }
                     reduce = (r >> 10).clamp(0, (new_depth - 1).max(0));
                 }
@@ -1362,7 +1368,7 @@ impl EngineState {
                     true,
                 );
                 if score > alpha && reduce > 0 {
-                    let do_deeper = score > best_score + 50 + 2 * new_depth;
+                    let do_deeper = score > best_score + params::lmr_deeper_margin() + 2 * new_depth;
                     let do_shallower = score < best_score + new_depth;
                     let research_depth = (new_depth + i32::from(do_deeper) - i32::from(do_shallower)).max(1);
                     score = -self.negamax::<false>(
@@ -1561,7 +1567,7 @@ impl EngineState {
             self.root_depth = depth;
             self.seldepth = 0;
 
-            let mut delta = 18i32;
+            let mut delta = params::asp_delta();
             if self.thread_id > 0 {
                 delta += (self.thread_id as i32 & 3) * 6;
             }
@@ -1641,8 +1647,10 @@ impl EngineState {
                 if limits.soft_ms > 0 && limits.hard_ms > limits.soft_ms && depth >= 5 {
                     let bm_nodes = self.root_node_counts[(best_move.from() << 6) | best_move.to()];
                     let bm_frac = (bm_nodes as f64) / (self.nodes.max(1) as f64);
+                    let node_base = (params::tm_node_base() as f64) * 0.01;
+                    let node_slope = (params::tm_node_slope() as f64) * 0.01;
                     let node_scale = if depth >= 7 {
-                        (1.55 - 1.05 * bm_frac).clamp(0.55, 1.55)
+                        (node_base - node_slope * bm_frac).clamp(0.55, node_base)
                     } else {
                         1.0
                     };
@@ -1654,7 +1662,7 @@ impl EngineState {
                         _ => 0.78,
                     };
                     let drop_scale = if score_drop > 15 {
-                        1.0 + (score_drop.min(120) as f64) * 0.004
+                        1.0 + (score_drop.min(120) as f64) * (params::tm_drop_scale() as f64) * 0.0001
                     } else {
                         1.0
                     };
