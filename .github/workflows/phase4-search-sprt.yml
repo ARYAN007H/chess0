@@ -129,7 +129,7 @@ jobs:
             -each tc="$TC" timemargin=200 \
             -openings file=/tmp/book/8moves_v3.pgn format=pgn order=random \
             -rounds "$ROUNDS" -repeat \
-            -concurrency 2 \
+            -concurrency "$(nproc)" \
             -recover \
             -sprt elo0=0 elo1=15 alpha=0.05 beta=0.05 \
             -draw movenumber=40 movecount=8 score=10 \
