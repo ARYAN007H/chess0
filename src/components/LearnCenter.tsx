@@ -82,7 +82,7 @@ export function LearnCenter({
           {/* Course header & progress bar */}
           <div className="panel-sunken p-3">
             <div className="flex items-center justify-between gap-2">
-              <span className="rounded bg-accent/15 px-2 py-0.5 text-2xs font-extrabold tracking-wider text-accent-text uppercase">
+              <span className="rounded bg-accent/15 px-2 py-0.5 text-2xs font-bold text-accent-text">
                 {activeModule.difficulty} · {activeModule.category}
               </span>
               <span className="font-mono text-2xs font-bold tabular-nums text-ink-3">

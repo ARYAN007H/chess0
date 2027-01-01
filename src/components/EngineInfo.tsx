@@ -48,6 +48,8 @@ interface EngineInfoProps {
   info: EnginePanelInfo;
   coachSuggestions?: CoachSuggestion[];
   isLearnMode?: boolean;
+  searchThreads?: number;
+  hasSharedAbort?: boolean;
   thinkingSide: Side | null;
   stmSide: Side;
   canPlayMove: boolean;
@@ -89,6 +91,8 @@ export function EngineInfo({
   info,
   coachSuggestions = [],
   isLearnMode = false,
+  searchThreads,
+  hasSharedAbort,
   thinkingSide,
   stmSide,
   canPlayMove,
@@ -122,8 +126,8 @@ export function EngineInfo({
       <div className="flex flex-wrap items-start justify-between gap-2 border-b border-line pb-2">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
-            <h3 className="font-mono text-2xs font-extrabold tracking-widest text-ink uppercase">
-              {isLearnMode ? 'Candidate Lines · 3-PV' : 'Engine · 3-Line Multi-PV'}
+            <h3 className="text-sm font-extrabold text-ink">
+              {isLearnMode ? 'Best moves' : 'Engine lines'}
             </h3>
             {(thinkingSide !== null || info.thinking) && (
               <span className="animate-thinking font-mono text-2xs font-bold text-accent-text">
@@ -137,25 +141,12 @@ export function EngineInfo({
             {info.nodes > 0 ? `${fmtCount(info.nodes)} nodes` : 'ready'}
             {info.nps > 0 ? ` · ${fmtCount(info.nps)} n/s` : ''}
           </p>
-          <div className="mt-1.5 flex flex-wrap items-center gap-1">
-            <span className="rounded-[4px] border border-line bg-surface px-1.5 py-0.5 font-mono text-2xs font-bold text-ink-2">
-              {BACKEND_LABELS[runtime.backend]}
-            </span>
-            <span
-              className={`rounded-[4px] border px-1.5 py-0.5 font-mono text-2xs font-bold ${
-                runtime.nnue
-                  ? 'border-accent/40 bg-accent/15 text-accent-text'
-                  : 'border-line bg-surface text-ink-3'
-              }`}
-            >
-              NNUE {runtime.nnue ? 'On' : 'Off'}
-            </span>
-            {info.sourceLabel && (
-              <span className="rounded-[4px] border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 font-mono text-2xs font-bold text-sky-600 dark:text-sky-400">
-                {info.sourceLabel}
-              </span>
-            )}
-          </div>
+          <p className="text-2xs text-ink-3">
+            {BACKEND_LABELS[runtime.backend]} · NNUE {runtime.nnue ? 'on' : 'off'}
+            {searchThreads && searchThreads > 1 ? ` · ${searchThreads}T` : ''}
+            {hasSharedAbort ? ' · SAB' : ''}
+            {info.sourceLabel ? ` · ${info.sourceLabel}` : ''}
+          </p>
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
@@ -214,7 +205,7 @@ export function EngineInfo({
                 <div className="flex min-w-0 items-center gap-2">
                   <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${accent.dot}`} />
                   {line.san && (
-                    <span className="font-mono text-xs font-black text-ink">{line.san}</span>
+                    <span className="font-mono text-sm font-black text-ink">{line.san}</span>
                   )}
                   <span
                     className={`rounded-[3px] px-1.5 py-0.5 font-mono text-2xs font-bold tabular-nums ${
@@ -225,9 +216,6 @@ export function EngineInfo({
                   >
                     {score.text}
                   </span>
-                  <span className="truncate font-mono text-2xs font-semibold text-ink-3">
-                    {accent.label}
-                  </span>
                 </div>
 
                 {canPlayMove && line.uci && (
@@ -236,7 +224,7 @@ export function EngineInfo({
                     onClick={() => onPlayUciMove(line.uci)}
                     className="btn-primary shrink-0 px-2 py-0.5 font-mono text-2xs"
                   >
-                    Play {line.san}
+                    Play
                   </button>
                 )}
               </div>

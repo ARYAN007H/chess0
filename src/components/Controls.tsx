@@ -120,13 +120,13 @@ export function Controls(props: ControlsProps) {
         <div className="space-y-2">
           <LevelSelect
             side="White"
-            accent="bg-[#f2f0ea] ring-1 ring-line-strong"
+            accent="bg-[#eef0f3] ring-1 ring-line-strong"
             value={props.levels.white}
             onChange={(l) => props.onSetEngineLevel('white', l)}
           />
           <LevelSelect
             side="Black"
-            accent="bg-[#26241f] ring-1 ring-black/40"
+            accent="bg-[#171a20] ring-1 ring-black/40"
             value={props.levels.black}
             onChange={(l) => props.onSetEngineLevel('black', l)}
           />

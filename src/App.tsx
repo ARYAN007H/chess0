@@ -109,7 +109,7 @@ export default function App() {
         : el.clientWidth;
       const stageH = window.innerHeight;
       // Subtract stage padding + EvalBar & gap + breathing room = 64px
-      const availW = Math.max(260, stageW - 64);
+      const availW = Math.max(260, stageW - 68);
       const availH = isDesktop
         ? Math.max(280, stageH - 112)
         : Math.max(280, stageH - 196);
@@ -512,7 +512,7 @@ export default function App() {
   const showResultModal =
     (game.gameEnd !== null || game.customResultBanner !== null) && !resultDismissed;
 
-  const boardRowWidth = boardWidth + 28;
+  const boardRowWidth = boardWidth + 32;
 
   return (
     <div className="flex min-h-screen flex-col bg-bg text-ink lg:h-screen lg:flex-row lg:overflow-hidden">
@@ -554,7 +554,7 @@ export default function App() {
                   onClick={() => handleNavSelect(item.id)}
                   className={`flex items-center justify-between rounded-lg px-2.5 py-2 text-xs font-extrabold transition ${
                     active
-                      ? 'bg-accent text-on-accent shadow-card'
+                      ? 'bg-chrome-raised text-chrome-accent shadow-[inset_3px_0_0_var(--accent)]'
                       : 'text-chrome-ink hover:bg-chrome-raised hover:text-ink'
                   }`}
                 >
@@ -566,8 +566,8 @@ export default function App() {
                     <span
                       className={`hidden rounded px-1.5 py-0.5 font-mono text-[10px] font-extrabold lg:inline ${
                         active
-                          ? 'bg-black/25 text-white'
-                          : 'bg-chrome-raised text-chrome-accent'
+                          ? 'bg-accent/15 text-chrome-accent'
+                          : 'bg-chrome-raised text-chrome-ink-3'
                       }`}
                     >
                       {item.badge}
@@ -786,6 +786,8 @@ export default function App() {
                 isAssistanceHidden={game.isAssistanceHidden}
                 coachSuggestions={game.coachSuggestions}
                 engineInfo={game.engineInfo}
+                searchThreads={game.searchThreads}
+                hasSharedAbort={game.hasSharedAbort}
                 thinkingSide={game.thinkingSide}
                 stmSide={game.stmSide}
                 canPlayMove={game.isHumanTurn}
@@ -922,15 +924,15 @@ export default function App() {
           </div>
 
           {/* Pinned Bottom Studio Transport Bar */}
-          <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-line bg-sunken px-3 py-2">
-            <div className="flex items-center gap-1">
+          <footer className="grid shrink-0 gap-2 border-t border-line bg-sunken p-3">
+            <div className="grid grid-cols-4 gap-1.5">
               <button
                 type="button"
                 title="First move"
                 aria-label="First move"
                 disabled={game.activePly === 0}
                 onClick={game.stepFirst}
-                className="rounded-md border border-line bg-raised px-2.5 py-1.5 font-mono text-xs font-extrabold text-ink-2 transition hover:bg-raised-hover hover:text-ink disabled:opacity-35"
+                className="rounded-md border border-line bg-raised whitespace-nowrap px-2 py-2.5 font-mono text-xs font-extrabold text-ink-2 transition hover:bg-raised-hover hover:text-ink disabled:opacity-35"
               >
                 |◀
               </button>
@@ -940,7 +942,7 @@ export default function App() {
                 aria-label="Previous move"
                 disabled={game.activePly === 0}
                 onClick={game.stepPrev}
-                className="rounded-md border border-line bg-raised px-2.5 py-1.5 font-mono text-xs font-extrabold text-ink-2 transition hover:bg-raised-hover hover:text-ink disabled:opacity-35"
+                className="rounded-md border border-line bg-raised whitespace-nowrap px-2 py-2.5 font-mono text-xs font-extrabold text-ink-2 transition hover:bg-raised-hover hover:text-ink disabled:opacity-35"
               >
                 ◀
               </button>
@@ -950,7 +952,7 @@ export default function App() {
                 aria-label="Next move"
                 disabled={game.activePly >= game.history.length}
                 onClick={game.stepNext}
-                className="rounded-md border border-line bg-raised px-2.5 py-1.5 font-mono text-xs font-extrabold text-ink-2 transition hover:bg-raised-hover hover:text-ink disabled:opacity-35"
+                className="rounded-md border border-line bg-raised whitespace-nowrap px-2 py-2.5 font-mono text-xs font-extrabold text-ink-2 transition hover:bg-raised-hover hover:text-ink disabled:opacity-35"
               >
                 ▶
               </button>
@@ -960,13 +962,13 @@ export default function App() {
                 aria-label="Latest position"
                 disabled={!game.isViewingHistory}
                 onClick={game.stepLast}
-                className="rounded-md border border-line bg-raised px-2.5 py-1.5 font-mono text-xs font-extrabold text-ink-2 transition hover:bg-raised-hover hover:text-ink disabled:opacity-35"
+                className="rounded-md border border-line bg-raised whitespace-nowrap px-2 py-2.5 font-mono text-xs font-extrabold text-ink-2 transition hover:bg-raised-hover hover:text-ink disabled:opacity-35"
               >
                 ▶|
               </button>
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="grid grid-cols-[1fr_1fr_2fr] gap-1.5">
               <button
                 type="button"
                 title="Takeback move"
@@ -976,7 +978,7 @@ export default function App() {
                   game.mode === 'puzzle'
                 }
                 onClick={game.takeback}
-                className="rounded-md border border-line bg-raised px-2.5 py-1.5 text-xs font-bold text-ink-2 transition hover:bg-raised-hover hover:text-ink disabled:opacity-35"
+                className="rounded-md border border-line bg-raised whitespace-nowrap px-2 py-2.5 text-xs font-bold text-ink-2 transition hover:bg-raised-hover hover:text-ink disabled:opacity-35"
               >
                 Undo
               </button>
@@ -984,7 +986,7 @@ export default function App() {
                 type="button"
                 title="Flip board"
                 onClick={game.flipBoard}
-                className="rounded-md border border-line bg-raised px-2.5 py-1.5 text-xs font-bold text-ink-2 transition hover:bg-raised-hover hover:text-ink"
+                className="rounded-md border border-line bg-raised whitespace-nowrap px-2 py-2.5 text-xs font-bold text-ink-2 transition hover:bg-raised-hover hover:text-ink"
               >
                 Flip
               </button>
@@ -997,7 +999,7 @@ export default function App() {
                     game.newGame();
                   }
                 }}
-                className="btn-primary px-3 py-1.5 text-xs"
+                className="btn-primary whitespace-nowrap py-2.5 text-sm"
               >
                 {game.mode === 'puzzle' ? 'Next Puzzle' : 'New Game'}
               </button>

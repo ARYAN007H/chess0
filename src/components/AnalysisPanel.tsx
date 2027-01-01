@@ -184,7 +184,7 @@ export function AnalysisPanel({
             Ply {activePly}/{history.length}
           </span>
         </div>
-        <div className="relative overflow-hidden rounded-lg border border-line bg-[#1f1e1b]">
+        <div className="relative overflow-hidden rounded-lg border border-line bg-chrome">
           <svg
             viewBox={`0 0 ${width} ${height}`}
             className="block h-20 w-full cursor-pointer"
@@ -251,7 +251,7 @@ export function AnalysisPanel({
       <div className="overflow-hidden rounded-lg border border-line">
         <table className="w-full text-xs">
           <thead>
-            <tr className="border-b border-line bg-sunken text-2xs font-bold tracking-wider uppercase text-ink-3">
+            <tr className="border-b border-line bg-sunken text-2xs font-bold text-ink-3">
               <th className="py-1.5 pl-2.5 text-left">Move Type</th>
               <th className="py-1.5 text-center">White</th>
               <th className="py-1.5 pr-2.5 text-center">Black</th>

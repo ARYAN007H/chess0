@@ -35,7 +35,7 @@ export function PlayerCard({
           className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-lg font-bold shadow-card ring-1 transition ${
             side === 'white'
               ? 'bg-[#eef0f3] text-[#121417] ring-black/15'
-              : 'bg-[#161a22] text-[#f1f3f5] ring-white/15'
+              : 'bg-[#171a20] text-[#f1f3f5] ring-white/15'
           } ${isTurn ? 'ring-2 ring-accent' : ''}`}
         >
           {side === 'white' ? '♔' : '♚'}

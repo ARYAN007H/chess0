@@ -55,8 +55,8 @@ export function CoachBanner({ message, ttsEnabled, onToggleTts }: CoachBannerPro
       >
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-1.5">
-            <span className="font-mono text-2xs font-bold tracking-widest text-ink-3 uppercase">
-              Studio Coach
+            <span className="text-xs font-bold text-ink-3">
+              Coach
             </span>
             {message.badgeText && (
               <span

@@ -21,7 +21,7 @@ export function PromotionDialog({ side, onChoose }: PromotionDialogProps) {
               className={`flex h-16 w-16 items-center justify-center rounded-xl border text-5xl leading-none transition hover:scale-105 hover:border-accent active:scale-95 ${
                 side === 'white'
                   ? 'border-black/15 bg-[#eef0f3] text-[#121417]'
-                  : 'border-white/15 bg-[#161a22] text-[#f1f3f5]'
+                  : 'border-white/15 bg-[#171a20] text-[#f1f3f5]'
               }`}
               onClick={() => onChoose(t)}
             >

@@ -23,6 +23,8 @@ interface MatchArenaPanelProps {
   isAssistanceHidden: boolean;
   coachSuggestions: CoachSuggestion[];
   engineInfo: EnginePanelInfo;
+  searchThreads?: number;
+  hasSharedAbort?: boolean;
   thinkingSide: Side | null;
   stmSide: Side;
   canPlayMove: boolean;
@@ -68,9 +70,9 @@ export function MatchArenaPanel(props: MatchArenaPanelProps) {
   };
 
   return (
-    <div className="space-y-3">
+    <div className="flex flex-col gap-3">
       {/* Top arena selector: Play vs Bot | Play a Friend (invite link) */}
-      <div className="panel-sunken space-y-2.5 p-3">
+      <div className={`panel-sunken space-y-2.5 p-3 ${props.mode === 'hve' ? 'order-last' : ''}`}>
         <div className="seg grid grid-cols-2">
           <button
             type="button"
@@ -103,10 +105,7 @@ export function MatchArenaPanel(props: MatchArenaPanelProps) {
                 }`}
               >
                 <div className="flex items-center justify-between gap-1 text-xs font-black">
-                  <span className="min-w-0 truncate">Coach Assisted</span>
-                  <span className="shrink-0 rounded bg-accent/20 px-1.5 py-0.5 text-2xs font-extrabold text-accent-text">
-                    LEARN
-                  </span>
+                  <span className="min-w-0 truncate">Coach</span>
                 </div>
                 <div className="mt-0.5 text-2xs opacity-80">
                   3-line hints, arrows &amp; takebacks
@@ -123,7 +122,7 @@ export function MatchArenaPanel(props: MatchArenaPanelProps) {
                 }`}
               >
                 <div className="flex items-center justify-between gap-1 text-xs font-black">
-                  <span className="min-w-0 truncate">Competitive</span>
+                  <span className="min-w-0 truncate">Rated</span>
                   <span className="shrink-0 font-mono text-2xs font-extrabold tabular-nums text-sky-600 dark:text-sky-400">
                     {props.compElo}
                   </span>
@@ -418,6 +417,8 @@ export function MatchArenaPanel(props: MatchArenaPanelProps) {
           info={props.engineInfo}
           coachSuggestions={props.coachSuggestions}
           isLearnMode={props.mode === 'hve' && props.botPlayStyle === 'learn'}
+          searchThreads={props.searchThreads}
+          hasSharedAbort={props.hasSharedAbort}
           thinkingSide={props.thinkingSide}
           stmSide={props.stmSide}
           canPlayMove={props.canPlayMove}

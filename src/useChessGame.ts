@@ -42,7 +42,7 @@ import {
 } from './multiplayer';
 import type { MultiplayerRoomSnapshot } from './multiplayer';
 import type { EngineBestMove, EngineInfoEvent } from './engineClient';
-import { EnginePoolClient, defaultThreadCount } from './enginePool';
+import { EnginePoolClient, defaultThreadCount, supportsSharedAbort } from './enginePool';
 import { isTablebasePosition, probeInstantCache, probeTablebase } from './engine/cloudCache';
 import type { EvalSource } from './engine/cloudCache';
 import { playSound } from './sound';
@@ -293,7 +293,7 @@ export function useChessGame() {
     document.documentElement.classList.toggle('dark', theme === 'dark');
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) {
-      meta.setAttribute('content', theme === 'dark' ? '#0b0d10' : '#f5f4f0');
+      meta.setAttribute('content', theme === 'dark' ? '#1c2027' : '#f5f4f0');
     }
     try {
       localStorage.setItem('chess0-theme', theme);
@@ -1913,6 +1913,7 @@ export function useChessGame() {
     reviewedGame: reviewedGameId === gameId,
     runFullReview,
     searchThreads,
+    hasSharedAbort: supportsSharedAbort(),
     setSearchThreads,
     // actions
     newGame,

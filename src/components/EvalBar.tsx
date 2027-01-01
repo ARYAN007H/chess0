@@ -26,7 +26,7 @@ export function EvalBar({ evalPov, orientation, locked, heightPx }: EvalBarProps
 
   return (
     <div
-      className="relative flex w-5 shrink-0 flex-col overflow-hidden rounded-[4px] border border-line-strong bg-[#151921] select-none"
+      className="relative flex w-6 shrink-0 flex-col overflow-hidden rounded-[4px] border border-line-strong bg-[#171a20] select-none"
       style={heightPx ? { height: `${heightPx}px` } : { height: '100%' }}
       title={locked ? 'Evaluation hidden during Competitive / Puzzle play' : undefined}
     >
@@ -36,7 +36,7 @@ export function EvalBar({ evalPov, orientation, locked, heightPx }: EvalBarProps
           style={{ height: `${share}%`, transitionTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)' }}
         />
         <div
-          className="w-full flex-1 bg-[#151921] transition-[height] duration-500"
+          className="w-full flex-1 bg-[#171a20] transition-[height] duration-500"
           style={{ transitionTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)' }}
         />
       </div>
@@ -46,7 +46,7 @@ export function EvalBar({ evalPov, orientation, locked, heightPx }: EvalBarProps
 
       {!locked && (
         <span
-          className={`pointer-events-none absolute inset-x-0 text-center font-mono text-[9px] font-extrabold tracking-tighter tabular-nums ${
+          className={`pointer-events-none absolute inset-x-0 text-center font-mono text-[10px] font-extrabold tracking-tighter tabular-nums ${
             (whiteAhead && whiteAtBottom) || (!whiteAhead && !whiteAtBottom)
               ? 'bottom-1 text-[#121417]'
               : 'top-1 text-[#f1f3f5]'

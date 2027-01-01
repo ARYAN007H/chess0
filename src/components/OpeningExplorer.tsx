@@ -114,17 +114,17 @@ export function OpeningExplorer({
                   <div className="mt-1.5 flex h-2 w-full overflow-hidden rounded-[3px] bg-ink-3">
                     <div
                       style={{ width: `${cand.whiteWinPct}%` }}
-                      className="bg-[#f6f5f0]"
+                      className="bg-[#eef0f3]"
                       title={`White wins ${cand.whiteWinPct}%`}
                     />
                     <div
                       style={{ width: `${cand.drawPct}%` }}
-                      className="bg-[#9a968e]"
+                      className="bg-[#8b95a5]"
                       title={`Draws ${cand.drawPct}%`}
                     />
                     <div
                       style={{ width: `${cand.blackWinPct}%` }}
-                      className="bg-[#26241f]"
+                      className="bg-[#171a20]"
                       title={`Black wins ${cand.blackWinPct}%`}
                     />
                   </div>
