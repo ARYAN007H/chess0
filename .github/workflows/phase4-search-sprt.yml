@@ -9,6 +9,12 @@ on:
       max_rounds:
         description: 'Max paired rounds (2 games per round)'
         default: '150'
+      release_tag:
+        description: 'GitHub Release tag with NNUE net (empty = public/nnue-v1.bin)'
+        default: 'nnue-v4-10m-rc1'
+      asset_name:
+        description: 'Release asset filename'
+        default: 'nnue-v4-halfk32-416-10m.bin'
 
 permissions:
   contents: read
@@ -43,6 +49,25 @@ jobs:
             cp target/release/chess0-cli /tmp/sprt-bins/chess0-base
           )
 
+      - name: Download NNUE Release Asset (or fallback to public/nnue-v1.bin)
+        id: net
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ASSET_NAME: ${{ inputs.asset_name || 'nnue-v4-halfk32-416-10m.bin' }}
+        run: |
+          mkdir -p /tmp/net
+          if [ -n "$RELEASE_TAG" ]; then
+            gh release download "$RELEASE_TAG" --repo "${{ github.repository }}" -p "$ASSET_NAME" -D /tmp/net --clobber
+            ASSET="$ASSET_NAME"
+          else
+            ASSET="nnue-v1.bin"
+            cp public/nnue-v1.bin "/tmp/net/$ASSET"
+          fi
+          ls -lh "/tmp/net/$ASSET"
+          sha256sum "/tmp/net/$ASSET"
+          echo "net=/tmp/net/$ASSET" >> "$GITHUB_OUTPUT"
+
       - name: Cache fastchess
         id: cache-fastchess
         uses: actions/cache@v4
@@ -71,25 +96,35 @@ jobs:
           gh repo clone official-stockfish/books /tmp/books -- --depth 1
           unzip -o /tmp/books/8moves_v3.pgn.zip -d /tmp/book
 
-      - name: Run SPRT [0, 15] on Identical public/nnue-v1.bin
+      - name: Native Bench d=12 (Base vs New) on Exact SPRT Net
         run: |
+          NET="${{ steps.net.outputs.net }}"
+          lscpu | grep -E "Model name|CPU\(s\)|MHz" || true
+          echo "=== Native Bench d=12: Base origin/main on $NET ==="
+          /tmp/sprt-bins/chess0-base bench 12 --nnue "$NET"
+          echo "=== Native Bench d=12: New HEAD on $NET ==="
+          /tmp/sprt-bins/chess0-new bench 12 --nnue "$NET"
+
+      - name: Run SPRT [0, 15] on Exact SPRT Net
+        run: |
+          NET="${{ steps.net.outputs.net }}"
           TC="${{ inputs.tc || '5+0.05' }}"
           ROUNDS="${{ inputs.max_rounds || '150' }}"
 
           cat > /tmp/run-new.sh <<EOF
           #!/usr/bin/env bash
           cd "$PWD"
-          exec /tmp/sprt-bins/chess0-new --nnue public/nnue-v1.bin
+          exec /tmp/sprt-bins/chess0-new --nnue "$NET"
           EOF
           cat > /tmp/run-base.sh <<EOF
           #!/usr/bin/env bash
           cd "$PWD"
-          exec /tmp/sprt-bins/chess0-base --nnue public/nnue-v1.bin
+          exec /tmp/sprt-bins/chess0-base --nnue "$NET"
           EOF
           chmod +x /tmp/run-new.sh /tmp/run-base.sh
 
           ~/.local/bin/fastchess \
-            -engine cmd=/tmp/run-new.sh name=Chess0-Phase4 \
+            -engine cmd=/tmp/run-new.sh name=Chess0-Phase5 \
             -engine cmd=/tmp/run-base.sh name=Chess0-Main \
             -each tc="$TC" timemargin=200 \
             -openings file=/tmp/book/8moves_v3.pgn format=pgn order=random \

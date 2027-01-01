@@ -22,8 +22,9 @@ pub const BOUND_UPPER: u8 = 3;
 
 pub const BOUND_MASK: u8 = 3;
 pub const HAS_EVAL_BIT: u8 = 4;
-pub const AGE_SHIFT: u8 = 3;
-pub const AGE_MASK: u8 = 31;
+pub const TT_PV_BIT: u8 = 8;
+pub const AGE_SHIFT: u8 = 4;
+pub const AGE_MASK: u8 = 15;
 
 /// 64-bit atomic word. Native targets use `AtomicU64`; wasm32 uses two `AtomicU32`s.
 #[repr(C, align(8))]
@@ -115,6 +116,11 @@ impl TtHit {
     #[inline(always)]
     pub const fn has_eval(self) -> bool {
         (self.gen_bound & HAS_EVAL_BIT) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_pv(self) -> bool {
+        (self.gen_bound & TT_PV_BIT) != 0
     }
 
     #[inline(always)]
@@ -237,6 +243,7 @@ impl TranspositionTable {
         has_eval: bool,
         depth: i8,
         bound: u8,
+        tt_pv: bool,
     ) {
         let idx = (hash as usize) & TT_MASK;
         let cur_age = self.cur_age();
@@ -294,7 +301,9 @@ impl TranspositionTable {
             (0, false)
         };
 
+        let kept_pv = tt_pv || (same_key && old.is_pv());
         let gen_bound = (cur_age << AGE_SHIFT)
+            | (if kept_pv { TT_PV_BIT } else { 0 })
             | (if kept_has_eval { HAS_EVAL_BIT } else { 0 })
             | (bound & BOUND_MASK);
         let d = pack_data(kept_mv, score, kept_eval, depth, gen_bound);

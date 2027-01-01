@@ -743,9 +743,33 @@ fn dot_screlu_v4(acc: &[i16], w: &[i16], qa: i32) -> i64 {
         let qav = i16x8_splat(qa as i16);
         let mut s0 = i32x4_splat(0);
         let mut s1 = i32x4_splat(0);
+        let mut s2 = i32x4_splat(0);
+        let mut s3 = i32x4_splat(0);
         let ap = acc.as_ptr();
         let wp = w.as_ptr();
         let mut i = 0usize;
+        while i + 32 <= n {
+            let a0 = v128_load(ap.add(i) as *const v128);
+            let c0 = i16x8_min(i16x8_max(a0, zero), qav);
+            let w0 = v128_load(wp.add(i) as *const v128);
+            s0 = i32x4_add(s0, i32x4_dot_i16x8(i16x8_mul(c0, w0), c0));
+
+            let a1 = v128_load(ap.add(i + 8) as *const v128);
+            let c1 = i16x8_min(i16x8_max(a1, zero), qav);
+            let w1 = v128_load(wp.add(i + 8) as *const v128);
+            s1 = i32x4_add(s1, i32x4_dot_i16x8(i16x8_mul(c1, w1), c1));
+
+            let a2 = v128_load(ap.add(i + 16) as *const v128);
+            let c2 = i16x8_min(i16x8_max(a2, zero), qav);
+            let w2 = v128_load(wp.add(i + 16) as *const v128);
+            s2 = i32x4_add(s2, i32x4_dot_i16x8(i16x8_mul(c2, w2), c2));
+
+            let a3 = v128_load(ap.add(i + 24) as *const v128);
+            let c3 = i16x8_min(i16x8_max(a3, zero), qav);
+            let w3 = v128_load(wp.add(i + 24) as *const v128);
+            s3 = i32x4_add(s3, i32x4_dot_i16x8(i16x8_mul(c3, w3), c3));
+            i += 32;
+        }
         while i + 16 <= n {
             let a0 = v128_load(ap.add(i) as *const v128);
             let c0 = i16x8_min(i16x8_max(a0, zero), qav);
@@ -758,7 +782,7 @@ fn dot_screlu_v4(acc: &[i16], w: &[i16], qa: i32) -> i64 {
             s1 = i32x4_add(s1, i32x4_dot_i16x8(i16x8_mul(c1, w1), c1));
             i += 16;
         }
-        let s = i32x4_add(s0, s1);
+        let s = i32x4_add(i32x4_add(s0, s1), i32x4_add(s2, s3));
         return (i32x4_extract_lane::<0>(s) as i64)
             + (i32x4_extract_lane::<1>(s) as i64)
             + (i32x4_extract_lane::<2>(s) as i64)
@@ -772,10 +796,12 @@ fn dot_screlu_v4(acc: &[i16], w: &[i16], qa: i32) -> i64 {
         let qav = _mm256_set1_epi16(qa as i16);
         let mut s0 = _mm256_setzero_si256();
         let mut s1 = _mm256_setzero_si256();
+        let mut s2 = _mm256_setzero_si256();
+        let mut s3 = _mm256_setzero_si256();
         let ap = acc.as_ptr();
         let wp = w.as_ptr();
         let mut i = 0usize;
-        while i + 32 <= n {
+        while i + 64 <= n {
             let a0 = _mm256_loadu_si256(ap.add(i) as *const __m256i);
             let c0 = _mm256_min_epi16(_mm256_max_epi16(a0, zero), qav);
             let w0 = _mm256_loadu_si256(wp.add(i) as *const __m256i);
@@ -785,7 +811,17 @@ fn dot_screlu_v4(acc: &[i16], w: &[i16], qa: i32) -> i64 {
             let c1 = _mm256_min_epi16(_mm256_max_epi16(a1, zero), qav);
             let w1 = _mm256_loadu_si256(wp.add(i + 16) as *const __m256i);
             s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(_mm256_mullo_epi16(c1, w1), c1));
-            i += 32;
+
+            let a2 = _mm256_loadu_si256(ap.add(i + 32) as *const __m256i);
+            let c2 = _mm256_min_epi16(_mm256_max_epi16(a2, zero), qav);
+            let w2 = _mm256_loadu_si256(wp.add(i + 32) as *const __m256i);
+            s2 = _mm256_add_epi32(s2, _mm256_madd_epi16(_mm256_mullo_epi16(c2, w2), c2));
+
+            let a3 = _mm256_loadu_si256(ap.add(i + 48) as *const __m256i);
+            let c3 = _mm256_min_epi16(_mm256_max_epi16(a3, zero), qav);
+            let w3 = _mm256_loadu_si256(wp.add(i + 48) as *const __m256i);
+            s3 = _mm256_add_epi32(s3, _mm256_madd_epi16(_mm256_mullo_epi16(c3, w3), c3));
+            i += 64;
         }
         while i + 16 <= n {
             let a0 = _mm256_loadu_si256(ap.add(i) as *const __m256i);
@@ -794,7 +830,7 @@ fn dot_screlu_v4(acc: &[i16], w: &[i16], qa: i32) -> i64 {
             s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(_mm256_mullo_epi16(c0, w0), c0));
             i += 16;
         }
-        let s = _mm256_add_epi32(s0, s1);
+        let s = _mm256_add_epi32(_mm256_add_epi32(s0, s1), _mm256_add_epi32(s2, s3));
         let mut lanes = [0i32; 8];
         _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, s);
         let mut total = 0i64;
