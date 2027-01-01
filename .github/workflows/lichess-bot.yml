@@ -44,6 +44,67 @@ jobs:
           ./venv/bin/pip install -r requirements.txt
           ./venv/bin/python -c 'import chess, yaml, requests; print("python_env_ok")'
 
+      - name: Cycle matchmaking through blitz, bullet, and rapid
+        run: |
+          set -euo pipefail
+          "$HOME/chess0-lichess/venv/bin/python" - <<'PY'
+          from pathlib import Path
+
+          path = Path.home() / "chess0-lichess" / "lib" / "matchmaking.py"
+          text = path.read_text()
+
+          old_times = (
+              "        base_time = random.choice(match_config.challenge_initial_time)\n"
+              "        increment = random.choice(match_config.challenge_increment)\n"
+          )
+          new_times = (
+              "        cycle = [(180, 2, 'blitz'), (60, 1, 'bullet'), (600, 5, 'rapid')]\n"
+              "        if not hasattr(self, '_tc_index'):\n"
+              "            self._tc_index = 0\n"
+              "        base_time, increment, speed = cycle[self._tc_index % len(cycle)]\n"
+              "        logger.info(\n"
+              "            f'Chess0 cycle slot {self._tc_index % len(cycle)}: '\n"
+              "            f'{speed} {base_time}+{increment}'\n"
+              "        )\n"
+          )
+          if old_times not in text:
+              raise SystemExit("matchmaking.py time-control selection changed upstream")
+          text = text.replace(old_times, new_times, 1)
+
+          old_accept = (
+              "        self.discard_challenge(event[\"game\"][\"id\"], active_games)\n"
+          )
+          new_accept = (
+              "        self.discard_challenge(event[\"game\"][\"id\"], active_games)\n"
+              "        self._advance_cycle = True\n"
+          )
+          if text.count(old_accept) != 1:
+              raise SystemExit("matchmaking.py accepted_challenge changed upstream")
+          text = text.replace(old_accept, new_accept, 1)
+
+          old_done = (
+              "        self.last_game_ended_delay.reset()\n"
+              "        self.show_earliest_challenge_time()\n"
+          )
+          new_done = (
+              "        self.last_game_ended_delay.reset()\n"
+              "        if getattr(self, '_advance_cycle', False):\n"
+              "            if not hasattr(self, '_tc_index'):\n"
+              "                self._tc_index = 0\n"
+              "            self._tc_index += 1\n"
+              "            self._advance_cycle = False\n"
+              "            logger.info(f'Chess0 cycle advanced to slot {self._tc_index % 3}')\n"
+              "        self.show_earliest_challenge_time()\n"
+          )
+          if old_done not in text:
+              raise SystemExit("matchmaking.py game_done changed upstream")
+          text = text.replace(old_done, new_done, 1)
+
+          path.write_text(text)
+          compile(text, str(path), "exec")
+          print("matchmaking_cycle_patched blitz=180+2 bullet=60+1 rapid=600+5")
+          PY
+
       - name: Download prebuilt Chess0 AVX2 binary
         env:
           GH_TOKEN: ${{ github.token }}
@@ -105,9 +166,11 @@ jobs:
           cfg["matchmaking"]["allow_matchmaking"] = True
           cfg["matchmaking"]["allow_during_games"] = False
           cfg["matchmaking"]["challenge_variant"] = "standard"
-          cfg["matchmaking"]["challenge_timeout"] = 5
-          cfg["matchmaking"]["challenge_initial_time"] = [180]
-          cfg["matchmaking"]["challenge_increment"] = [2]
+          cfg["matchmaking"]["challenge_timeout"] = 1
+          # Paired clocks are applied by the matchmaking cycle patch:
+          # blitz 180+2, bullet 60+1, rapid 600+5.
+          cfg["matchmaking"]["challenge_initial_time"] = [180, 60, 600]
+          cfg["matchmaking"]["challenge_increment"] = [2, 1, 5]
           cfg["matchmaking"]["challenge_mode"] = "rated"
           out = root / "config.yml"
           out.write_text(yaml.safe_dump(cfg, sort_keys=False))
@@ -116,7 +179,12 @@ jobs:
           assert loaded["engine"]["uci_options"]["Threads"] == cores
           assert loaded["engine"]["uci_options"]["Hash"] == 512
           assert loaded["engine"]["uci_options"]["Move Overhead"] == 300
-          print(f"config_written threads={cores} hash=512 move_overhead_ms=2000")
+          assert loaded["matchmaking"]["challenge_timeout"] == 1
+          assert loaded["challenge"]["time_controls"] == ["bullet", "blitz", "rapid"]
+          print(
+              f"config_written threads={cores} hash=512 move_overhead_ms=2000 "
+              "challenge_timeout_min=1 cycle=blitz,bullet,rapid"
+          )
           PY
 
       - name: Run bot for this cycle
@@ -160,7 +228,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Start next 6h cycle
-        if: always()
+        if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
