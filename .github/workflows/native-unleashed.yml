@@ -38,7 +38,7 @@ jobs:
       - name: Verify AVX-512BW (x86-64-v4) + BMI2 PEXT 0-Warning Compilation
         working-directory: rust/chess0-rs
         run: |
-          RUSTFLAGS="-D warnings -C target-cpu=x86-64-v4" cargo build --release --bin chess0-cli
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-D warnings -C target-cpu=x86-64-v4" cargo build --release --bin chess0-cli --target x86_64-unknown-linux-gnu
           echo "PASS [x86-64-v4 AVX-512BW + BMI2 PEXT]: 0-warning binary built"
 
       - name: Download 10M NNUE Net for Exact Bench & PGO
