@@ -107,6 +107,28 @@ jobs:
               raise SystemExit("matchmaking.py game_done changed upstream")
           text = text.replace(old_done, new_done, 1)
 
+          old_wait = (
+              "        self.min_wait_time = seconds(60)  # Wait before new challenge to avoid api rate limits.\n"
+          )
+          new_wait = (
+              "        self.min_wait_time = seconds(1)  # Retry declined or expired challenges immediately.\n"
+          )
+          if old_wait not in text:
+              raise SystemExit("matchmaking.py min_wait_time changed upstream")
+          text = text.replace(old_wait, new_wait, 1)
+
+          old_startup = (
+              "        self.last_game_ended_delay = Timer(minutes(self.matchmaking_cfg.challenge_timeout))\n"
+          )
+          new_startup = (
+              "        self.last_game_ended_delay = Timer(minutes(self.matchmaking_cfg.challenge_timeout))\n"
+              "        # Seek immediately on startup. game_done() still waits challenge_timeout minutes.\n"
+              "        self.last_game_ended_delay.starting_time -= self.last_game_ended_delay.duration.total_seconds()\n"
+          )
+          if old_startup not in text:
+              raise SystemExit("matchmaking.py last_game_ended_delay changed upstream")
+          text = text.replace(old_startup, new_startup, 1)
+
           path.write_text(text)
           compile(text, str(path), "exec")
           patched = path.read_text()
@@ -118,6 +140,8 @@ jobs:
               "self._advance_cycle = True",
               "if getattr(self, '_advance_cycle', False):",
               "self._tc_index += 1",
+              "self.min_wait_time = seconds(1)  # Retry declined or expired challenges immediately.",
+              "self.last_game_ended_delay.starting_time -= self.last_game_ended_delay.duration.total_seconds()",
           ]
           missing = [item for item in required if item not in patched]
           if missing:
@@ -128,7 +152,9 @@ jobs:
               raise SystemExit("patched matchmaking.py still chooses increment at random")
           if patched.count("self._advance_cycle = True") != 1:
               raise SystemExit("cycle advance flag must be set in exactly one place")
-          print("matchmaking_cycle_patched blitz=180+2 bullet=60+1 rapid=600+5")
+          if "self.min_wait_time = seconds(60)" in patched:
+              raise SystemExit("patched matchmaking.py still waits 60s between challenges")
+          print("matchmaking_cycle_patched blitz=180+2 bullet=60+1 rapid=600+5 decline_retry_s=1 postgame_wait_min=1")
           PY
 
       - name: Download prebuilt Chess0 AVX2 binary
