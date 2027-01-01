@@ -355,11 +355,12 @@ fn worker_loop(
         }
         let job = {
             let guard = rx.lock().unwrap();
-            guard.recv()
+            guard.recv_timeout(Duration::from_millis(25))
         };
         let job = match job {
             Ok(j) => j,
-            Err(_) => break,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
         };
         match job {
             RawJob::Binpack(chunk) => {
@@ -402,6 +403,9 @@ fn worker_loop(
                 }
             }
         }
+    }
+    if stop.load(Ordering::Relaxed) {
+        return;
     }
     if !batch.is_empty() {
         let _ = tx.send(batch);

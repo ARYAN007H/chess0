@@ -718,9 +718,40 @@ export default function App() {
                         ? game.compElo
                         : undefined
                     }
-                    onNewGame={() => game.requestRematch()}
+                    primaryLabel={
+                      game.mode === 'puzzle'
+                        ? 'Next Puzzle'
+                        : game.mode === 'academy'
+                          ? 'Keep Studying'
+                          : 'New Match'
+                    }
+                    secondaryLabel={
+                      game.mode === 'puzzle'
+                        ? 'Retry'
+                        : game.mode === 'academy'
+                          ? 'View Board'
+                          : 'Game Review'
+                    }
+                    onNewGame={() => {
+                      if (game.mode === 'puzzle') {
+                        game.nextPuzzle();
+                        return;
+                      }
+                      if (game.mode === 'academy') {
+                        setResultDismissed(true);
+                        return;
+                      }
+                      game.requestRematch();
+                    }}
                     onDismiss={() => {
                       setResultDismissed(true);
+                      if (game.mode === 'puzzle') {
+                        game.retryPuzzle();
+                        return;
+                      }
+                      if (game.mode === 'academy') {
+                        return;
+                      }
                       setActiveTab('analysis');
                     }}
                   />

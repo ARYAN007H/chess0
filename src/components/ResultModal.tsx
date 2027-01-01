@@ -5,6 +5,8 @@ interface ResultModalProps {
   customBanner?: { title: string; detail: string } | null;
   eloDelta?: number | null;
   compElo?: number;
+  primaryLabel?: string;
+  secondaryLabel?: string;
   onNewGame: () => void;
   onDismiss: () => void;
 }
@@ -46,6 +48,8 @@ export function ResultModal({
   customBanner,
   eloDelta,
   compElo,
+  primaryLabel = 'New Match',
+  secondaryLabel = 'Game Review',
   onNewGame,
   onDismiss,
 }: ResultModalProps) {
@@ -72,10 +76,10 @@ export function ResultModal({
 
         <div className="mt-5 flex justify-center gap-2">
           <button type="button" className="btn-primary px-4 py-2 text-xs" onClick={onNewGame}>
-            New Match
+            {primaryLabel}
           </button>
           <button type="button" className="btn-quiet px-4 py-2 text-xs" onClick={onDismiss}>
-            Game Review
+            {secondaryLabel}
           </button>
         </div>
       </div>

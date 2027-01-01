@@ -87,7 +87,7 @@ def main() -> None:
         f"--features halfk32 --h1 256 --buckets 8 --factorizer "
         f"--batch 16384 --lr 1.5e-3 --lr-min 2e-5 "
         f"--schedule wsd --warmup-steps 2000 --decay-frac 0.20 "
-        f"--loss-power 2.6 --wdl-lambda 0.75 --weight-decay 0.01 --ema-decay 0.999 "
+        f"--loss-power 2.6 --wdl-lambda 0.75 --weight-decay 0.001 --ema-decay 0.999 "
         f"--total-positions 9000000000 --superbatch-size 100000000 "
         f"--max-hours 10.5 --reservoir 1048576 --feeder-threads 4 "
         f"{resume_arg} "

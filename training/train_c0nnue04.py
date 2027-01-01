@@ -856,9 +856,20 @@ class FeederBatchPrefetcher:
                     t_ob = t_ob.pin_memory()
                     t_cp = t_cp.pin_memory()
                     t_wdl = t_wdl.pin_memory()
-                self.q.put((t_fu, t_ft, t_ob, t_cp, t_wdl))
+                item = (t_fu, t_ft, t_ob, t_cp, t_wdl)
+                while not self.stop.is_set():
+                    try:
+                        self.q.put(item, timeout=0.05)
+                        break
+                    except queue.Full:
+                        continue
         finally:
-            self.q.put(None)
+            while not self.stop.is_set():
+                try:
+                    self.q.put(None, timeout=0.05)
+                    break
+                except queue.Full:
+                    continue
 
     def __iter__(self):
         while True:
@@ -870,7 +881,17 @@ class FeederBatchPrefetcher:
     def close(self):
         self.stop.set()
         self.feeder.stop(self.ptr)
-        self.thread.join()
+        while self.thread.is_alive():
+            try:
+                self.q.get_nowait()
+            except queue.Empty:
+                pass
+            self.thread.join(timeout=0.05)
+        while True:
+            try:
+                self.q.get_nowait()
+            except queue.Empty:
+                break
 
 
 def download_shard(url: str, dest: str) -> None:

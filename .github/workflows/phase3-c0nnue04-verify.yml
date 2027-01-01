@@ -93,6 +93,14 @@ jobs:
             --out /tmp/c0nnue04-halfk32-416.bin --checkpoint "" --parity-check > /tmp/py-hk32-416.txt
           cat /tmp/py-hk32-416.txt
 
+          timeout 30 python3 training/train_c0nnue04.py \
+            --binpack /tmp/p3-smoke.bin \
+            --feeder-lib /tmp/p3-bins/libchess0_feeder.so \
+            --features halfk32 --h1 256 --buckets 8 --factorizer \
+            --batch 64 --lr 2e-3 --total-positions 256 --superbatch-size 256 \
+            --reservoir 64 --feeder-threads 2 --checkpoint "" --out /tmp/early-exit-test.bin
+          echo "PASS [FeederBatchPrefetcher early-exit]: shut down cleanly without deadlock"
+
           python3 training/train_c0nnue04.py \
             --data /tmp/p3-smoke.bin --features halfk32 --h1 256 --buckets 8 --factorizer \
             --epochs 2 --batch 256 --lr 3e-3 --loss-power 2.6 --ema-decay 0.99 \
