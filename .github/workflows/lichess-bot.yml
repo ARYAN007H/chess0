@@ -39,6 +39,9 @@ jobs:
           set -euo pipefail
           git clone --depth 1 https://github.com/lichess-bot-devs/lichess-bot.git "$HOME/chess0-lichess"
           cd "$HOME/chess0-lichess"
+          # Pin the revision whose matchmaking.py was verified against the cycle patch.
+          git fetch --depth 1 origin ab61b517da569bcc2d6215d7f6c4368a12c899f5
+          git checkout --detach FETCH_HEAD
           python3 -m venv venv
           ./venv/bin/pip install --upgrade pip
           ./venv/bin/pip install -r requirements.txt
@@ -75,8 +78,12 @@ jobs:
               "        self.discard_challenge(event[\"game\"][\"id\"], active_games)\n"
           )
           new_accept = (
+              "        # gameStart calls accepted_challenge for incoming games too.\n"
+              "        # Advance the cycle only when this start is our own matchmaking challenge.\n"
+              "        our_challenge = self.challenge_id == event[\"game\"][\"id\"]\n"
               "        self.discard_challenge(event[\"game\"][\"id\"], active_games)\n"
-              "        self._advance_cycle = True\n"
+              "        if our_challenge:\n"
+              "            self._advance_cycle = True\n"
           )
           if text.count(old_accept) != 1:
               raise SystemExit("matchmaking.py accepted_challenge changed upstream")
@@ -102,6 +109,25 @@ jobs:
 
           path.write_text(text)
           compile(text, str(path), "exec")
+          patched = path.read_text()
+          required = [
+              "cycle = [(180, 2, 'blitz'), (60, 1, 'bullet'), (600, 5, 'rapid')]",
+              "base_time, increment, speed = cycle[self._tc_index % len(cycle)]",
+              "our_challenge = self.challenge_id == event[\"game\"][\"id\"]",
+              "if our_challenge:",
+              "self._advance_cycle = True",
+              "if getattr(self, '_advance_cycle', False):",
+              "self._tc_index += 1",
+          ]
+          missing = [item for item in required if item not in patched]
+          if missing:
+              raise SystemExit(f"patched matchmaking.py missing: {missing}")
+          if "random.choice(match_config.challenge_initial_time)" in patched:
+              raise SystemExit("patched matchmaking.py still chooses initial time at random")
+          if "random.choice(match_config.challenge_increment)" in patched:
+              raise SystemExit("patched matchmaking.py still chooses increment at random")
+          if patched.count("self._advance_cycle = True") != 1:
+              raise SystemExit("cycle advance flag must be set in exactly one place")
           print("matchmaking_cycle_patched blitz=180+2 bullet=60+1 rapid=600+5")
           PY
 
