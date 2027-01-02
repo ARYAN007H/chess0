@@ -204,7 +204,7 @@ jobs:
           om["lichess_opening_explorer"]["enabled"] = True
           om["lichess_opening_explorer"]["min_time"] = 15
           om["lichess_opening_explorer"]["source"] = "masters"
-          om["lichess_opening_explorer"]["sort"] = "games"
+          om["lichess_opening_explorer"]["sort"] = "games_played"
           om["lichess_opening_explorer"]["min_games"] = 500
           om["lichess_cloud_analysis"]["enabled"] = False
           om["online_egtb"]["enabled"] = True
@@ -245,6 +245,10 @@ jobs:
           out = root / "config.yml"
           out.write_text(yaml.safe_dump(cfg, sort_keys=False))
           os.chmod(out, 0o600)
+          import sys
+          sys.path.insert(0, str(root))
+          from lib.config import load_config
+          load_config(str(out))
           print(
               f"unleashed_bot_config_ok threads={cores} hash=1024 overhead=1000+150 "
               "books=chessdb+masters egtb=7man ponder=true"
@@ -265,17 +269,24 @@ jobs:
           PY
           )
           echo "Running Unleashed lichess-bot for ${SECONDS_TOTAL}s on $(nproc) cores"
+          START_TS=$(date +%s)
           set +e
           timeout --signal=INT --kill-after=120s "${SECONDS_TOTAL}s" \
             ./venv/bin/python -u lichess-bot.py -v --logfile bot.log
           status=$?
           set -e
+          ELAPSED=$(( $(date +%s) - START_TS ))
           if [[ "$status" -ne 0 && "$status" -ne 124 && "$status" -ne 130 && "$status" -ne 137 && "$status" -ne 143 ]]; then
-            echo "lichess-bot exited with status $status"
+            echo "lichess-bot exited with status $status after ${ELAPSED}s"
             sed -E 's/lip_[A-Za-z0-9]+/lip_***REDACTED***/g' bot.log | tail -n 80
             exit "$status"
           fi
-          echo "Cycle finished with status $status"
+          if [[ "$ELAPSED" -lt 300 ]]; then
+            echo "ERROR: lichess-bot exited prematurely after ${ELAPSED}s (status=$status); aborting next-cycle handoff to prevent crash loop!"
+            sed -E 's/lip_[A-Za-z0-9]+/lip_***REDACTED***/g' bot.log | tail -n 80
+            exit 1
+          fi
+          echo "Cycle finished cleanly after ${ELAPSED}s with status $status"
           sed -E 's/lip_[A-Za-z0-9]+/lip_***REDACTED***/g' bot.log | tail -n 40
 
       - name: Upload Redacted Bot Log
