@@ -229,6 +229,35 @@ static SMP_CTRL: SmpControl = SmpControl {
 };
 
 #[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
+struct SharedRoot {
+    board: Board,
+    hashes: [u64; WORKER_HIST],
+    hash_len: usize,
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
+static SHARED_ROOT: SyncCell<SharedRoot> = SyncCell::new(SharedRoot {
+    board: Board {
+        pieces: [0; 6],
+        colors: [0; 2],
+        mailbox: [0; 64],
+        hash: 0,
+        pawn_hash: 0,
+        non_pawn_hash: [0; 2],
+        minor_hash: 0,
+        major_hash: 0,
+        stm: 0,
+        castling: 0,
+        ep_sq: 0,
+        _pad: 0,
+        halfmove: 0,
+        _pad2: 0,
+    },
+    hashes: [0; WORKER_HIST],
+    hash_len: 0,
+});
+
+#[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
 #[inline(always)]
 pub(crate) fn smp_publish_nodes(tid: usize, nodes: u64) {
     if tid < MAX_WASM_THREADS {
