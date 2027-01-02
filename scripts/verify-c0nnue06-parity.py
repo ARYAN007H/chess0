@@ -11,8 +11,105 @@ import tempfile
 
 import numpy as np
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "training"))
-from train_c0nnue04 import INP_FEATURES, PARITY_FENS, codes_batch_to_features, fen_to_codes  # noqa: E402
+FEATURE_INP = {
+    "ps": 768,
+    "halfk8": 6144,
+    "halfk16": 12288,
+    "halfk32": 24576,
+}
+INP_FEATURES = {v: k for k, v in FEATURE_INP.items()}
+PIECE_CHAR_MAP = {
+    "P": 0, "N": 1, "B": 2, "R": 3, "Q": 4, "K": 5,
+    "p": 6, "n": 7, "b": 8, "r": 9, "q": 10, "k": 11,
+}
+PARITY_FENS = [
+    "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+    "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+    "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+    "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+]
+
+
+def fen_to_codes(fen: str):
+    parts = fen.split()
+    if len(parts) < 2:
+        return None, 0
+    codes = np.full(64, 15, dtype=np.uint8)
+    rank, file = 7, 0
+    for ch in parts[0]:
+        if ch == "/":
+            rank -= 1
+            file = 0
+        elif "1" <= ch <= "8":
+            file += ord(ch) - ord("0")
+        else:
+            code = PIECE_CHAR_MAP.get(ch)
+            if code is None or rank < 0 or file > 7:
+                return None, 0
+            codes[rank * 8 + file] = code
+            file += 1
+    stm = 1 if parts[1] == "b" else 0
+    return codes, stm
+
+
+def halfk_bucket_mirror(king_sq: np.ndarray, persp_white: bool, king_buckets: int):
+    if king_buckets <= 1:
+        zeros = np.zeros_like(king_sq)
+        return zeros, np.zeros(king_sq.shape[0], dtype=bool)
+    king = king_sq if persp_white else (king_sq ^ 56)
+    mirror = (king & 7) >= 4
+    king_m = np.where(mirror, king ^ 7, king)
+    file = king_m & 7
+    rank = king_m >> 3
+    if king_buckets == 32:
+        bucket = rank * 4 + file
+    elif king_buckets == 16:
+        bucket = (rank >> 1) * 4 + file
+    else:
+        bucket = np.where(rank >= 4, 4, 0) + file
+    return bucket.astype(np.int32), mirror
+
+
+def codes_batch_to_features(codes: np.ndarray, stm: np.ndarray, features: str, buckets: int):
+    n = codes.shape[0]
+    inp = FEATURE_INP[features]
+    king_buckets = inp // 768
+    sq = np.arange(64, dtype=np.int32)[None, :]
+    valid = codes < 12
+    is_white = codes < 6
+    pc = (codes % 6).astype(np.int32)
+
+    if features == "ps":
+        f_white = np.where(is_white, pc, pc + 6) * 64 + sq
+        f_black = np.where(~is_white, pc, pc + 6) * 64 + (sq ^ 56)
+    else:
+        wk = np.argmax(codes == 5, axis=1).astype(np.int32)
+        bk = np.argmax(codes == 11, axis=1).astype(np.int32)
+
+        w_bkt, w_mir = halfk_bucket_mirror(wk, True, king_buckets)
+        sq_w = np.where(w_mir[:, None], sq ^ 7, sq)
+        f_white = w_bkt[:, None] * 768 + np.where(is_white, pc, pc + 6) * 64 + sq_w
+
+        b_bkt, b_mir = halfk_bucket_mirror(bk, False, king_buckets)
+        sq_b = sq ^ 56
+        sq_b = np.where(b_mir[:, None], sq_b ^ 7, sq_b)
+        f_black = b_bkt[:, None] * 768 + np.where(~is_white, pc, pc + 6) * 64 + sq_b
+
+    stm_b = (stm == 1)[:, None]
+    f_us_all = np.where(stm_b, f_black, f_white)
+    f_th_all = np.where(stm_b, f_white, f_black)
+
+    order = np.argsort(~valid, axis=1, kind="stable")[:, :32]
+    rows = np.arange(n)[:, None]
+    v32 = valid[rows, order]
+    feat_us = np.where(v32, f_us_all[rows, order], inp).astype(np.uint16)
+    feat_them = np.where(v32, f_th_all[rows, order], inp).astype(np.uint16)
+
+    pcs = valid.sum(axis=1).astype(np.int32)
+    out_bucket = np.clip((np.maximum(pcs - 2, 0)) // 4, 0, buckets - 1).astype(np.uint8)
+    return feat_us, feat_them, out_bucket
+
 
 MAGIC_V6 = b"C0NNUE06"
 FLAG_V6_PSQT = 1
