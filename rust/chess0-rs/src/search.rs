@@ -364,6 +364,8 @@ impl EngineState {
     #[inline(always)]
     fn check_limits(&mut self) -> bool {
         if (self.nodes & 1023) == 0 {
+            #[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
+            crate::smp_publish_nodes(self.thread_id as usize, self.nodes);
             if let Some(cb) = self.external_stop {
                 if cb() {
                     self.stopped = true;

@@ -31,6 +31,7 @@ let historyUcis: string[] = [];
 let workerThreadId = 0;
 let stopFlag: Int32Array | null = null;
 let sharedMemory: WebAssembly.Memory | null = null;
+let precompiledModule: WebAssembly.Module | null = null;
 let nnueTier: 'none' | 'v1' | '10m' = 'none';
 
 export interface WorkerRequest {
@@ -48,6 +49,8 @@ export interface WorkerRequest {
   threadId?: number;
   buffer?: SharedArrayBuffer;
   sharedMemory?: WebAssembly.Memory | null;
+  wasmModule?: WebAssembly.Module | null;
+  helperThreads?: number;
 }
 
 function isStaleGen(gen?: number): boolean {
@@ -99,10 +102,27 @@ async function prefetch10mInBackground(): Promise<void> {
   }
 }
 
+function postNnueStatus(payload: {
+  active: boolean;
+  backend: EngineBackend;
+  sharedSmp: boolean;
+  futexSmp: boolean;
+  smpCtrlPtr: number;
+  tier: string;
+  wasmModule?: WebAssembly.Module;
+}): void {
+  try {
+    ctx.postMessage({ type: 'nnue', ...payload });
+  } catch {
+    const { wasmModule: _omit, ...withoutModule } = payload;
+    ctx.postMessage({ type: 'nnue', ...withoutModule });
+  }
+}
+
 async function initRuntime(): Promise<void> {
   await initConfigPromise;
   try {
-    rust = await RustWasmEngine.load(BASE_URL, stopFlag, sharedMemory, workerThreadId);
+    rust = await RustWasmEngine.load(BASE_URL, stopFlag, sharedMemory, workerThreadId, precompiledModule);
     rust?.setThreadId(workerThreadId);
     rust?.setStopFlag(stopFlag);
   } catch (err) {
@@ -115,7 +135,21 @@ async function initRuntime(): Promise<void> {
   // helpers 1..N-1 skip loading NNUE altogether once Worker 0 signals ready!
   if (rust?.isSharedSmp && workerThreadId > 0) {
     nnueActive = rust.isNnueLoaded();
-    ctx.postMessage({ type: 'nnue', active: nnueActive, backend, sharedSmp: true, tier: nnueActive ? 'shared' : 'none' });
+    const futexSmp = rust.hasFutexSmp;
+    postNnueStatus({
+      active: nnueActive,
+      backend,
+      sharedSmp: true,
+      futexSmp,
+      smpCtrlPtr: rust.smpCtrlPtr,
+      tier: nnueActive ? 'shared' : 'none',
+    });
+    if (futexSmp) {
+      // Park inside pure-Rust memory.atomic.wait32 futex loop (zero postMessage per move!)
+      setTimeout(() => {
+        rust?.runHelperLoop();
+      }, 0);
+    }
     return;
   }
 
@@ -136,12 +170,14 @@ async function initRuntime(): Promise<void> {
     console.warn('[chess0 worker] NNUE unavailable, using hand eval:', err instanceof Error ? err.message : err);
   }
 
-  ctx.postMessage({
-    type: 'nnue',
+  postNnueStatus({
     active: nnueActive,
     backend,
     sharedSmp: Boolean(rust?.isSharedSmp),
+    futexSmp: Boolean(rust?.hasFutexSmp),
+    smpCtrlPtr: rust?.smpCtrlPtr ?? 0,
     tier: nnueTier,
+    wasmModule: rust?.isSharedSmp ? rust.compiledModule : undefined,
   });
 }
 
@@ -199,6 +235,9 @@ async function handleMessage(msg: WorkerRequest): Promise<void> {
         }
         if (msg.sharedMemory instanceof WebAssembly.Memory) {
           sharedMemory = msg.sharedMemory;
+        }
+        if (msg.wasmModule instanceof WebAssembly.Module) {
+          precompiledModule = msg.wasmModule;
         }
         if (!initConfigured) {
           initConfigured = true;
@@ -291,7 +330,7 @@ async function handleMessage(msg: WorkerRequest): Promise<void> {
         if (msg.variant === 'v3' && rust) {
           try {
             rust.sync(baseFen, historyUcis);
-            result = rust.search(engine.pos, limits, onInfo, msg.gen ?? 0);
+            result = rust.search(engine.pos, limits, onInfo, msg.gen ?? 0, msg.helperThreads ?? 0);
           } catch (err) {
             console.warn('[chess0 worker] Rust WASM search failed, falling back to TS:', err instanceof Error ? err.message : err);
             result = engine.search(limits, onInfo);
