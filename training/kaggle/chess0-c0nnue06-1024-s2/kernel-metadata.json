@@ -1,0 +1,19 @@
+{
+  "id": "imhumon/chess0-c0nnue06-1024-s2",
+  "title": "chess0-c0nnue06-1024-s2",
+  "code_file": "train_c0nnue06_1024_s2.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "machine_shape": "NvidiaTeslaT4",
+  "enable_tpu": false,
+  "enable_internet": true,
+  "keywords": [],
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": [
+    "imhumon/chess0-c0nnue06-1024"
+  ],
+  "model_sources": []
+}
