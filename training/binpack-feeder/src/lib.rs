@@ -134,14 +134,10 @@ fn feature_index_pre(
     (bucket_base + (if own { pc } else { pc + 6 }) * 64 + oriented) as u16
 }
 
-fn encode_sf_entry(entry: &TrainingDataEntry, cfg: EncCfg) -> Option<Sample> {
+fn encode_sf_entry(entry: &TrainingDataEntry, cfg: EncCfg, rng: &mut SplitMix64) -> Option<Sample> {
     let score = entry.score;
     let s32 = entry.score as i32;
     if s32.abs() > 2500 || entry.ply < 16 {
-        return None;
-    }
-    let stm = entry.pos.side_to_move();
-    if entry.pos.is_checked(stm) {
         return None;
     }
     let mt = entry.mv.mtype();
@@ -153,6 +149,13 @@ fn encode_sf_entry(entry: &TrainingDataEntry, cfg: EncCfg) -> Option<Sample> {
     }
     let pcs = entry.pos.occupied().count() as usize;
     if pcs < 4 {
+        return None;
+    }
+    if s32.abs() >= 1000 && !rng.keep_35pct() {
+        return None;
+    }
+    let stm = entry.pos.side_to_move();
+    if entry.pos.is_checked(stm) {
         return None;
     }
 
@@ -260,10 +263,34 @@ fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> std::io::Result<bool
     }
 }
 
-fn read_binp_chunk<R: Read>(r: &mut R, buf: &mut Vec<u8>) -> std::io::Result<bool> {
+enum InputReader {
+    Ndd1(BufReader<File>),
+    RawBinpack(BufReader<File>),
+    ZstBinpack(Decoder<'static, BufReader<File>>),
+}
+
+fn open_input(path: &str) -> std::io::Result<InputReader> {
+    let mut file = File::open(path)?;
+    let mut mag = [0u8; 4];
+    file.read_exact(&mut mag)?;
+    file.seek(SeekFrom::Start(0))?;
+    let is_ndd1 = &mag == b"NDD1";
+    let is_zst = path.ends_with(".zst") || mag == ZSTD_MAGIC;
+    let buf = BufReader::with_capacity(2 << 20, file);
+    if is_ndd1 {
+        Ok(InputReader::Ndd1(buf))
+    } else if is_zst {
+        let dec = Decoder::new(buf).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
+        Ok(InputReader::ZstBinpack(dec))
+    } else {
+        Ok(InputReader::RawBinpack(buf))
+    }
+}
+
+fn read_binp_header<R: Read>(r: &mut R) -> std::io::Result<Option<usize>> {
     let mut hdr = [0u8; 8];
     if !read_exact_or_eof(r, &mut hdr)? {
-        return Ok(false);
+        return Ok(None);
     }
     if &hdr[0..4] != b"BINP" {
         return Err(std::io::Error::new(
@@ -271,28 +298,7 @@ fn read_binp_chunk<R: Read>(r: &mut R, buf: &mut Vec<u8>) -> std::io::Result<boo
             "binpack chunk missing BINP magic",
         ));
     }
-    let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-    buf.resize(len, 0);
-    r.read_exact(buf)?;
-    Ok(true)
-}
-
-fn open_reader(path: &str) -> std::io::Result<(Box<dyn Read + Send>, bool)> {
-    let mut file = File::open(path)?;
-    let mut mag = [0u8; 4];
-    file.read_exact(&mut mag)?;
-    file.seek(SeekFrom::Start(0))?;
-    let is_ndd1 = &mag == b"NDD1";
-    let is_zst = path.ends_with(".zst") || mag == ZSTD_MAGIC;
-    let buf = BufReader::with_capacity(1 << 20, file);
-    if is_ndd1 {
-        Ok((Box::new(buf), true))
-    } else if is_zst {
-        let dec = Decoder::new(buf).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
-        Ok((Box::new(dec), false))
-    } else {
-        Ok((Box::new(buf), false))
-    }
+    Ok(Some(u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize))
 }
 
 fn reader_loop(
@@ -307,46 +313,71 @@ fn reader_loop(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let (mut reader, is_ndd1) = open_reader(&path)?;
-        if is_ndd1 {
-            let mut hdr = [0u8; 8];
-            if !read_exact_or_eof(&mut reader, &mut hdr)? {
-                continue;
-            }
-            if &hdr[0..4] != b"NDD1" {
-                return Err(std::io::Error::new(ErrorKind::InvalidData, "bad NDD1 header"));
-            }
-            let count = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-            let mut left = count;
-            while left > 0 && !stop.load(Ordering::Relaxed) {
-                let take = left.min(NDD1_BLOCK);
-                let mut block = vec![0u8; take * NDD1_RECORD];
-                reader.read_exact(&mut block)?;
-                let idx = chunk_idx;
-                chunk_idx += 1;
-                if (idx % shard_world) != shard_rank {
+        match open_input(&path)? {
+            InputReader::Ndd1(mut reader) => {
+                let mut hdr = [0u8; 8];
+                if !read_exact_or_eof(&mut reader, &mut hdr)? {
+                    continue;
+                }
+                if &hdr[0..4] != b"NDD1" {
+                    return Err(std::io::Error::new(ErrorKind::InvalidData, "bad NDD1 header"));
+                }
+                let count = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+                let mut left = count;
+                while left > 0 && !stop.load(Ordering::Relaxed) {
+                    let take = left.min(NDD1_BLOCK);
+                    let bytes = take * NDD1_RECORD;
+                    let idx = chunk_idx;
+                    chunk_idx += 1;
+                    if (idx % shard_world) != shard_rank {
+                        reader.seek_relative(bytes as i64)?;
+                        left -= take;
+                        continue;
+                    }
+                    let mut block = vec![0u8; bytes];
+                    reader.read_exact(&mut block)?;
+                    if tx.send(RawJob::Ndd1(block)).is_err() {
+                        return Ok(());
+                    }
                     left -= take;
-                    continue;
                 }
-                if tx.send(RawJob::Ndd1(block)).is_err() {
-                    return Ok(());
-                }
-                left -= take;
             }
-        } else {
-            let mut chunk = Vec::with_capacity(1 << 20);
-            while !stop.load(Ordering::Relaxed) {
-                if !read_binp_chunk(&mut reader, &mut chunk)? {
-                    break;
+            InputReader::RawBinpack(mut reader) => {
+                while !stop.load(Ordering::Relaxed) {
+                    let Some(len) = read_binp_header(&mut reader)? else {
+                        break;
+                    };
+                    let idx = chunk_idx;
+                    chunk_idx += 1;
+                    if (idx % shard_world) != shard_rank {
+                        reader.seek_relative(len as i64)?;
+                        continue;
+                    }
+                    let mut chunk = vec![0u8; len];
+                    reader.read_exact(&mut chunk)?;
+                    if tx.send(RawJob::Binpack(chunk)).is_err() {
+                        return Ok(());
+                    }
                 }
-                let idx = chunk_idx;
-                chunk_idx += 1;
-                if (idx % shard_world) != shard_rank {
-                    continue;
-                }
-                let owned = std::mem::replace(&mut chunk, Vec::with_capacity(1 << 20));
-                if tx.send(RawJob::Binpack(owned)).is_err() {
-                    return Ok(());
+            }
+            InputReader::ZstBinpack(mut reader) => {
+                let mut scratch = Vec::with_capacity(1 << 20);
+                while !stop.load(Ordering::Relaxed) {
+                    let Some(len) = read_binp_header(&mut reader)? else {
+                        break;
+                    };
+                    let idx = chunk_idx;
+                    chunk_idx += 1;
+                    if (idx % shard_world) != shard_rank {
+                        scratch.resize(len, 0);
+                        reader.read_exact(&mut scratch)?;
+                        continue;
+                    }
+                    let mut chunk = vec![0u8; len];
+                    reader.read_exact(&mut chunk)?;
+                    if tx.send(RawJob::Binpack(chunk)).is_err() {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -384,10 +415,7 @@ fn worker_loop(
                 raw.fetch_add(entries.len() as u64, Ordering::Relaxed);
                 let mut local_kept: u64 = 0;
                 for entry in &entries {
-                    if let Some(sample) = encode_sf_entry(entry, cfg) {
-                        if sample.cp.abs() >= 1000 && !rng.keep_35pct() {
-                            continue;
-                        }
+                    if let Some(sample) = encode_sf_entry(entry, cfg, &mut rng) {
                         local_kept += 1;
                         batch.push(sample);
                         if batch.len() == BATCH {
