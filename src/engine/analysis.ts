@@ -187,9 +187,11 @@ export function analyzeMoveExecution(
   const whiteCpAfter = postWhiteCpOverride !== undefined ? postWhiteCpOverride : staticWhiteAfter;
   const afterMoverCp =
     postWhiteMateOverride !== undefined
-      ? postWhiteMateOverride * sign > 0
+      ? postWhiteMateOverride === 0
         ? 1200
-        : -1200
+        : postWhiteMateOverride * sign > 0
+          ? 1200
+          : -1200
       : whiteCpAfter * sign;
 
   const isEngineBest = uci === bestMoveUci;

@@ -14,7 +14,7 @@ import sys
 
 REPO_URL = "https://" + "github" + ".com/ARYAN007H/chess0.git"
 RUSTUP_URL = "https://" + "sh.rustup" + ".rs"
-BRANCH = "feat/native-unleashed"
+BRANCH = "main"
 REPO_DIR = "/kaggle/tmp/chess0"
 WORK_DIR = "/kaggle/working"
 SCRATCH_DIR = "/kaggle/tmp/hf_shards"

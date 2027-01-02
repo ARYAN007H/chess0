@@ -17,11 +17,9 @@ const crate = join(root, 'wasm', 'nnue-simd');
 const wasmPath = join(crate, 'target', 'wasm32-unknown-unknown', 'release', 'nnue_simd.wasm');
 const outPath = join(root, 'src', 'engine', 'nnueSimdWasmB64.ts');
 
-if (!existsSync(wasmPath)) {
-  console.log('building wasm/nnue-simd (release, wasm32-unknown-unknown)...');
-  const env = { ...process.env, PATH: `${process.env.HOME}/.cargo/bin:${process.env.PATH}` };
-  execSync('cargo build --release', { cwd: crate, stdio: 'inherit', env });
-}
+console.log('building wasm/nnue-simd (release, wasm32-unknown-unknown)...');
+const env = { ...process.env, PATH: `${process.env.HOME}/.cargo/bin:${process.env.PATH}` };
+execSync('cargo build --release', { cwd: crate, stdio: 'inherit', env });
 const bytes = readFileSync(wasmPath);
 const b64 = bytes.toString('base64');
 writeFileSync(

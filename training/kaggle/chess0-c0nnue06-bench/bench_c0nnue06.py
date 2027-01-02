@@ -16,7 +16,7 @@ import time
 REPO_URL = "https://" + "github" + ".com/ARYAN007H/chess0.git"
 RUSTUP_URL = "https://" + "sh.rustup" + ".rs"
 FISHPACK_URL = "https://" + "huggingface" + ".co/datasets/official-stockfish/master-binpacks/resolve/main/fishpack32.binpack"
-BRANCH = "feat/native-unleashed"
+BRANCH = "main"
 REPO_DIR = "/kaggle/tmp/chess0"
 BENCH_BINPACK = "/kaggle/tmp/fishpack32_head.binpack"
 

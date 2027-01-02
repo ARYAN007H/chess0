@@ -384,7 +384,7 @@ if (s <= 0 || s >= 1) {
   const diff = 400 * Math.log10(s / (1 - s));
   const sigmaScore = Math.sqrt((s * (1 - s)) / games);
   const sigmaElo = (400 * sigmaScore) / (Math.LN10 * s * (1 - s));
-  eloLine = `${SIDE_B} = +${diff.toFixed(0)} Elo vs ${SIDE_A}  ±${(1.96 * sigmaElo).toFixed(0)} (95% CI)`;
+  eloLine = `${SIDE_B} = ${diff >= 0 ? '+' : ''}${diff.toFixed(0)} Elo vs ${SIDE_A}  ±${(1.96 * sigmaElo).toFixed(0)} (95% CI)`;
 }
 
 const mins = ((Date.now() - t0) / 60000).toFixed(1);

@@ -56,11 +56,11 @@ jobs:
             --out "data/artifacts/nnue-shard-${{ matrix.shard }}.bin"
 
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: nnue-shard-${{ github.run_id }}-${{ matrix.shard }}
           path: data/artifacts/nnue-shard-${{ matrix.shard }}.bin
           retention-days: 30
-          if: always()
 
   merge:
     needs: corpus

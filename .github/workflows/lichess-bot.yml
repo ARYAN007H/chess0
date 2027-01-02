@@ -8,7 +8,7 @@ on:
         default: '5.75'
       engine_ref:
         description: 'Git branch/ref to build Native Unleashed engine from (isolated from web main)'
-        default: 'feat/native-unleashed'
+        default: 'main'
       release_tag:
         description: 'NNUE release tag to embed'
         default: 'nnue-v4-10m-rc1'
@@ -34,7 +34,7 @@ jobs:
       - name: Checkout Native Unleashed Engine (Isolated from Web Main)
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.engine_ref || 'feat/native-unleashed' }}
+          ref: ${{ (inputs.engine_ref && inputs.engine_ref != 'feat/native-unleashed') && inputs.engine_ref || 'main' }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -226,9 +226,9 @@ jobs:
           cfg["engine"]["uci_options"] = {
               "Hash": 1024,
               "Threads": cores,
-              "Move Overhead": 150,
+              "Move Overhead": 100,
           }
-          cfg["move_overhead"] = 1000
+          cfg["move_overhead"] = 400
           cfg["challenge"]["concurrency"] = 1
           cfg["challenge"]["variants"] = ["standard"]
           cfg["challenge"]["time_controls"] = ["bullet", "blitz", "rapid"]
@@ -307,11 +307,13 @@ jobs:
         if: ${{ !cancelled() && steps.run_bot.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'nnue-v4-10m-rc1' }}
+          ASSET_NAME: ${{ inputs.asset_name || 'nnue-v4-halfk32-416-10m.bin' }}
         run: |
           set -euo pipefail
           gh workflow run lichess-bot.yml --ref main \
             -f hours=5.75 \
-            -f engine_ref="${{ inputs.engine_ref || 'feat/native-unleashed' }}" \
-            -f release_tag="${{ inputs.release_tag || 'nnue-v4-10m-rc1' }}" \
-            -f asset_name="${{ inputs.asset_name || 'nnue-v4-halfk32-416-10m.bin' }}"
+            -f engine_ref="main" \
+            -f release_tag="$RELEASE_TAG" \
+            -f asset_name="$ASSET_NAME"
           echo "Queued next Unleashed Lichess bot cycle on main"

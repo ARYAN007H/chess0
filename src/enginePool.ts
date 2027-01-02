@@ -39,7 +39,8 @@ export class EnginePoolClient {
   private sharedMemory: WebAssembly.Memory | null = null;
   private sharedSmpActive = false;
   private generation = 1;
-  private searching = false;
+  private activeSearches = 0;
+  private terminated = false;
   private pending10mUpgrade = false;
   private smpInitPromise: Promise<boolean>;
   private futexSmpActive = false;
@@ -84,6 +85,7 @@ export class EnginePoolClient {
     // Once Worker 0 finishes WASM + NNUE init, launch helpers against the exact same sharedMemory
     // (if SMP succeeded) or isolated memory (if falling back).
     this.smpInitPromise = leader.smpInitInfo.then((info) => {
+      if (this.terminated) return false;
       this.sharedSmpActive = info.sharedSmp;
       this.futexSmpActive = info.futexSmp && info.smpCtrlPtr > 0 && this.sharedMemory !== null;
       if (this.futexSmpActive && this.sharedMemory) {
@@ -104,12 +106,20 @@ export class EnginePoolClient {
   }
 
   private flush10mUpgrade(): void {
-    if (!this.pending10mUpgrade || this.searching) return;
+    if (!this.pending10mUpgrade || this.activeSearches > 0 || this.terminated) return;
     this.pending10mUpgrade = false;
-    const task = this.sharedSmpActive
-      ? (this.workers[0]?.apply10mNnue() ?? Promise.resolve())
-      : Promise.all(this.workers.map((w) => w.apply10mNnue())).then(() => undefined);
-    this.nnueUpgradePromise = this.nnueUpgradePromise.then(() => task).catch(() => undefined);
+    this.nnueUpgradePromise = this.nnueUpgradePromise
+      .then(() => this.smpInitPromise.catch(() => false))
+      .then(() => {
+        if (this.terminated || this.activeSearches > 0) {
+          this.pending10mUpgrade = !this.terminated;
+          return;
+        }
+        return this.sharedSmpActive
+          ? (this.workers[0]?.apply10mNnue() ?? Promise.resolve())
+          : Promise.all(this.workers.map((w) => w.apply10mNnue())).then(() => undefined);
+      })
+      .catch(() => undefined);
   }
 
   get size(): number {
@@ -189,7 +199,7 @@ export class EnginePoolClient {
     if (this.workers.length > 1) {
       await this.smpInitPromise;
     }
-    if (this.pending10mUpgrade && !this.searching) {
+    if (this.pending10mUpgrade && this.activeSearches === 0) {
       this.flush10mUpgrade();
     }
     await this.nnueUpgradePromise;
@@ -201,27 +211,27 @@ export class EnginePoolClient {
       (opts.depth === undefined || (this.sharedSmpActive && opts.depth >= 7));
 
     if (this.futexSmpActive) {
-      this.searching = true;
+      this.activeSearches++;
       try {
         const helperThreads = useHelpers ? Math.max(0, this.workers.length - 1) : 0;
         return await this.workers[0].search({ ...opts, helperThreads }, onInfo);
       } finally {
-        this.searching = false;
+        this.activeSearches = Math.max(0, this.activeSearches - 1);
         this.flush10mUpgrade();
       }
     }
 
     if (!useHelpers) {
-      this.searching = true;
+      this.activeSearches++;
       try {
         return await this.workers[0].search(opts, onInfo);
       } finally {
-        this.searching = false;
+        this.activeSearches = Math.max(0, this.activeSearches - 1);
         this.flush10mUpgrade();
       }
     }
 
-    this.searching = true;
+    this.activeSearches++;
     try {
       const leaderPromise = this.workers[0].search(opts, onInfo);
       const helperPromises = this.workers.slice(1).map((w) => w.search(opts).catch(() => null));
@@ -271,12 +281,13 @@ export class EnginePoolClient {
         timeMs: results.reduce((a, r) => Math.max(a, r.timeMs), 0),
       };
     } finally {
-      this.searching = false;
+      this.activeSearches = Math.max(0, this.activeSearches - 1);
       this.flush10mUpgrade();
     }
   }
 
   terminate(): void {
+    this.terminated = true;
     this.abort();
     if (this.smpCtrlView) {
       Atomics.store(this.smpCtrlView, 4, 1); // shutdown = 1

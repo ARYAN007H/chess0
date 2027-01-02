@@ -48,7 +48,7 @@ concurrency:
 
 jobs:
   corpus:
-    if: ${{ (github.event.inputs.engine || (github.event.schedule == '45 2 * * *' && 'v2' || 'v3')) == 'v3' && vars.TUNING_V3_ENABLED != 'false' || (github.event.inputs.engine || (github.event.schedule == '45 2 * * *' && 'v2' || 'v3')) == 'v2' && vars.TUNING_V2_ENABLED != 'false' }}
+    if: ${{ (github.event.inputs.engine || (github.event.schedule == '45 2 * * *' && 'v2' || 'v3')) == 'v3' && vars.TUNING_V3_ENABLED == 'true' || (github.event.inputs.engine || (github.event.schedule == '45 2 * * *' && 'v2' || 'v3')) == 'v2' && vars.TUNING_V2_ENABLED == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -98,7 +98,7 @@ jobs:
           retention-days: 14
 
   tune-gate:
-    if: ${{ (github.event.inputs.engine || (github.event.schedule == '45 2 * * *' && 'v2' || 'v3')) == 'v3' && vars.TUNING_V3_ENABLED != 'false' || (github.event.inputs.engine || (github.event.schedule == '45 2 * * *' && 'v2' || 'v3')) == 'v2' && vars.TUNING_V2_ENABLED != 'false' }}
+    if: ${{ (github.event.inputs.engine || (github.event.schedule == '45 2 * * *' && 'v2' || 'v3')) == 'v3' && vars.TUNING_V3_ENABLED == 'true' || (github.event.inputs.engine || (github.event.schedule == '45 2 * * *' && 'v2' || 'v3')) == 'v2' && vars.TUNING_V2_ENABLED == 'true' }}
     needs: corpus
     runs-on: ubuntu-latest
     timeout-minutes: 350

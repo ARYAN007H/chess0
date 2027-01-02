@@ -203,11 +203,11 @@ export async function probeTablebase(fen: string): Promise<CloudLookupResult | n
       const m = moves[i];
       let score: { scoreCp?: number; scoreMate?: number };
       if (m.category === 'loss' || m.category === 'maybe-loss') {
-        score = typeof m.dtm === 'number' && m.dtm !== 0
+        score = typeof m.dtm === 'number'
           ? { scoreMate: Math.max(1, Math.ceil(Math.abs(m.dtm) / 2)) }
           : { scoreCp: 1500 };
       } else if (m.category === 'win' || m.category === 'maybe-win') {
-        score = typeof m.dtm === 'number' && m.dtm !== 0
+        score = typeof m.dtm === 'number'
           ? { scoreMate: -Math.max(1, Math.ceil(Math.abs(m.dtm) / 2)) }
           : { scoreCp: -1500 };
       } else {

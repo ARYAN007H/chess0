@@ -166,10 +166,11 @@ function moveBitsToUci(bits: number): string {
 
 function decodeScore(score: number): { scoreCp?: number; scoreMate?: number } {
   if (score > RUST_MATE_BOUND) {
-    return { scoreMate: Math.ceil((RUST_MATE - score + 1) / 2) };
+    return { scoreMate: Math.max(1, Math.ceil((RUST_MATE - score) / 2)) };
   }
   if (score < -RUST_MATE_BOUND) {
-    return { scoreMate: -Math.ceil((RUST_MATE + score + 1) / 2) };
+    const plies = RUST_MATE + score;
+    return { scoreMate: plies <= 0 ? 0 : -Math.ceil(plies / 2) };
   }
   return { scoreCp: score };
 }

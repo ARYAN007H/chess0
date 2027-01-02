@@ -546,7 +546,7 @@ pub fn load_nnue_bytes(bytes: &[u8]) -> i32 {
         || (h1 & 7) != 0
         || qa <= 0
         || qb <= 0
-        || (screlu && qa > 255)
+        || (screlu && qa > 450)
     {
         return -4;
     }

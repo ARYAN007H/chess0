@@ -49,7 +49,7 @@ This repository combines a `#![no_std]` Rust chess engine (`rust/chess0-rs`, com
 | `phase3-c0nnue04-verify.yml` | Push (`feat/phase3-*`) / Dispatch | Builds native AVX2, WASM SIMD128/Scalar, `libchess0_feeder.so`, runs Rust datagen smoke, proves 0-cp parity & NPS |
 | `phase4-search-sprt.yml` | Dispatch only | Portable `fastchess` SPRT (`feat` vs `main`) on identical NNUE |
 | `sf-elo-calibration.yml` | Dispatch only | Portable `fastchess` calibration gauntlet against Stockfish `UCI_Elo` levels |
-| `deploy.yml` | Dispatch / `main` | Legacy GitHub Pages fallback (`--base=/chess0/`) |
+| `deploy.yml` | `workflow_dispatch` | Legacy GitHub Pages fallback (`--base=/chess0/`) |
 | `perft.yml`, `nnue-*.yml`, `tune.yml` | Specific paths / Dispatch | Perft, legacy TS NNUE gates, and Texel tuning |
 
 ## UI styling

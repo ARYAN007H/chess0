@@ -2,7 +2,7 @@
   "name": "chess0",
   "private": true,
   "version": "1.0.0",
-  "description": "Chess0 — a from-scratch chess engine in TypeScript with a polished web UI",
+  "description": "Chess0 — Rust WASM/Native NNUE chess engine (C0NNUE06/C0NNUE04) & Precision Studio web workbench",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",

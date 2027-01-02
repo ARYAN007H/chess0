@@ -138,7 +138,13 @@ export class Position {
   epCapturable(): boolean {
     if (this.ep < 0) return false;
     const pawn = this.stm === WHITE ? PAWN : -PAWN;
-    return this.board[this.ep - 1] === pawn || this.board[this.ep + 1] === pawn;
+    const srcRankOffset = this.stm === WHITE ? -16 : 16;
+    const left = this.ep + srcRankOffset - 1;
+    const right = this.ep + srcRankOffset + 1;
+    return (
+      ((left & 0x88) === 0 && this.board[left] === pawn) ||
+      ((right & 0x88) === 0 && this.board[right] === pawn)
+    );
   }
 }
 

@@ -55,7 +55,7 @@ Chess0 supports two training pipelines:
 ## Data formats
 
 - **`.binpack.zst`**: Stockfish compressed training data read natively by `sfbinpack` (`training/binpack-feeder`). Scores and WDL outcomes are STM-POV.
-- **`NDD1`**: Fixed 36-byte records (`NDD1` magic + u64 count) storing STM, packed board, signed centipawn label, and STM WDL outcome. Produced by `chess0-cli datagen` and `scripts/gen-nnue-data.ts`.
+- **`NDD1`**: Fixed 36-byte records (`NDD1` magic + u32 little-endian count, 8-byte header) storing STM, packed board, signed centipawn label, and STM WDL outcome. Produced by `chess0-cli datagen` and `scripts/gen-nnue-data.ts`.
 
 ## Related files
 

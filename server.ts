@@ -55,6 +55,11 @@ function broadcastRoom(room: RoomState, type = 'room:state') {
 
 async function startServer() {
   const app = express();
+  app.use((_req, res, next) => {
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+    res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
+    next();
+  });
   app.use(express.json());
 
   app.get('/api/health', (_req, res) => {
@@ -62,9 +67,10 @@ async function startServer() {
   });
 
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 64 * 1024 });
 
   wss.on('connection', (ws) => {
+    ws.on('error', () => {});
     let joinedRoomId: string | null = null;
     let clientId: string | null = null;
 
@@ -162,8 +168,14 @@ async function startServer() {
       if (joinedRoomId && clientId) {
         const room = rooms.get(joinedRoomId);
         if (room) {
-          room.clients.delete(clientId);
-          broadcastRoom(room, 'room:state');
+          if (room.clients.get(clientId) === ws) {
+            room.clients.delete(clientId);
+          }
+          if (room.clients.size === 0) {
+            rooms.delete(joinedRoomId);
+          } else {
+            broadcastRoom(room, 'room:state');
+          }
         }
       }
     });

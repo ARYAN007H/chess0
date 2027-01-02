@@ -630,11 +630,9 @@ export function useChessGame() {
 
     if (engineLevel === null) {
       setThinkingSide(null);
-      // In Learn mode, Free Analysis, or Local PvP, compute 3-line suggestions for the player
       if (cfg.mode === 'analysis' || (cfg.mode === 'hve' && cfg.botPlayStyle === 'learn')) {
         runPositionAnalysis(cfg.mode === 'analysis' ? 1100 : 520);
-      } else {
-        // Still run a fast silent background eval so post-game move classifications are accurate
+      } else if (cfg.mode === 'pvp' && cfg.pvpSubMode !== 'online') {
         runPositionAnalysis(260);
       }
       return;
@@ -1422,6 +1420,7 @@ export function useChessGame() {
     } finally {
       reviewRunningRef.current = false;
       setEngineReview(null);
+      client.reset(engineRef.current.fen());
     }
   }, [ensureInit, gameId, history]);
 
