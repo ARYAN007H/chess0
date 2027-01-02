@@ -29,6 +29,12 @@ pub const FLAG_V5_PSQT: u16 = 2;
 pub const PSQT_Q: i64 = 16;
 #[cfg(target_arch = "wasm32")]
 pub const MAX_PSQT_LEN: usize = MAX_IN * MAX_BUCKETS;
+pub const FLAG_V6_PSQT: u16 = 1;
+pub const V6_L1_OUT: usize = 16;
+pub const V6_L2_IN: usize = 32;
+pub const V6_L2_OUT: usize = 32;
+#[cfg(target_arch = "wasm32")]
+pub const MAX_V6_WL1_LEN: usize = MAX_BUCKETS * MAX_H1_V4 * V6_L1_OUT;
 
 #[repr(align(64))]
 pub struct Aligned<T>(pub T);
@@ -87,6 +93,16 @@ pub struct NnueNet {
     #[cfg(not(target_arch = "wasm32"))]
     pub w2_vol: Aligned<Vec<i16>>,
     pub b2_vol: [i32; MAX_BUCKETS],
+    pub is_v6: bool,
+    #[cfg(target_arch = "wasm32")]
+    pub w_l1_v6: Aligned<[i8; MAX_V6_WL1_LEN]>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub w_l1_v6: Aligned<Vec<i8>>,
+    pub b_l1_v6: Aligned<[i32; MAX_BUCKETS * V6_L1_OUT]>,
+    pub w_l2_v6: Aligned<[i8; MAX_BUCKETS * V6_L2_OUT * V6_L2_IN]>,
+    pub b_l2_v6: Aligned<[i32; MAX_BUCKETS * V6_L2_OUT]>,
+    pub w_l3_v6: Aligned<[i8; MAX_BUCKETS * V6_L2_OUT]>,
+    pub b_l3_v6: [i32; MAX_BUCKETS],
 }
 
 /// Strict all-zero initializer: static `.bss` on wasm32 (0 bytes in .wasm), heap Vec on native (H1 up to 1536).
@@ -132,6 +148,16 @@ static NET: SyncCell<NnueNet> = SyncCell::new(NnueNet {
     #[cfg(not(target_arch = "wasm32"))]
     w2_vol: Aligned(Vec::new()),
     b2_vol: [0; MAX_BUCKETS],
+    is_v6: false,
+    #[cfg(target_arch = "wasm32")]
+    w_l1_v6: Aligned([0; MAX_V6_WL1_LEN]),
+    #[cfg(not(target_arch = "wasm32"))]
+    w_l1_v6: Aligned(Vec::new()),
+    b_l1_v6: Aligned([0; MAX_BUCKETS * V6_L1_OUT]),
+    w_l2_v6: Aligned([0; MAX_BUCKETS * V6_L2_OUT * V6_L2_IN]),
+    b_l2_v6: Aligned([0; MAX_BUCKETS * V6_L2_OUT]),
+    w_l3_v6: Aligned([0; MAX_BUCKETS * V6_L2_OUT]),
+    b_l3_v6: [0; MAX_BUCKETS],
 });
 
 #[inline(always)]
@@ -180,6 +206,140 @@ pub fn load_nnue_bytes(bytes: &[u8]) -> i32 {
         return -2;
     }
     let tag = bytes[7];
+
+    if tag == b'6' {
+        if bytes.len() < 32 {
+            return -1;
+        }
+        let inp = read_u32_le(bytes, 8) as usize;
+        let h1 = read_u32_le(bytes, 12) as usize;
+        let buckets = read_u32_le(bytes, 16) as usize;
+        let qa = read_i16_le(bytes, 20) as i32;
+        let qw = read_i16_le(bytes, 22) as i32;
+        let scale = read_i16_le(bytes, 24) as i32;
+        let flags = read_u16_le(bytes, 26);
+        let l1_out = read_u16_le(bytes, 28) as usize;
+        let l2_out = read_u16_le(bytes, 30) as usize;
+        let has_psqt = (flags & FLAG_V6_PSQT) != 0;
+
+        if (inp != 768 && inp != 6144 && inp != 12288 && inp != 24576)
+            || h1 == 0
+            || h1 > MAX_H1_V4
+            || (h1 & 31) != 0
+            || buckets == 0
+            || buckets > MAX_BUCKETS
+            || qa != 255
+            || qw != 64
+            || l1_out != V6_L1_OUT
+            || l2_out != V6_L2_OUT
+        {
+            return -4;
+        }
+        let w1_len = inp * h1;
+        let psqt_len = if has_psqt { inp * buckets } else { 0 };
+        let wl1_len = buckets * h1 * V6_L1_OUT;
+        let bl1_len = buckets * V6_L1_OUT;
+        let wl2_len = buckets * V6_L2_OUT * V6_L2_IN;
+        let bl2_len = buckets * V6_L2_OUT;
+        let wl3_len = buckets * V6_L2_OUT;
+        let expected_len = 32
+            + w1_len * 2
+            + h1 * 2
+            + psqt_len * 2
+            + wl1_len
+            + bl1_len * 4
+            + wl2_len
+            + bl2_len * 4
+            + wl3_len
+            + buckets * 4;
+        if bytes.len() != expected_len {
+            return -5;
+        }
+
+        unsafe {
+            let net = &mut *NET.get();
+            net.loaded = false;
+            net.is_v4 = true;
+            net.is_v5 = false;
+            net.is_v6 = true;
+            net.has_vol = false;
+            net.has_psqt = has_psqt;
+            net.vol_scale = 0;
+            net.half_k = inp > 768;
+            net.king_buckets = inp / 768;
+            net.screlu = true;
+            net.input = inp;
+            net.h1 = h1;
+            net.h2 = buckets;
+            net.qa = qa;
+            net.qb = qw;
+            net.scale = scale;
+
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                net.w1.0.resize(w1_len, 0);
+                net.b1.0.resize(h1, 0);
+                net.psqt.0.resize(psqt_len, 0);
+                net.w2_v4.0.clear();
+                net.w2_vol.0.clear();
+                net.w_l1_v6.0.resize(wl1_len, 0);
+            }
+            let mut off = 32usize;
+            for i in 0..w1_len {
+                net.w1.0[i] = read_i16_le(bytes, off);
+                off += 2;
+            }
+            for i in 0..h1 {
+                net.b1.0[i] = read_i16_le(bytes, off);
+                off += 2;
+            }
+            for i in 0..psqt_len {
+                net.psqt.0[i] = read_i16_le(bytes, off);
+                off += 2;
+            }
+            // Pack w_l1 from disk layout [bucket][in_idx (h1)][out_j (16)] into
+            // NNZ-4 SIMD layout [bucket][chunk (h1/4)][out_j (16)][lane (4)].
+            let chunks = h1 / 4;
+            for bkt in 0..buckets {
+                let src_bkt = off + bkt * h1 * V6_L1_OUT;
+                let dst_bkt = bkt * h1 * V6_L1_OUT;
+                for c in 0..chunks {
+                    for lane in 0..4usize {
+                        let in_idx = c * 4 + lane;
+                        let row_off = src_bkt + in_idx * V6_L1_OUT;
+                        for j in 0..V6_L1_OUT {
+                            let dst = dst_bkt + c * (V6_L1_OUT * 4) + j * 4 + lane;
+                            net.w_l1_v6.0[dst] = bytes[row_off + j] as i8;
+                        }
+                    }
+                }
+            }
+            off += wl1_len;
+            for i in 0..bl1_len {
+                net.b_l1_v6.0[i] = read_i32_le(bytes, off);
+                off += 4;
+            }
+            for i in 0..wl2_len {
+                net.w_l2_v6.0[i] = bytes[off] as i8;
+                off += 1;
+            }
+            for i in 0..bl2_len {
+                net.b_l2_v6.0[i] = read_i32_le(bytes, off);
+                off += 4;
+            }
+            for i in 0..wl3_len {
+                net.w_l3_v6.0[i] = bytes[off] as i8;
+                off += 1;
+            }
+            for i in 0..buckets {
+                net.b_l3_v6[i] = read_i32_le(bytes, off);
+                off += 4;
+            }
+            net.gen = net.gen.wrapping_add(1).max(1);
+            net.loaded = true;
+        }
+        return 0;
+    }
 
     if tag == b'5' {
         if bytes.len() < 32 {
@@ -230,6 +390,7 @@ pub fn load_nnue_bytes(bytes: &[u8]) -> i32 {
             net.loaded = false;
             net.is_v4 = true;
             net.is_v5 = true;
+            net.is_v6 = false;
             net.has_vol = has_vol;
             net.has_psqt = has_psqt;
             net.half_k = inp > 768;
@@ -318,6 +479,7 @@ pub fn load_nnue_bytes(bytes: &[u8]) -> i32 {
             net.loaded = false;
             net.is_v4 = true;
             net.is_v5 = false;
+            net.is_v6 = false;
             net.has_vol = false;
             net.has_psqt = false;
             net.vol_scale = 0;
@@ -389,6 +551,7 @@ pub fn load_nnue_bytes(bytes: &[u8]) -> i32 {
         net.loaded = false;
         net.is_v4 = false;
         net.is_v5 = false;
+        net.is_v6 = false;
         net.has_vol = false;
         net.has_psqt = false;
         net.vol_scale = 0;
@@ -1147,6 +1310,9 @@ impl AccStack {
             };
             let pcs = b.occ().count_ones() as usize;
             let bucket = (pcs.saturating_sub(2) / 4).min(net.h2 - 1);
+            if net.is_v6 {
+                return eval_v6_bucket(net, us, them, pq_us, pq_them, bucket);
+            }
             if net.is_v5 {
                 return eval_v5_eval_only(net, us, them, pq_us, pq_them, bucket);
             }
@@ -1181,6 +1347,9 @@ impl AccStack {
             };
             let pcs = b.occ().count_ones() as usize;
             let bucket = (pcs.saturating_sub(2) / 4).min(net.h2 - 1);
+            if net.is_v6 {
+                return (eval_v6_bucket(net, us, them, pq_us, pq_them, bucket), -1);
+            }
             if net.is_v5 {
                 return eval_v5_bucket(net, us, them, pq_us, pq_them, bucket);
             }
@@ -1236,6 +1405,9 @@ pub fn eval_nnue_white_pov_with_vol(b: &Board) -> (i32, i32) {
             }
         }
         let bucket = (b.occ().count_ones() as usize).saturating_sub(2).checked_div(4).unwrap_or(0).min(net.h2 - 1);
+        if net.is_v6 {
+            (eval_v6_bucket(net, &us[..h1], &them[..h1], &pq_us, &pq_them, bucket), -1)
+        } else
         if net.is_v5 {
             eval_v5_bucket(net, &us[..h1], &them[..h1], &pq_us, &pq_them, bucket)
         } else {
@@ -1734,6 +1906,297 @@ fn eval_v5_bucket(
         ev_cp += div_round_i64(pq_diff, 2 * PSQT_Q);
     }
     (ev_cp, vol_cp)
+}
+
+// ---------------------------------------------------------------------------
+// Phase 6 C0NNUE06: Stockfish SFNNv9-Class Deep 3-Layer Stack
+//   Pairwise CReLU FT -> Sparse NNZ-4 L1 (H1 -> 16 w/ skip) -> L2 (32 -> 32) -> L3 (32 -> 1) + PSQT
+//   100% overflow-proof & bit-exact across AVX2, WASM SIMD128, Scalar, and Python!
+// ---------------------------------------------------------------------------
+
+#[inline(always)]
+fn pairwise_crelu_u8(acc: &[i16], dst: &mut [u8], half: usize) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    unsafe {
+        use core::arch::x86_64::*;
+        let zero = _mm256_setzero_si256();
+        let qav = _mm256_set1_epi16(255);
+        let ap = acc.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0usize;
+        while i + 16 <= half {
+            let a0 = _mm256_loadu_si256(ap.add(i) as *const __m256i);
+            let a1 = _mm256_loadu_si256(ap.add(half + i) as *const __m256i);
+            let c0 = _mm256_min_epi16(_mm256_max_epi16(a0, zero), qav);
+            let c1 = _mm256_min_epi16(_mm256_max_epi16(a1, zero), qav);
+            let prod = _mm256_srli_epi16(_mm256_mullo_epi16(c0, c1), 9);
+            let packed = _mm256_packus_epi16(prod, zero);
+            let ordered = _mm256_permute4x64_epi64::<0xD8>(packed);
+            _mm_storeu_si128(dp.add(i) as *mut __m128i, _mm256_castsi256_si128(ordered));
+            i += 16;
+        }
+        return;
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let zero = i16x8_splat(0);
+        let qav = i16x8_splat(255);
+        let ap = acc.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let mut i = 0usize;
+        while i + 16 <= half {
+            let a0 = v128_load(ap.add(i) as *const v128);
+            let b0 = v128_load(ap.add(half + i) as *const v128);
+            let c0 = i16x8_min(i16x8_max(a0, zero), qav);
+            let d0 = i16x8_min(i16x8_max(b0, zero), qav);
+            let p0 = u16x8_shr(i16x8_mul(c0, d0), 9);
+
+            let a1 = v128_load(ap.add(i + 8) as *const v128);
+            let b1 = v128_load(ap.add(half + i + 8) as *const v128);
+            let c1 = i16x8_min(i16x8_max(a1, zero), qav);
+            let d1 = i16x8_min(i16x8_max(b1, zero), qav);
+            let p1 = u16x8_shr(i16x8_mul(c1, d1), 9);
+
+            v128_store(dp.add(i) as *mut v128, u8x16_narrow_i16x8(p0, p1));
+            i += 16;
+        }
+        return;
+    }
+
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    {
+        for i in 0..half {
+            let a0 = unsafe { *acc.get_unchecked(i) }.clamp(0, 255) as u32;
+            let a1 = unsafe { *acc.get_unchecked(half + i) }.clamp(0, 255) as u32;
+            unsafe {
+                *dst.get_unchecked_mut(i) = ((a0 * a1) >> 9) as u8;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn dot_u8_i8_32(x: &[u8; 32], w: &[i8]) -> i32 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    unsafe {
+        use core::arch::x86_64::*;
+        let xv = _mm256_loadu_si256(x.as_ptr() as *const __m256i);
+        let wv = _mm256_loadu_si256(w.as_ptr() as *const __m256i);
+        let ones = _mm256_set1_epi16(1);
+        let p16 = _mm256_maddubs_epi16(xv, wv);
+        let s32 = _mm256_madd_epi16(p16, ones);
+        let hi = _mm256_extracti128_si256::<1>(s32);
+        let lo = _mm256_castsi256_si128(s32);
+        let sum4 = _mm_add_epi32(lo, hi);
+        let sum2 = _mm_add_epi32(sum4, _mm_srli_si128::<8>(sum4));
+        let sum1 = _mm_add_epi32(sum2, _mm_srli_si128::<4>(sum2));
+        return _mm_cvtsi128_si32(sum1);
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let x0 = v128_load(x.as_ptr() as *const v128);
+        let x1 = v128_load(x.as_ptr().add(16) as *const v128);
+        let w0 = v128_load(w.as_ptr() as *const v128);
+        let w1 = v128_load(w.as_ptr().add(16) as *const v128);
+        let d0 = i32x4_dot_i16x8(i16x8_extend_low_u8x16(x0), i16x8_extend_low_i8x16(w0));
+        let d1 = i32x4_dot_i16x8(i16x8_extend_high_u8x16(x0), i16x8_extend_high_i8x16(w0));
+        let d2 = i32x4_dot_i16x8(i16x8_extend_low_u8x16(x1), i16x8_extend_low_i8x16(w1));
+        let d3 = i32x4_dot_i16x8(i16x8_extend_high_u8x16(x1), i16x8_extend_high_i8x16(w1));
+        let s = i32x4_add(i32x4_add(d0, d1), i32x4_add(d2, d3));
+        return i32x4_extract_lane::<0>(s)
+            + i32x4_extract_lane::<1>(s)
+            + i32x4_extract_lane::<2>(s)
+            + i32x4_extract_lane::<3>(s);
+    }
+
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    {
+        let mut sum = 0i32;
+        for i in 0..32 {
+            sum += (unsafe { *x.get_unchecked(i) } as i32) * (unsafe { *w.get_unchecked(i) } as i32);
+        }
+        sum
+    }
+}
+
+#[inline(always)]
+fn eval_v6_bucket(
+    net: &NnueNet,
+    us: &[i16],
+    them: &[i16],
+    pq_us: &[i32; MAX_BUCKETS],
+    pq_them: &[i32; MAX_BUCKETS],
+    bucket: usize,
+) -> i32 {
+    let h1 = net.h1;
+    let half = h1 >> 1;
+    let mut ft_out = Aligned([0u8; MAX_H1_V4]);
+    pairwise_crelu_u8(us, &mut ft_out.0[..half], half);
+    pairwise_crelu_u8(them, &mut ft_out.0[half..h1], half);
+
+    let b1_base = bucket * V6_L1_OUT;
+    let wl1_base = bucket * h1 * V6_L1_OUT;
+    let mut l1_raw = [0i32; V6_L1_OUT];
+    l1_raw.copy_from_slice(&net.b_l1_v6.0[b1_base..b1_base + V6_L1_OUT]);
+
+    let chunks = h1 >> 2;
+    let wp_l1 = unsafe { net.w_l1_v6.0.as_ptr().add(wl1_base) };
+    let xp_u32 = ft_out.0.as_ptr() as *const u32;
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    unsafe {
+        use core::arch::x86_64::*;
+        let ones = _mm256_set1_epi16(1);
+        let mut acc0 = _mm256_loadu_si256(l1_raw.as_ptr() as *const __m256i);
+        let mut acc1 = _mm256_loadu_si256(l1_raw.as_ptr().add(8) as *const __m256i);
+        for c in 0..chunks {
+            let x4 = core::ptr::read_unaligned(xp_u32.add(c));
+            if x4 == 0 {
+                continue;
+            }
+            let xv = _mm256_set1_epi32(x4 as i32);
+            let col = wp_l1.add(c * 64);
+            let w0 = _mm256_loadu_si256(col as *const __m256i);
+            let w1 = _mm256_loadu_si256(col.add(32) as *const __m256i);
+            acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, w0), ones));
+            acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, w1), ones));
+        }
+        _mm256_storeu_si256(l1_raw.as_mut_ptr() as *mut __m256i, acc0);
+        _mm256_storeu_si256(l1_raw.as_mut_ptr().add(8) as *mut __m256i, acc1);
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    unsafe {
+        use core::arch::wasm32::*;
+        let mut a0 = v128_load(l1_raw.as_ptr() as *const v128);
+        let mut a1 = v128_load(l1_raw.as_ptr().add(4) as *const v128);
+        let mut a2 = v128_load(l1_raw.as_ptr().add(8) as *const v128);
+        let mut a3 = v128_load(l1_raw.as_ptr().add(12) as *const v128);
+        for c in 0..chunks {
+            let x4 = core::ptr::read_unaligned(xp_u32.add(c));
+            if x4 == 0 {
+                continue;
+            }
+            let xv8 = u32x4_splat(x4);
+            let xv16 = i16x8_extend_low_u8x16(xv8);
+            let col = wp_l1.add(c * 64);
+
+            let w0 = v128_load(col as *const v128);
+            let d00 = i32x4_dot_i16x8(xv16, i16x8_extend_low_i8x16(w0));
+            let d01 = i32x4_dot_i16x8(xv16, i16x8_extend_high_i8x16(w0));
+            a0 = i32x4_add(
+                a0,
+                i32x4_add(
+                    i32x4_shuffle::<0, 2, 4, 6>(d00, d01),
+                    i32x4_shuffle::<1, 3, 5, 7>(d00, d01),
+                ),
+            );
+
+            let w1 = v128_load(col.add(16) as *const v128);
+            let d10 = i32x4_dot_i16x8(xv16, i16x8_extend_low_i8x16(w1));
+            let d11 = i32x4_dot_i16x8(xv16, i16x8_extend_high_i8x16(w1));
+            a1 = i32x4_add(
+                a1,
+                i32x4_add(
+                    i32x4_shuffle::<0, 2, 4, 6>(d10, d11),
+                    i32x4_shuffle::<1, 3, 5, 7>(d10, d11),
+                ),
+            );
+
+            let w2 = v128_load(col.add(32) as *const v128);
+            let d20 = i32x4_dot_i16x8(xv16, i16x8_extend_low_i8x16(w2));
+            let d21 = i32x4_dot_i16x8(xv16, i16x8_extend_high_i8x16(w2));
+            a2 = i32x4_add(
+                a2,
+                i32x4_add(
+                    i32x4_shuffle::<0, 2, 4, 6>(d20, d21),
+                    i32x4_shuffle::<1, 3, 5, 7>(d20, d21),
+                ),
+            );
+
+            let w3 = v128_load(col.add(48) as *const v128);
+            let d30 = i32x4_dot_i16x8(xv16, i16x8_extend_low_i8x16(w3));
+            let d31 = i32x4_dot_i16x8(xv16, i16x8_extend_high_i8x16(w3));
+            a3 = i32x4_add(
+                a3,
+                i32x4_add(
+                    i32x4_shuffle::<0, 2, 4, 6>(d30, d31),
+                    i32x4_shuffle::<1, 3, 5, 7>(d30, d31),
+                ),
+            );
+        }
+        v128_store(l1_raw.as_mut_ptr() as *mut v128, a0);
+        v128_store(l1_raw.as_mut_ptr().add(4) as *mut v128, a1);
+        v128_store(l1_raw.as_mut_ptr().add(8) as *mut v128, a2);
+        v128_store(l1_raw.as_mut_ptr().add(12) as *mut v128, a3);
+    }
+
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    unsafe {
+        for c in 0..chunks {
+            let x4 = core::ptr::read_unaligned(xp_u32.add(c));
+            if x4 == 0 {
+                continue;
+            }
+            let x0 = (x4 & 0xFF) as i32;
+            let x1 = ((x4 >> 8) & 0xFF) as i32;
+            let x2 = ((x4 >> 16) & 0xFF) as i32;
+            let x3 = (x4 >> 24) as i32;
+            let col = wp_l1.add(c * 64);
+            for j in 0..V6_L1_OUT {
+                let w = col.add(j * 4);
+                l1_raw[j] += x0 * (*w as i32)
+                    + x1 * (*w.add(1) as i32)
+                    + x2 * (*w.add(2) as i32)
+                    + x3 * (*w.add(3) as i32);
+            }
+        }
+    }
+
+    // Split L1 output: neuron 15 = linear skip; neurons 0..15 -> dual SCReLU + CReLU (32 u8s)
+    let fwd_skip = l1_raw[15] as i64;
+    let mut l1_act = [0u8; V6_L2_IN];
+    for j in 0..15usize {
+        let c = (l1_raw[j] >> 6).clamp(0, 127);
+        l1_act[j] = ((c * c) >> 7) as u8;
+        l1_act[16 + j] = c as u8;
+    }
+
+    // Layer 2: 32 -> 32 (SCReLU)
+    let wl2_base = bucket * V6_L2_OUT * V6_L2_IN;
+    let bl2_base = bucket * V6_L2_OUT;
+    let mut l2_act = [0u8; V6_L2_OUT];
+    for k in 0..V6_L2_OUT {
+        let row = &net.w_l2_v6.0[wl2_base + k * V6_L2_IN..wl2_base + (k + 1) * V6_L2_IN];
+        let sum = net.b_l2_v6.0[bl2_base + k] + dot_u8_i8_32(&l1_act, row);
+        let c = (sum >> 6).clamp(0, 127);
+        l2_act[k] = ((c * c) >> 7) as u8;
+    }
+
+    // Layer 3: 32 -> 1 + linear skip + PSQT bypass
+    let wl3_base = bucket * V6_L2_OUT;
+    let l3_sum = net.b_l3_v6[bucket]
+        + dot_u8_i8_32(&l2_act, &net.w_l3_v6.0[wl3_base..wl3_base + V6_L2_OUT]);
+    let pos_val = (l3_sum as i64) + fwd_skip;
+    let mut cp = div_round_i64(pos_val * (net.scale as i64), 8192);
+    if net.has_psqt {
+        let pq_diff = (pq_us[bucket] - pq_them[bucket]) as i64;
+        cp += div_round_i64(pq_diff, 2 * PSQT_Q);
+    }
+    cp
 }
 
 // ---------------------------------------------------------------------------

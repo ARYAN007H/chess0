@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - feat/native-unleashed
+      - feat/c0nnue06-*
   workflow_dispatch:
     inputs:
       release_tag:
@@ -105,3 +106,9 @@ jobs:
             sleep 2.0
             printf 'stop\nquit\n'
           ) | timeout 15s /tmp/nu-bins/chess0-pgo --nnue "/tmp/net/$ASSET" | grep -E "option name Ponder|readyok|bestmove"
+
+      - name: Strict 0-cp Bit-Exact C0NNUE06 Parity Gate (H1=416 & H1=1024)
+        run: |
+          python3 -m pip install -q numpy
+          python3 scripts/verify-c0nnue06-parity.py /tmp/nu-bins/chess0-pgo 416
+          python3 scripts/verify-c0nnue06-parity.py /tmp/nu-bins/chess0-pgo 1024
