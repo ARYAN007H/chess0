@@ -1,14 +1,26 @@
-name: Phase 4 — Search Upgrades SPRT (feat/phase3-c0nnue04 vs main)
+name: Search Upgrades SPRT (fastchess)
 
 on:
   workflow_dispatch:
     inputs:
+      new_ref:
+        description: 'Candidate git ref/SHA (empty = current HEAD)'
+        default: ''
+      base_ref:
+        description: 'Baseline git ref/SHA'
+        default: 'origin/main'
       tc:
         description: 'Time control'
         default: '5+0.05'
       max_rounds:
         description: 'Max paired rounds (2 games per round)'
-        default: '150'
+        default: '300'
+      elo0:
+        description: 'SPRT H0 Elo bound'
+        default: '0'
+      elo1:
+        description: 'SPRT H1 Elo bound'
+        default: '15'
       release_tag:
         description: 'GitHub Release tag with NNUE net (empty = public/nnue-v1.bin)'
         default: 'nnue-v4-10m-rc1'
@@ -26,7 +38,7 @@ concurrency:
 jobs:
   sprt:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,15 +46,29 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Build New (HEAD) & Base (origin/main) Native AVX2 Binaries
+      - name: Build New & Base Native AVX2 Binaries
+        env:
+          NEW_REF: ${{ inputs.new_ref }}
+          BASE_REF: ${{ inputs.base_ref || 'origin/main' }}
         run: |
+          set -euo pipefail
           mkdir -p /tmp/sprt-bins
+          if [ -n "$NEW_REF" ]; then
+            git worktree add --detach /tmp/new-wt "$NEW_REF"
+            NEW_DIR="/tmp/new-wt/rust/chess0-rs"
+            NEW_SHA="$(git -C /tmp/new-wt rev-parse --short HEAD)"
+          else
+            NEW_DIR="rust/chess0-rs"
+            NEW_SHA="$(git rev-parse --short HEAD)"
+          fi
+          git worktree add --detach /tmp/base-wt "$BASE_REF"
+          BASE_SHA="$(git -C /tmp/base-wt rev-parse --short HEAD)"
+          echo "Building New=$NEW_SHA vs Base=$BASE_SHA"
           (
-            cd rust/chess0-rs
+            cd "$NEW_DIR"
             RUSTFLAGS="-C target-cpu=native" cargo build --release --bin chess0-cli
             cp target/release/chess0-cli /tmp/sprt-bins/chess0-new
           )
-          git worktree add /tmp/base-wt origin/main
           (
             cd /tmp/base-wt/rust/chess0-rs
             RUSTFLAGS="-C target-cpu=native" cargo build --release --bin chess0-cli
@@ -56,6 +82,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
           ASSET_NAME: ${{ inputs.asset_name || 'nnue-v4-halfk32-416-10m.bin' }}
         run: |
+          set -euo pipefail
           mkdir -p /tmp/net
           if [ -n "$RELEASE_TAG" ]; then
             gh release download "$RELEASE_TAG" --repo "${{ github.repository }}" -p "$ASSET_NAME" -D /tmp/net --clobber
@@ -80,6 +107,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           mkdir -p ~/.local/bin
           gh repo clone Disservin/fastchess /tmp/fastchess -- --depth 1
           # Portable ISA: default `make` uses -march=native, and GitHub
@@ -92,25 +120,33 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           mkdir -p /tmp/book
           gh repo clone official-stockfish/books /tmp/books -- --depth 1
           unzip -o /tmp/books/8moves_v3.pgn.zip -d /tmp/book
 
       - name: Native Bench d=12 (Base vs New) on Exact SPRT Net
+        env:
+          NET: ${{ steps.net.outputs.net }}
+          NEW_REF: ${{ inputs.new_ref || 'HEAD' }}
+          BASE_REF: ${{ inputs.base_ref || 'origin/main' }}
         run: |
-          NET="${{ steps.net.outputs.net }}"
+          set -euo pipefail
           lscpu | grep -E "Model name|CPU\(s\)|MHz" || true
-          echo "=== Native Bench d=12: Base origin/main on $NET ==="
+          echo "=== Native Bench d=12: Base ($BASE_REF) on $NET ==="
           /tmp/sprt-bins/chess0-base bench 12 --nnue "$NET"
-          echo "=== Native Bench d=12: New HEAD on $NET ==="
+          echo "=== Native Bench d=12: New ($NEW_REF) on $NET ==="
           /tmp/sprt-bins/chess0-new bench 12 --nnue "$NET"
 
-      - name: Run SPRT [0, 15] on Exact SPRT Net
+      - name: Run SPRT on Exact SPRT Net
+        env:
+          NET: ${{ steps.net.outputs.net }}
+          TC: ${{ inputs.tc || '5+0.05' }}
+          ROUNDS: ${{ inputs.max_rounds || '300' }}
+          ELO0: ${{ inputs.elo0 || '0' }}
+          ELO1: ${{ inputs.elo1 || '15' }}
         run: |
-          NET="${{ steps.net.outputs.net }}"
-          TC="${{ inputs.tc || '5+0.05' }}"
-          ROUNDS="${{ inputs.max_rounds || '150' }}"
-
+          set -euo pipefail
           cat > /tmp/run-new.sh <<EOF
           #!/usr/bin/env bash
           cd "$PWD"
@@ -124,14 +160,14 @@ jobs:
           chmod +x /tmp/run-new.sh /tmp/run-base.sh
 
           ~/.local/bin/fastchess \
-            -engine cmd=/tmp/run-new.sh name=Chess0-Phase5 \
-            -engine cmd=/tmp/run-base.sh name=Chess0-Main \
+            -engine cmd=/tmp/run-new.sh name=Chess0-New \
+            -engine cmd=/tmp/run-base.sh name=Chess0-Base \
             -each tc="$TC" timemargin=200 \
             -openings file=/tmp/book/8moves_v3.pgn format=pgn order=random \
             -rounds "$ROUNDS" -repeat \
             -concurrency "$(nproc)" \
             -recover \
-            -sprt elo0=0 elo1=15 alpha=0.05 beta=0.05 \
+            -sprt elo0="$ELO0" elo1="$ELO1" alpha=0.05 beta=0.05 \
             -draw movenumber=40 movecount=8 score=10 \
             -resign movecount=4 score=700 \
             -ratinginterval 20
