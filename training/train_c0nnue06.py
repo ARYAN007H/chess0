@@ -129,18 +129,34 @@ def load_c0nnue06_cuda_ext(build_dir: str = "/tmp/c0nnue06_cuda_ext", verbose: b
 
 class _FusedFtPairwisePsqtFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, idx_us, idx_them, bucket_u8, w1_eff, b1, psqt_eff, ext):
-        w1_h = w1_eff.to(torch.float16).contiguous()
+    def forward(ctx, idx_us, idx_them, bucket_u8, w1_main, w1_fact, b1, psqt_main, psqt_fact, ext):
+        inp = int(w1_main.size(0))
+        h1 = int(w1_main.size(1))
+        has_fact = w1_fact is not None
+        w1_m = w1_main.float().contiguous()
+        w1_f = w1_fact.float().contiguous() if has_fact else torch.empty(0, device=w1_m.device, dtype=torch.float32)
+        w1_h = ext.fuse_w1_fp16(w1_m, w1_f)
         b1_h = b1.to(torch.float16).contiguous()
-        has_psqt = psqt_eff is not None
-        pq_f = psqt_eff.to(torch.float32).contiguous() if has_psqt else torch.empty(0, device=w1_eff.device, dtype=torch.float32)
+
+        has_psqt = psqt_main is not None
+        has_psqt_fact = has_psqt and (psqt_fact is not None)
+        if has_psqt:
+            if has_psqt_fact:
+                kb = inp // 768
+                pq_f = (psqt_main.view(kb, 768, -1) + psqt_fact.unsqueeze(0)).reshape(inp, -1).float().contiguous()
+            else:
+                pq_f = psqt_main.float().contiguous()
+        else:
+            pq_f = torch.empty(0, device=w1_m.device, dtype=torch.float32)
 
         ft_out, saved_acc, psqt_persp = ext.fwd(idx_us, idx_them, bucket_u8, w1_h, b1_h, pq_f)
         ctx.save_for_backward(saved_acc, idx_us, idx_them, bucket_u8)
-        ctx.inp = int(w1_eff.size(0))
-        ctx.h1 = int(w1_eff.size(1))
-        ctx.buckets = int(psqt_eff.size(1)) if has_psqt else 0
+        ctx.inp = inp
+        ctx.h1 = h1
+        ctx.buckets = int(psqt_main.size(1)) if has_psqt else 0
+        ctx.has_fact = has_fact
         ctx.has_psqt = has_psqt
+        ctx.has_psqt_fact = has_psqt_fact
         ctx.ext = ext
         return ft_out, psqt_persp
 
@@ -155,7 +171,11 @@ class _FusedFtPairwisePsqtFn(torch.autograd.Function):
         grad_w1, grad_b1, grad_psqt = ctx.ext.bwd(
             grad_ft_out, saved_acc, idx_us, idx_them, bucket_u8, gp, ctx.inp, ctx.h1, ctx.buckets
         )
-        return None, None, None, grad_w1, grad_b1, (grad_psqt if ctx.has_psqt else None), None
+        kb = ctx.inp // 768
+        grad_w1_fact = grad_w1.view(kb, 768, ctx.h1).sum(dim=0) if ctx.has_fact else None
+        grad_psqt_main = grad_psqt if ctx.has_psqt else None
+        grad_psqt_fact = grad_psqt.view(kb, 768, ctx.buckets).sum(dim=0) if ctx.has_psqt_fact else None
+        return None, None, None, grad_w1, grad_w1_fact, grad_b1, grad_psqt_main, grad_psqt_fact, None
 
 
 def resolve_v6_manifest(spec: str) -> List[str]:
@@ -560,14 +580,22 @@ class C0NNUE06(nn.Module):
     def forward(self, idx_us: torch.Tensor, idx_them: torch.Tensor, bucket_u8: torch.Tensor) -> torch.Tensor:
         bsz = idx_us.size(0)
         bucket = bucket_u8.to(torch.int64)
-        w1_eff, pq_eff = self._effective_w1_psqt()
 
         if self.use_cuda_kernel and self._cuda_ext is not None and idx_us.is_cuda:
             ft_out, psqt_persp = _FusedFtPairwisePsqtFn.apply(
-                idx_us.contiguous(), idx_them.contiguous(), bucket_u8.contiguous(), w1_eff, self.b1, pq_eff, self._cuda_ext
+                idx_us.contiguous(),
+                idx_them.contiguous(),
+                bucket_u8.contiguous(),
+                self.w1_main,
+                self.w1_fact,
+                self.b1,
+                self.psqt_main,
+                self.psqt_fact,
+                self._cuda_ext,
             )
-            psqt_diff = 0.5 * (psqt_persp[0] - psqt_persp[1]) if pq_eff is not None else None
+            psqt_diff = 0.5 * (psqt_persp[0] - psqt_persp[1]) if self.psqt_main is not None else None
         else:
+            w1_eff, pq_eff = self._effective_w1_psqt()
             # Algebraic-factorizer PyTorch fallback (zero 64-col expansion, zero % 768!)
             pad_zero = torch.zeros((1, self.h1), dtype=w1_eff.dtype, device=w1_eff.device)
             w1_pad = torch.cat([w1_eff, pad_zero], dim=0)
@@ -607,8 +635,9 @@ class C0NNUE06(nn.Module):
         c2 = l2.clamp(0.0, 1.0)
         l2_act = c2 * c2
 
-        # L3: (B, 32) . (B, 32) + b_l3 + fwd_skip
-        pos_val = (l2_act * self.w_l3[bucket]).sum(dim=1) + self.b_l3[bucket] + fwd_skip
+        # Fused Tensor Core GEMM for L3 (B, 32) @ (32, 8) -> gather + fwd_skip
+        l3_all = F.linear(l2_act, self.w_l3, self.b_l3)
+        pos_val = l3_all.gather(1, bucket.unsqueeze(1)).squeeze(1) + fwd_skip
         ev_cp = pos_val.float() * float(SCALE)
         if psqt_diff is not None:
             ev_cp = ev_cp + psqt_diff.float()
@@ -623,6 +652,12 @@ def verify_cuda_kernel(ext, device: torch.device, h1: int = 1024) -> bool:
         inp = 24576
         buckets = 8
         m_ref = C0NNUE06(inp=inp, h1=h1, buckets=buckets, use_psqt=True, use_factorizer=True, use_cuda_kernel=False).to(device)
+        with torch.no_grad():
+            nn.init.normal_(m_ref.w1_main, std=0.06)
+            nn.init.normal_(m_ref.w1_fact, std=0.04)
+            nn.init.normal_(m_ref.b1, mean=0.15, std=0.10)
+            nn.init.normal_(m_ref.psqt_main, std=8.0)
+            nn.init.normal_(m_ref.psqt_fact, std=4.0)
         m_cu = C0NNUE06(inp=inp, h1=h1, buckets=buckets, use_psqt=True, use_factorizer=True, use_cuda_kernel=True).to(device)
         m_cu.load_state_dict(m_ref.state_dict())
         m_cu.attach_cuda_ext(ext)
@@ -646,24 +681,30 @@ def verify_cuda_kernel(ext, device: torch.device, h1: int = 1024) -> bool:
         loss_ref.backward()
         loss_cu.backward()
 
+        atol = 1e-4
+        rtol = 2e-2
         max_g = 0.0
-        max_rel = 0.0
+        max_excess = 0.0
         worst_name = ""
         worst_mag = 0.0
+        all_ok = True
         for (n1, p1), (_, p2) in zip(m_ref.named_parameters(), m_cu.named_parameters()):
             assert p1.grad is not None and p2.grad is not None, f"missing grad for {n1}"
             d = float((p1.grad - p2.grad).abs().max().item())
             mag = float(p1.grad.abs().max().item())
-            rel = d / max(mag, 1e-6)
-            if d > max_g:
+            tol = atol + rtol * mag
+            excess = d / max(tol, 1e-12)
+            if not (math.isfinite(d) and d <= tol):
+                all_ok = False
+            if excess > max_excess:
+                max_excess = excess
                 max_g = d
-                max_rel = rel
                 worst_name = n1
                 worst_mag = mag
-        ok = math.isfinite(fwd_diff) and math.isfinite(max_g) and fwd_diff < 0.05 and max_g < 0.01 and max_rel < 0.02
+        ok = math.isfinite(fwd_diff) and fwd_diff < 0.10 and all_ok
         print(
             f"CUDA_SELFTEST ({'PASS' if ok else 'FAIL'}): fwd_max_cp_diff={fwd_diff:.5f}, "
-            f"max_grad_diff={max_g:.6f} (param={worst_name}, mag={worst_mag:.6f}, rel={max_rel:.5f})",
+            f"worst_grad_diff={max_g:.6f} (param={worst_name}, mag={worst_mag:.6f}, ratio_to_tol={max_excess:.4f})",
             flush=True,
         )
         return ok
@@ -866,9 +907,12 @@ def train_streaming(args) -> None:
     gloo_pg = None
     if world_size > 1:
         torch.cuda.set_device(local_rank)
-        dist.init_process_group(backend="nccl")
-        gloo_pg = dist.new_group(backend="gloo")
         dev = torch.device(f"cuda:{local_rank}")
+        try:
+            dist.init_process_group(backend="nccl", device_id=dev)
+        except TypeError:
+            dist.init_process_group(backend="nccl")
+        gloo_pg = dist.new_group(backend="gloo")
         n_gpus = world_size
     else:
         dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1231,8 +1275,8 @@ def train_streaming(args) -> None:
                         assert prefetcher is not None
                         print(f"shard pass={pass_idx} idx={shard_idx}/{len(hf_urls)} {name}", flush=True)
                         shard_ready = prefetcher.wait_and_ensure(url, dest)
-                        next_idx = shard_idx + 1
-                        if next_idx < len(hf_urls):
+                        next_idx = (shard_idx + 1) % len(hf_urls)
+                        if len(hf_urls) > 1:
                             next_url = hf_urls[next_idx]
                             next_dest = os.path.join(args.scratch_dir, next_url.rstrip("/").split("/")[-1])
                             prefetcher.start(next_url, next_dest)

@@ -22,6 +22,28 @@ __device__ __forceinline__ float clamp_crelu_fp16_safe(float x) {
     return fminf(fmaxf(x, 6.103515625e-5f), 0.99951171875f);
 }
 
+__global__ void fuse_w1_fp16_kernel(
+    const float4* __restrict__ w1_main,
+    const float4* __restrict__ w1_fact,
+    __half2* __restrict__ w1_fp16,
+    int total_f4,
+    int fact_f4
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_f4) return;
+    float4 m = w1_main[idx];
+    if (w1_fact != nullptr) {
+        const float4 f = w1_fact[idx % fact_f4];
+        m.x += f.x;
+        m.y += f.y;
+        m.z += f.z;
+        m.w += f.w;
+    }
+    const size_t out_off = (size_t)idx * 2;
+    w1_fp16[out_off]     = __float22half2_rn(make_float2(m.x, m.y));
+    w1_fp16[out_off + 1] = __float22half2_rn(make_float2(m.z, m.w));
+}
+
 __global__ void ft_pairwise_psqt_fwd_kernel(
     const int16_t* __restrict__ idx_us,
     const int16_t* __restrict__ idx_them,
@@ -182,13 +204,15 @@ __global__ void ft_pairwise_psqt_bwd_kernel(
             const size_t sav_off = ((size_t)persp * B + pos) * h1;
             const float c0 = __half2float(saved_acc[sav_off + j]);
             const float c1 = __half2float(saved_acc[sav_off + half + j]);
-            if (c0 <= 0.0f && c1 <= 0.0f) continue;
+            const bool m0 = (c0 > 0.0f && c0 < 1.0f);
+            const bool m1 = (c1 > 0.0f && c1 < 1.0f);
+            if (!((m0 && c1 > 0.0f) || (m1 && c0 > 0.0f))) continue;
 
             const float df = grad_ft_out[(size_t)pos * h1 + (size_t)persp * half + j];
             if (df == 0.0f) continue;
 
-            const float d0 = (c0 > 0.0f && c0 < 1.0f) ? (df * c1) : 0.0f;
-            const float d1 = (c1 > 0.0f && c1 < 1.0f) ? (df * c0) : 0.0f;
+            const float d0 = (m0 && c1 > 0.0f) ? (df * c1) : 0.0f;
+            const float d1 = (m1 && c0 > 0.0f) ? (df * c0) : 0.0f;
 
             const int n = s_n[t];
             if (d0 != 0.0f) {
@@ -207,6 +231,35 @@ __global__ void ft_pairwise_psqt_bwd_kernel(
         if (gb_lo != 0.0f) atomicAdd(&grad_b1[j], gb_lo);
         if (gb_hi != 0.0f) atomicAdd(&grad_b1[half + j], gb_hi);
     }
+}
+
+torch::Tensor fuse_w1_fp16(torch::Tensor w1_main, torch::Tensor w1_fact) {
+    TORCH_CHECK(w1_main.is_cuda() && w1_main.dtype() == torch::kFloat32 && w1_main.is_contiguous());
+    const int inp = (int)w1_main.size(0);
+    const int h1 = (int)w1_main.size(1);
+    TORCH_CHECK((h1 & 31) == 0, "h1 must be divisible by 32");
+    const bool has_fact = w1_fact.defined() && w1_fact.numel() > 0;
+    const float4* fact_ptr = nullptr;
+    int fact_f4 = 1;
+    if (has_fact) {
+        TORCH_CHECK(w1_fact.is_cuda() && w1_fact.dtype() == torch::kFloat32 && w1_fact.is_contiguous());
+        TORCH_CHECK(w1_fact.size(0) == 768 && w1_fact.size(1) == h1 && (inp % 768) == 0);
+        fact_ptr = reinterpret_cast<const float4*>(w1_fact.data_ptr<float>());
+        fact_f4 = (768 * h1) >> 2;
+    }
+    auto out = torch::empty({inp, h1}, torch::TensorOptions().dtype(torch::kFloat16).device(w1_main.device()));
+    const int total_f4 = (inp * h1) >> 2;
+    const int threads = 256;
+    const int blocks = (total_f4 + threads - 1) / threads;
+    fuse_w1_fp16_kernel<<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<const float4*>(w1_main.data_ptr<float>()),
+        fact_ptr,
+        reinterpret_cast<__half2*>(out.data_ptr<at::Half>()),
+        total_f4,
+        fact_f4
+    );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
 }
 
 std::vector<torch::Tensor> ft_pairwise_psqt_fwd(
@@ -328,6 +381,7 @@ std::vector<torch::Tensor> ft_pairwise_psqt_bwd(
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("fuse_w1_fp16", &fuse_w1_fp16, "C0NNUE06 Fused w1_main + w1_fact -> FP16");
     m.def("fwd", &ft_pairwise_psqt_fwd, "C0NNUE06 Fused FT + Pairwise CReLU + PSQT Forward");
     m.def("bwd", &ft_pairwise_psqt_bwd, "C0NNUE06 Fused FT + Pairwise CReLU + PSQT Backward");
 }
