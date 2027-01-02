@@ -1,4 +1,5 @@
 #![cfg_attr(target_arch = "wasm32", no_std)]
+#![cfg_attr(all(target_arch = "wasm32", feature = "wasm-smp"), feature(stdarch_wasm_atomic_wait))]
 
 pub mod attacks;
 pub mod board;
