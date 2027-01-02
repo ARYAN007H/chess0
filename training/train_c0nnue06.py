@@ -190,7 +190,7 @@ def validate_shard_file(path: str) -> bool:
         return False
 
 
-def safe_download_shard(url: str, dest: str) -> None:
+def safe_download_shard(url: str, dest: str, proc_holder: Optional[List[Optional[subprocess.Popen]]] = None) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(dest)) or ".", exist_ok=True)
     if validate_shard_file(dest):
         return
@@ -211,7 +211,16 @@ def safe_download_shard(url: str, dest: str) -> None:
         part,
         url,
     ]
-    subprocess.run(cmd, check=True)
+    p = subprocess.Popen(cmd)
+    if proc_holder is not None:
+        proc_holder[0] = p
+    try:
+        rc = p.wait()
+    finally:
+        if proc_holder is not None and proc_holder[0] is p:
+            proc_holder[0] = None
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd)
     if not validate_shard_file(part):
         try:
             os.remove(part)
@@ -318,11 +327,12 @@ class ShardedFeederLib:
 class PinnedRingPrefetcher:
     """Zero-copy persistent pinned host ring buffer with per-slot CUDA events."""
 
-    def __init__(self, feeder: ShardedFeederLib, ptr, batch: int, use_cuda: bool, slots: int = 4):
+    def __init__(self, feeder: ShardedFeederLib, ptr, batch: int, use_cuda: bool, device_index: int = 0, slots: int = 4):
         self.feeder = feeder
         self.ptr = ptr
         self.batch = batch
         self.use_cuda = use_cuda
+        self.device_index = device_index
         self.slots = slots
         self.free_q: queue.Queue = queue.Queue(maxsize=slots)
         self.ready_q: queue.Queue = queue.Queue(maxsize=slots)
@@ -349,6 +359,8 @@ class PinnedRingPrefetcher:
 
     def _run(self) -> None:
         try:
+            if self.use_cuda:
+                torch.cuda.set_device(self.device_index)
             while not self.stop.is_set():
                 try:
                     slot = self.free_q.get(timeout=0.05)
@@ -359,7 +371,7 @@ class PinnedRingPrefetcher:
                     ev.synchronize()
                 t_fu, t_ft, t_ob, t_cp, t_wdl, np_fu, np_ft, np_ob, np_cp, np_wdl = self.bufs[slot]
                 n = self.feeder.next_batch(self.ptr, self.batch, np_fu, np_ft, np_ob, np_cp, np_wdl)
-                if n <= 0:
+                if n < self.batch:
                     self.free_q.put(slot)
                     break
                 item = (slot, t_fu[:n], t_ft[:n], t_ob[:n], t_cp[:n], t_wdl[:n])
@@ -408,6 +420,7 @@ class AsyncShardPrefetcher:
         self._thread: Optional[threading.Thread] = None
         self._target_dest: Optional[str] = None
         self._err: Optional[BaseException] = None
+        self._proc_holder: List[Optional[subprocess.Popen]] = [None]
 
     def start(self, url: str, dest: str) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -425,7 +438,7 @@ class AsyncShardPrefetcher:
 
         def _dl():
             try:
-                safe_download_shard(url, dest)
+                safe_download_shard(url, dest, self._proc_holder)
             except BaseException as e:
                 self._err = e
 
@@ -449,6 +462,12 @@ class AsyncShardPrefetcher:
             return False
 
     def close(self) -> None:
+        p = self._proc_holder[0]
+        if p is not None and p.poll() is None:
+            try:
+                p.terminate()
+            except OSError:
+                pass
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=2.0)
 
@@ -899,15 +918,21 @@ def train_streaming(args) -> None:
     start_pass_idx = 0
     resume_opt = None
     resume_ema = None
+    resume_scaler = None
     if args.resume:
-        ckpt = torch.load(args.resume, map_location=dev)
+        try:
+            ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
+        except TypeError:
+            ckpt = torch.load(args.resume, map_location="cpu")
         base_model.load_state_dict(ckpt["model"])
         resume_opt = ckpt.get("opt")
         resume_ema = ckpt.get("ema")
+        resume_scaler = ckpt.get("scaler")
         start_step = int(ckpt.get("step", 0))
         positions_seen = int(ckpt.get("positions_seen", 0))
         start_shard_idx = int(ckpt.get("shard_idx", 0))
         start_pass_idx = int(ckpt.get("pass_idx", 0))
+        del ckpt
         if is_main:
             print(f"resumed C0NNUE06 checkpoint: {args.resume} (step={start_step}, pos={positions_seen:,})", flush=True)
 
@@ -943,11 +968,17 @@ def train_streaming(args) -> None:
         opt = torch.optim.AdamW(adamw_param_groups_v6(base_model, args.weight_decay), **adamw_kwargs)
     if resume_opt is not None:
         opt.load_state_dict(resume_opt)
+        del resume_opt
 
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    scaler = torch.amp.GradScaler("cuda", init_scale=512.0, growth_interval=2000, enabled=use_amp)
+    if resume_scaler is not None and use_amp:
+        scaler.load_state_dict(resume_scaler)
+    del resume_scaler
+
     ema = WeightEMA(base_model, args.ema_decay) if args.ema_decay > 0.0 else None
     if ema is not None and resume_ema is not None:
         ema.load_state_dict(resume_ema, dev)
+    del resume_ema
 
     feeder_lib = args.feeder_lib or default_feeder_lib()
     if not feeder_lib:
@@ -967,6 +998,7 @@ def train_streaming(args) -> None:
     total_steps = max(1, (target // eff_global_batch) if target else 1_000_000)
     step = start_step
     super_seen = 0
+    ckpt_seen = 0
     stream_cursor = {"shard_idx": start_shard_idx, "pass_idx": start_pass_idx}
 
     def current_lr(step_i: int, total: int) -> float:
@@ -1012,6 +1044,7 @@ def train_streaming(args) -> None:
             "model": {k: v.detach().cpu().clone() for k, v in base_model.state_dict().items()},
             "ema": ema.state_dict() if ema is not None else None,
             "opt": opt.state_dict(),
+            "scaler": scaler.state_dict() if use_amp else None,
             "step": step_i,
             "positions_seen": seen,
             "shard_idx": int(stream_cursor["shard_idx"]),
@@ -1032,7 +1065,7 @@ def train_streaming(args) -> None:
         )
 
     def run_paths(paths: List[str]) -> bool:
-        nonlocal step, positions_seen, super_seen
+        nonlocal step, positions_seen, super_seen, ckpt_seen
         seed = (args.seed + rank * 10007 + step) if world_size > 1 else (args.seed + step)
         ptr = feeder.create(
             paths,
@@ -1044,7 +1077,7 @@ def train_streaming(args) -> None:
             rank=rank,
             world_size=world_size,
         )
-        pref = PinnedRingPrefetcher(feeder, ptr, per_rank_batch, use_cuda, slots=4)
+        pref = PinnedRingPrefetcher(feeder, ptr, per_rank_batch, use_cuda, device_index=local_rank, slots=4)
         try:
             model.train()
             t0 = time.perf_counter()
@@ -1122,6 +1155,7 @@ def train_streaming(args) -> None:
                 global_bs = bs * world_size
                 positions_seen += global_bs
                 super_seen += global_bs
+                ckpt_seen += global_bs
                 micro_i += 1
 
                 if is_sync_micro:
@@ -1129,16 +1163,18 @@ def train_streaming(args) -> None:
                     if use_amp:
                         scaler.step(opt)
                         scaler.update()
+                        if (step & 63) == 0 and scaler.get_scale() > 2048.0:
+                            scaler.update(2048.0)
                     else:
                         opt.step()
                     opt.zero_grad(set_to_none=True)
                     micro_i = 0
                     step += 1
 
+                    if (step & 3) == 0 and ema is not None:
+                        ema.update(base_model)
                     if (step & 15) == 0:
                         base_model.clamp_weights_()
-                        if ema is not None:
-                            ema.update(base_model)
 
                     if super_seen >= args.superbatch_size:
                         base_model.clamp_weights_()
@@ -1152,8 +1188,10 @@ def train_streaming(args) -> None:
                                 f"feeder raw={raw_p * world_size:,} kept={kept_p * world_size:,}",
                                 flush=True,
                             )
-                        export_weights()
-                        save_checkpoint(step, positions_seen)
+                        if ckpt_seen >= args.checkpoint_every:
+                            export_weights()
+                            save_checkpoint(step, positions_seen)
+                            ckpt_seen = 0
                         loss_acc.zero_()
                         seen = 0
                         super_seen = 0
@@ -1253,7 +1291,7 @@ def main() -> None:
     ap.add_argument("--wdl-scale", type=float, default=400.0)
     ap.add_argument("--loss-power", type=float, default=2.6)
     ap.add_argument("--weight-decay", type=float, default=0.005)
-    ap.add_argument("--ema-decay", type=float, default=0.999)
+    ap.add_argument("--ema-decay", type=float, default=0.995)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out", default="c0nnue06.bin")
     ap.add_argument("--parity-check", action="store_true")
@@ -1264,6 +1302,7 @@ def main() -> None:
     ap.add_argument("--scratch-dir", default="/kaggle/tmp/hf_shards")
     ap.add_argument("--total-positions", type=int, default=0)
     ap.add_argument("--superbatch-size", type=int, default=100_000_000)
+    ap.add_argument("--checkpoint-every", type=int, default=500_000_000)
     ap.add_argument("--max-hours", type=float, default=11.0)
     ap.add_argument("--feeder-threads", type=int, default=4)
     ap.add_argument("--reservoir", type=int, default=524_288)

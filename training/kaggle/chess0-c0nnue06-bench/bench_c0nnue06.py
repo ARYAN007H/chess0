@@ -90,10 +90,11 @@ def main() -> None:
 
     def bench_gpu(use_cuda_kern: bool, bsz: int = 16384, accum: int = 2, steps: int = 30) -> float:
         m = t6.C0NNUE06(inp=24576, h1=1024, buckets=8, use_psqt=True, use_factorizer=True, use_cuda_kernel=use_cuda_kern).to(dev)
+        torch.cuda.reset_peak_memory_stats(dev)
         if use_cuda_kern:
             m.attach_cuda_ext(ext)
         opt = torch.optim.AdamW(t6.adamw_param_groups_v6(m, 0.005), lr=1.2e-3, fused=True)
-        scaler = torch.amp.GradScaler("cuda")
+        scaler = torch.amp.GradScaler("cuda", init_scale=512.0, growth_interval=2000)
         idx_us = torch.full((bsz, 32), 24576, dtype=torch.int16, device=dev)
         idx_th = torch.full((bsz, 32), 24576, dtype=torch.int16, device=dev)
         # Realistic ~20 active pieces/pos
@@ -206,7 +207,7 @@ def main() -> None:
         env=env,
     )
     # Verify resume works cleanly without deadlock!
-    run(
+    py_final = run(
         f"{launcher} {REPO_DIR}/training/train_c0nnue06.py "
         f"--binpack {BENCH_BINPACK} --feeder-lib {feeder_lib} "
         f"--scratch-dir /kaggle/tmp --features halfk32 --h1 1024 --buckets 8 "
@@ -218,6 +219,9 @@ def main() -> None:
     )
     rs_final = run(f"{chess0_cli} nnue-parity {out_bin}", cwd=REPO_DIR, env=env)
     assert "LAZY_PARITY_OK" in rs_final
+    py_vals_final = [int(m.group(1)) for m in re.finditer(r"^PY_PARITY\s+(-?\d+)\s+\|", py_final, re.M)]
+    rs_vals_final = [int(m.group(1)) for m in re.finditer(r"^PARITY\s+(-?\d+)\s+\|", rs_final, re.M)]
+    assert len(py_vals_final) == 5 and py_vals_final == rs_vals_final, f"FINAL PARITY MISMATCH: py={py_vals_final} rs={rs_vals_final}"
     print("PROOF 5 PASS [2xT4 DDP E2E + Clean EOF + Resume + Post-Train Rust 0-cp Parity]: ALL GREEN!", flush=True)
 
 

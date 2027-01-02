@@ -14,6 +14,13 @@
 
 constexpr int MAX_FEATS = 32;
 constexpr int TILE_B = 8;
+__device__ __forceinline__ float clamp_crelu_fp16_safe(float x) {
+    if (x <= 0.0f) return 0.0f;
+    if (x >= 1.0f) return 1.0f;
+    // Keep strictly open-interval (0, 1) activations strictly inside (0, 1) after FP16 rounding
+    // so backward's (c > 0.0f && c < 1.0f) CReLU derivative mask is 100% exact!
+    return fminf(fmaxf(x, 6.103515625e-5f), 0.99951171875f);
+}
 
 __global__ void ft_pairwise_psqt_fwd_kernel(
     const int16_t* __restrict__ idx_us,
@@ -78,13 +85,15 @@ __global__ void ft_pairwise_psqt_fwd_kernel(
             a1.x += w1.x;
             a1.y += w1.y;
         }
+        float2 s0 = make_float2(clamp_crelu_fp16_safe(a0.x), clamp_crelu_fp16_safe(a0.y));
+        float2 s1 = make_float2(clamp_crelu_fp16_safe(a1.x), clamp_crelu_fp16_safe(a1.y));
         a0.x = fminf(fmaxf(a0.x, 0.0f), 1.0f);
         a0.y = fminf(fmaxf(a0.y, 0.0f), 1.0f);
         a1.x = fminf(fmaxf(a1.x, 0.0f), 1.0f);
         a1.y = fminf(fmaxf(a1.y, 0.0f), 1.0f);
 
-        sav_h2[j] = __float22half2_rn(a0);
-        sav_h2[half2_cnt + j] = __float22half2_rn(a1);
+        sav_h2[j] = __float22half2_rn(s0);
+        sav_h2[half2_cnt + j] = __float22half2_rn(s1);
         out_h2[j] = __float22half2_rn(make_float2(a0.x * a1.x, a0.y * a1.y));
     }
 
@@ -238,7 +247,7 @@ std::vector<torch::Tensor> ft_pairwise_psqt_fwd(
     auto saved_acc = torch::empty({2 * B, h1}, torch::TensorOptions().dtype(torch::kFloat16).device(idx_us.device()));
 
     const int half2_cnt = h1 >> 2;
-    const int threads = min(256, half2_cnt);
+    const int threads = max(32, min(256, half2_cnt));
     dim3 grid(B, 2);
     dim3 block(threads);
 
@@ -257,6 +266,7 @@ std::vector<torch::Tensor> ft_pairwise_psqt_fwd(
         h1,
         buckets
     );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 
     return {ft_out, saved_acc, psqt_persp};
 }
@@ -312,6 +322,7 @@ std::vector<torch::Tensor> ft_pairwise_psqt_bwd(
         h1,
         buckets
     );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 
     return {grad_w1, grad_b1, grad_psqt};
 }
