@@ -99,7 +99,7 @@ __global__ void ft_pairwise_psqt_fwd_kernel(
 }
 
 __global__ void ft_pairwise_psqt_bwd_kernel(
-    const __half* __restrict__ grad_ft_out,
+    const float* __restrict__ grad_ft_out,
     const __half* __restrict__ saved_acc,
     const int16_t* __restrict__ idx_us,
     const int16_t* __restrict__ idx_them,
@@ -175,7 +175,7 @@ __global__ void ft_pairwise_psqt_bwd_kernel(
             const float c1 = __half2float(saved_acc[sav_off + half + j]);
             if (c0 <= 0.0f && c1 <= 0.0f) continue;
 
-            const float df = __half2float(grad_ft_out[(size_t)pos * h1 + (size_t)persp * half + j]);
+            const float df = grad_ft_out[(size_t)pos * h1 + (size_t)persp * half + j];
             if (df == 0.0f) continue;
 
             const float d0 = (c0 > 0.0f && c0 < 1.0f) ? (df * c1) : 0.0f;
@@ -272,7 +272,7 @@ std::vector<torch::Tensor> ft_pairwise_psqt_bwd(
     int h1,
     int buckets
 ) {
-    auto g_ft = grad_ft_out.contiguous().to(torch::kFloat16);
+    auto g_ft = grad_ft_out.contiguous().to(torch::kFloat32);
     const int B = (int)idx_us.size(0);
     auto opts = torch::TensorOptions().dtype(torch::kFloat32).device(idx_us.device());
     auto grad_w1 = torch::zeros({inp, h1}, opts);
@@ -298,7 +298,7 @@ std::vector<torch::Tensor> ft_pairwise_psqt_bwd(
     dim3 block(threads);
 
     ft_pairwise_psqt_bwd_kernel<<<grid, block, 0, at::cuda::getCurrentCUDAStream()>>>(
-        reinterpret_cast<const __half*>(g_ft.data_ptr<at::Half>()),
+        g_ft.data_ptr<float>(),
         reinterpret_cast<const __half*>(saved_acc.data_ptr<at::Half>()),
         idx_us.data_ptr<int16_t>(),
         idx_them.data_ptr<int16_t>(),

@@ -621,17 +621,30 @@ def verify_cuda_kernel(ext, device: torch.device, h1: int = 1024) -> bool:
         y_cu = m_cu(idx_us, idx_th, bkt)
         fwd_diff = float((y_ref - y_cu).abs().max().item())
 
-        ((y_ref - target) ** 2).mean().backward()
-        ((y_cu - target) ** 2).mean().backward()
+        t_wdl = torch.sigmoid(target / 400.0)
+        loss_ref = torch.mean(torch.abs(torch.sigmoid(y_ref / 400.0) - t_wdl).pow(2.6))
+        loss_cu = torch.mean(torch.abs(torch.sigmoid(y_cu / 400.0) - t_wdl).pow(2.6))
+        loss_ref.backward()
+        loss_cu.backward()
 
         max_g = 0.0
+        max_rel = 0.0
+        worst_name = ""
+        worst_mag = 0.0
         for (n1, p1), (_, p2) in zip(m_ref.named_parameters(), m_cu.named_parameters()):
             assert p1.grad is not None and p2.grad is not None, f"missing grad for {n1}"
             d = float((p1.grad - p2.grad).abs().max().item())
-            max_g = max(max_g, d)
-        ok = math.isfinite(fwd_diff) and math.isfinite(max_g) and fwd_diff < 0.25 and max_g < 0.05
+            mag = float(p1.grad.abs().max().item())
+            rel = d / max(mag, 1e-6)
+            if d > max_g:
+                max_g = d
+                max_rel = rel
+                worst_name = n1
+                worst_mag = mag
+        ok = math.isfinite(fwd_diff) and math.isfinite(max_g) and fwd_diff < 0.05 and max_g < 0.01 and max_rel < 0.02
         print(
-            f"CUDA_SELFTEST ({'PASS' if ok else 'FAIL'}): fwd_max_cp_diff={fwd_diff:.5f}, max_grad_diff={max_g:.6f}",
+            f"CUDA_SELFTEST ({'PASS' if ok else 'FAIL'}): fwd_max_cp_diff={fwd_diff:.5f}, "
+            f"max_grad_diff={max_g:.6f} (param={worst_name}, mag={worst_mag:.6f}, rel={max_rel:.5f})",
             flush=True,
         )
         return ok
