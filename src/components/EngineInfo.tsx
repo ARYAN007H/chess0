@@ -4,6 +4,7 @@ import type { MultiPvLine } from '../engine/search';
 import type { EngineBackend } from '../engine/rustWasm';
 
 const BACKEND_LABELS: Record<EngineBackend, string> = {
+  'rust-wasm-relaxed-simd-smp': 'Rust WASM Relaxed SMP',
   'rust-wasm-simd-smp': 'Rust WASM SMP',
   'rust-wasm-simd': 'Rust WASM SIMD',
   'rust-wasm-scalar': 'Rust WASM',

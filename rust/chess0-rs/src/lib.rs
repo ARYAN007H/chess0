@@ -167,121 +167,83 @@ static WORKER_STACKS: SyncCell<[AlignedWorkerStack; MAX_WASM_THREADS]> = SyncCel
 
 #[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
 #[repr(C, align(64))]
-struct SmpControl {
-    cmd_seq: AtomicU32,        // word 0: monotonic wake counter (futex wait/notify target)
-    external_stop: AtomicU32,  // word 1: written by JS main thread (0 = run, 1 = abort)
-    external_gen: AtomicU32,   // word 2: written by JS main thread (monotonic search gen)
-    helper_stop: AtomicU32,    // word 3: written by leader to stop helpers on search end
-    active_helpers: AtomicU32, // word 4: exact join barrier (futex wait/notify target)
-    shutdown: AtomicU32,       // word 5: written by JS main thread on terminate()
-    cmd_mask: AtomicU32,       // word 6: bitmask of helpers participating in cmd_seq
-    cmd_max_depth: AtomicU32,  // word 7: max_depth for current search
-    cmd_gen: AtomicU32,        // word 8: expected_gen for current search
-    reset_seq: AtomicU32,      // word 9: bumped by leader on new_game/reset
+struct ThreadSlotCtrl {
+    wake_seq: AtomicU32, // +0: dedicated per-helper futex wait/notify target
+    online: AtomicU32,   // +1: 1 once helper entered wasm_helper_loop
+    nodes_lo: AtomicU32, // +2: published low 32 bits of thread nodes
+    nodes_hi: AtomicU32, // +3: published high 32 bits of thread nodes
+    _pad: [u32; 12],     // pad to exact 64-byte cache line (16 u32 words)
 }
 
 #[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
-static SMP_CTRL: SmpControl = SmpControl {
-    cmd_seq: AtomicU32::new(0),
-    external_stop: AtomicU32::new(0),
-    external_gen: AtomicU32::new(0),
-    helper_stop: AtomicU32::new(0),
-    active_helpers: AtomicU32::new(0),
-    shutdown: AtomicU32::new(0),
-    cmd_mask: AtomicU32::new(0),
-    cmd_max_depth: AtomicU32::new(0),
-    cmd_gen: AtomicU32::new(0),
-    reset_seq: AtomicU32::new(0),
-};
-
-#[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
-#[repr(C, align(64))]
-struct AlignedNodeCounter {
-    lo: AtomicU32,
-    hi: AtomicU32,
-}
-
-#[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
-impl AlignedNodeCounter {
+impl ThreadSlotCtrl {
     const fn zeroed() -> Self {
         Self {
-            lo: AtomicU32::new(0),
-            hi: AtomicU32::new(0),
+            wake_seq: AtomicU32::new(0),
+            online: AtomicU32::new(0),
+            nodes_lo: AtomicU32::new(0),
+            nodes_hi: AtomicU32::new(0),
+            _pad: [0; 12],
         }
     }
 }
 
 #[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
-static THREAD_NODES: [AlignedNodeCounter; MAX_WASM_THREADS] = [
-    AlignedNodeCounter::zeroed(),
-    AlignedNodeCounter::zeroed(),
-    AlignedNodeCounter::zeroed(),
-    AlignedNodeCounter::zeroed(),
-    AlignedNodeCounter::zeroed(),
-    AlignedNodeCounter::zeroed(),
-    AlignedNodeCounter::zeroed(),
-    AlignedNodeCounter::zeroed(),
-];
-
-#[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
-static HELPER_ONLINE: [AtomicU32; MAX_WASM_THREADS] = [
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-];
-
-#[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
-struct SharedRoot {
-    board: Board,
-    hashes: [u64; WORKER_HIST],
-    hash_len: usize,
+#[repr(C, align(64))]
+struct SmpControl {
+    // Cache line 0 (i32 words 0..15)
+    external_stop: AtomicU32,  // word 0: written by JS main thread (0 = run, 1 = abort)
+    external_gen: AtomicU32,   // word 1: written by JS main thread (monotonic search gen)
+    helper_stop: AtomicU32,    // word 2: written by leader to stop helpers on search end
+    active_helpers: AtomicU32, // word 3: exact join barrier (futex wait/notify target)
+    shutdown: AtomicU32,       // word 4: written by JS main thread on terminate()
+    cmd_max_depth: AtomicU32,  // word 5: max_depth for current search
+    cmd_gen: AtomicU32,        // word 6: expected_gen for current search
+    reset_seq: AtomicU32,      // word 7: bumped by leader on new_game/reset
+    _pad0: [u32; 8],           // words 8..15 -> exact 64-byte cache line 0
+    // Cache lines 1..8 (starting at word 16, stride 16 i32s per thread)
+    threads: [ThreadSlotCtrl; MAX_WASM_THREADS],
 }
 
 #[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
-static SHARED_ROOT: SyncCell<SharedRoot> = SyncCell::new(SharedRoot {
-    board: Board {
-        pieces: [0; 6],
-        colors: [0; 2],
-        mailbox: [0; 64],
-        hash: 0,
-        pawn_hash: 0,
-        non_pawn_hash: [0; 2],
-        minor_hash: 0,
-        major_hash: 0,
-        stm: 0,
-        castling: 0,
-        ep_sq: 0,
-        _pad: 0,
-        halfmove: 0,
-        _pad2: 0,
-    },
-    hashes: [0; WORKER_HIST],
-    hash_len: 0,
-});
+static SMP_CTRL: SmpControl = SmpControl {
+    external_stop: AtomicU32::new(0),
+    external_gen: AtomicU32::new(0),
+    helper_stop: AtomicU32::new(0),
+    active_helpers: AtomicU32::new(0),
+    shutdown: AtomicU32::new(0),
+    cmd_max_depth: AtomicU32::new(0),
+    cmd_gen: AtomicU32::new(0),
+    reset_seq: AtomicU32::new(0),
+    _pad0: [0; 8],
+    threads: [
+        ThreadSlotCtrl::zeroed(),
+        ThreadSlotCtrl::zeroed(),
+        ThreadSlotCtrl::zeroed(),
+        ThreadSlotCtrl::zeroed(),
+        ThreadSlotCtrl::zeroed(),
+        ThreadSlotCtrl::zeroed(),
+        ThreadSlotCtrl::zeroed(),
+        ThreadSlotCtrl::zeroed(),
+    ],
+};
 
 #[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
 #[inline(always)]
 pub(crate) fn smp_publish_nodes(tid: usize, nodes: u64) {
     if tid < MAX_WASM_THREADS {
-        THREAD_NODES[tid]
-            .lo
-            .store((nodes & 0xFFFF_FFFF) as u32, Ordering::Relaxed);
-        THREAD_NODES[tid]
-            .hi
-            .store((nodes >> 32) as u32, Ordering::Relaxed);
+        let tc = &SMP_CTRL.threads[tid];
+        tc.nodes_lo.store((nodes & 0xFFFF_FFFF) as u32, Ordering::Relaxed);
+        tc.nodes_hi.store((nodes >> 32) as u32, Ordering::Relaxed);
     }
 }
 
 #[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
 #[inline(always)]
 fn smp_read_nodes(tid: usize) -> u64 {
-    let lo = THREAD_NODES[tid].lo.load(Ordering::Relaxed) as u64;
-    let hi = THREAD_NODES[tid].hi.load(Ordering::Relaxed) as u64;
+    let tc = &SMP_CTRL.threads[tid];
+    let lo = tc.nodes_lo.load(Ordering::Relaxed) as u64;
+    let hi = tc.nodes_hi.load(Ordering::Relaxed) as u64;
     (hi << 32) | lo
 }
 
@@ -300,7 +262,9 @@ fn smp_sum_nodes(leader_nodes: u64) -> u64 {
 #[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
 #[inline(always)]
 fn smp_leader_should_stop() -> bool {
-    if SMP_CTRL.external_stop.load(Ordering::Relaxed) != 0 {
+    if SMP_CTRL.external_stop.load(Ordering::Relaxed) != 0
+        || SMP_CTRL.shutdown.load(Ordering::Relaxed) != 0
+    {
         return true;
     }
     let expected = SMP_CTRL.cmd_gen.load(Ordering::Relaxed);
@@ -312,6 +276,7 @@ fn smp_leader_should_stop() -> bool {
 fn smp_helper_should_stop() -> bool {
     if SMP_CTRL.helper_stop.load(Ordering::Relaxed) != 0
         || SMP_CTRL.external_stop.load(Ordering::Relaxed) != 0
+        || SMP_CTRL.shutdown.load(Ordering::Relaxed) != 0
     {
         return true;
     }
@@ -340,6 +305,18 @@ pub extern "C" fn wasm_is_shared_smp() -> u32 {
         1
     }
     #[cfg(not(all(target_arch = "wasm32", feature = "wasm-smp")))]
+    {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_has_relaxed_simd() -> u32 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+    {
+        1
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "relaxed-simd")))]
     {
         0
     }
@@ -608,7 +585,7 @@ pub extern "C" fn wasm_search(max_depth: i32, movetime_ms: u32, multi_pv: u32) -
 pub extern "C" fn wasm_smp_ctrl_ptr() -> *mut u32 {
     #[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
     {
-        &SMP_CTRL.cmd_seq as *const AtomicU32 as *mut u32
+        &SMP_CTRL.external_stop as *const AtomicU32 as *mut u32
     }
     #[cfg(not(all(target_arch = "wasm32", feature = "wasm-smp")))]
     {
@@ -623,7 +600,7 @@ pub extern "C" fn wasm_smp_registered_helpers() -> u32 {
         let mut count = 0u32;
         let mut t = 1usize;
         while t < MAX_WASM_THREADS {
-            if HELPER_ONLINE[t].load(Ordering::Acquire) != 0 {
+            if SMP_CTRL.threads[t].online.load(Ordering::Acquire) != 0 {
                 count += 1;
             }
             t += 1;
@@ -649,8 +626,8 @@ pub extern "C" fn wasm_smp_total_nodes() -> u64 {
 }
 
 /// Persistent WASM-native Futex helper worker loop (`tid` in 1..MAX_WASM_THREADS).
-/// Parks inside `memory.atomic.wait32` with zero JS postMessage overhead and zero
-/// JS boundary crossings during search. Exits cleanly when `SMP_CTRL.shutdown != 0`.
+/// Each helper parks on its own cache-line-isolated `wake_seq` futex (zero spurious
+/// wakeups, zero ABA race, zero JS postMessage overhead).
 #[no_mangle]
 pub extern "C" fn wasm_helper_loop(tid: u32) {
     #[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
@@ -664,19 +641,20 @@ pub extern "C" fn wasm_helper_loop(tid: u32) {
         eng.init();
         eng.external_stop = Some(smp_helper_should_stop);
 
-        let mut last_seq = SMP_CTRL.cmd_seq.load(Ordering::Acquire);
+        let tc = &SMP_CTRL.threads[t];
+        let mut last_seq = tc.wake_seq.load(Ordering::Acquire);
         let mut last_reset = SMP_CTRL.reset_seq.load(Ordering::Acquire);
-        HELPER_ONLINE[t].store(1, Ordering::Release);
+        tc.online.store(1, Ordering::Release);
 
         loop {
             if SMP_CTRL.shutdown.load(Ordering::Acquire) != 0 {
                 break;
             }
-            let seq = SMP_CTRL.cmd_seq.load(Ordering::Acquire);
+            let seq = tc.wake_seq.load(Ordering::Acquire);
             if seq == last_seq {
                 unsafe {
                     core::arch::wasm32::memory_atomic_wait32(
-                        &SMP_CTRL.cmd_seq as *const AtomicU32 as *mut i32,
+                        &tc.wake_seq as *const AtomicU32 as *mut i32,
                         seq as i32,
                         -1,
                     );
@@ -687,10 +665,6 @@ pub extern "C" fn wasm_helper_loop(tid: u32) {
 
             if SMP_CTRL.shutdown.load(Ordering::Acquire) != 0 {
                 break;
-            }
-            let mask = SMP_CTRL.cmd_mask.load(Ordering::Acquire);
-            if (mask & (1u32 << t)) == 0 {
-                continue;
             }
 
             let cur_reset = SMP_CTRL.reset_seq.load(Ordering::Acquire);
@@ -749,7 +723,7 @@ pub extern "C" fn wasm_helper_loop(tid: u32) {
             }
         }
 
-        HELPER_ONLINE[t].store(0, Ordering::Release);
+        tc.online.store(0, Ordering::Release);
     }
     #[cfg(not(all(target_arch = "wasm32", feature = "wasm-smp")))]
     {
@@ -758,10 +732,6 @@ pub extern "C" fn wasm_helper_loop(tid: u32) {
 }
 
 /// Leader entry point for WASM-native Futex Lazy SMP search (`tid = 0`).
-/// Publishes root position in shared linear memory, wakes up to `helper_threads`
-/// parked Rust helpers via `memory.atomic.notify`, streams live aggregate SMP NPS
-/// through `js_on_info`, stops helpers and joins the exact `active_helpers == 0`
-/// futex barrier before returning total aggregate nodes.
 #[no_mangle]
 pub extern "C" fn wasm_search_smp(
     max_depth: i32,
@@ -802,15 +772,16 @@ pub extern "C" fn wasm_search_smp(
         }
 
         let max_h = (helper_threads as usize).min(MAX_WASM_THREADS - 1);
-        let mut mask = 0u32;
+        let mut selected = [false; MAX_WASM_THREADS];
+        let mut helper_count = 0u32;
         let mut t = 1usize;
         while t <= max_h {
-            if HELPER_ONLINE[t].load(Ordering::Acquire) != 0 {
-                mask |= 1u32 << t;
+            if SMP_CTRL.threads[t].online.load(Ordering::Acquire) != 0 {
+                selected[t] = true;
+                helper_count += 1;
             }
             t += 1;
         }
-        let helper_count = mask.count_ones();
 
         if helper_count > 0 {
             unsafe {
@@ -822,17 +793,23 @@ pub extern "C" fn wasm_search_smp(
                 root.hash_len = hlen;
             }
             SMP_CTRL.helper_stop.store(0, Ordering::Release);
-            SMP_CTRL.cmd_mask.store(mask, Ordering::Release);
             SMP_CTRL
                 .cmd_max_depth
                 .store(max_depth.max(0) as u32, Ordering::Release);
             SMP_CTRL.active_helpers.store(helper_count, Ordering::Release);
-            SMP_CTRL.cmd_seq.fetch_add(1, Ordering::AcqRel);
-            unsafe {
-                core::arch::wasm32::memory_atomic_notify(
-                    &SMP_CTRL.cmd_seq as *const AtomicU32 as *mut i32,
-                    helper_count,
-                );
+            let mut k = 1usize;
+            while k <= max_h {
+                if selected[k] {
+                    let wake = &SMP_CTRL.threads[k].wake_seq;
+                    wake.fetch_add(1, Ordering::AcqRel);
+                    unsafe {
+                        core::arch::wasm32::memory_atomic_notify(
+                            wake as *const AtomicU32 as *mut i32,
+                            1,
+                        );
+                    }
+                }
+                k += 1;
             }
         }
 
@@ -881,7 +858,7 @@ pub extern "C" fn wasm_search_smp(
             SMP_CTRL.helper_stop.store(1, Ordering::Release);
             loop {
                 let rem = SMP_CTRL.active_helpers.load(Ordering::Acquire);
-                if rem == 0 {
+                if rem == 0 || SMP_CTRL.shutdown.load(Ordering::Acquire) != 0 {
                     break;
                 }
                 unsafe {

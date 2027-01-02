@@ -87,15 +87,15 @@ export class EnginePoolClient {
       this.sharedSmpActive = info.sharedSmp;
       this.futexSmpActive = info.futexSmp && info.smpCtrlPtr > 0 && this.sharedMemory !== null;
       if (this.futexSmpActive && this.sharedMemory) {
-        this.smpCtrlView = new Int32Array(this.sharedMemory.buffer, info.smpCtrlPtr, 10);
-        Atomics.store(this.smpCtrlView, 1, 0);
-        Atomics.store(this.smpCtrlView, 2, this.generation);
-        Atomics.store(this.smpCtrlView, 5, 0);
+        this.smpCtrlView = new Int32Array(this.sharedMemory.buffer, info.smpCtrlPtr, 144);
+        Atomics.store(this.smpCtrlView, 0, 0); // external_stop
+        Atomics.store(this.smpCtrlView, 1, this.generation); // external_gen
+        Atomics.store(this.smpCtrlView, 4, 0); // shutdown
       }
       const helperMem = info.sharedSmp ? this.sharedMemory : null;
       const helperMod = info.sharedSmp ? info.wasmModule : null;
       for (let i = 1; i < this.workers.length; i++) {
-        this.workers[i].startInit(i, this.stopBuf, helperMem, helperMod);
+        this.workers[i].startInit(i, this.stopBuf, helperMem, helperMod, info.backend);
       }
       return info.sharedSmp;
     });
@@ -135,8 +135,8 @@ export class EnginePoolClient {
       Atomics.store(this.stopInt32, 0, 1);
     }
     if (this.smpCtrlView) {
-      Atomics.store(this.smpCtrlView, 2, this.generation);
-      Atomics.store(this.smpCtrlView, 1, 1);
+      Atomics.store(this.smpCtrlView, 1, this.generation);
+      Atomics.store(this.smpCtrlView, 0, 1);
     }
   }
 
@@ -147,8 +147,8 @@ export class EnginePoolClient {
       Atomics.store(this.stopInt32, 0, 0);
     }
     if (this.smpCtrlView) {
-      Atomics.store(this.smpCtrlView, 2, this.generation);
-      Atomics.store(this.smpCtrlView, 1, 0);
+      Atomics.store(this.smpCtrlView, 1, this.generation);
+      Atomics.store(this.smpCtrlView, 0, 0);
     }
     return this.generation;
   }
@@ -279,10 +279,15 @@ export class EnginePoolClient {
   terminate(): void {
     this.abort();
     if (this.smpCtrlView) {
-      Atomics.store(this.smpCtrlView, 5, 1); // shutdown = 1
-      Atomics.store(this.smpCtrlView, 3, 1); // helper_stop = 1
-      Atomics.add(this.smpCtrlView, 0, 1);   // bump cmd_seq
-      Atomics.notify(this.smpCtrlView, 0);
+      Atomics.store(this.smpCtrlView, 4, 1); // shutdown = 1
+      Atomics.store(this.smpCtrlView, 2, 1); // helper_stop = 1
+      Atomics.store(this.smpCtrlView, 0, 1); // external_stop = 1
+      Atomics.notify(this.smpCtrlView, 3);   // wake leader if waiting on active_helpers
+      for (let t = 1; t < 8; t++) {
+        const w = 16 + t * 16;
+        Atomics.add(this.smpCtrlView, w, 1);
+        Atomics.notify(this.smpCtrlView, w, 1);
+      }
     }
     for (const w of this.workers) w.terminate();
     this.workers = [];

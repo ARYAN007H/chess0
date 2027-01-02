@@ -47,6 +47,7 @@ export interface SmpInitInfo {
   futexSmp: boolean;
   smpCtrlPtr: number;
   wasmModule: WebAssembly.Module | null;
+  backend: EngineBackend;
 }
 
 type InfoHandler = (info: EngineInfoEvent) => void;
@@ -111,7 +112,7 @@ export class EngineClient {
           const wasmModule = msg.wasmModule instanceof WebAssembly.Module ? msg.wasmModule : null;
           this.nnueResolve(active);
           this.sharedSmpResolve(sharedSmp);
-          this.smpInitResolve({ sharedSmp, futexSmp, smpCtrlPtr, wasmModule });
+          this.smpInitResolve({ sharedSmp, futexSmp, smpCtrlPtr, wasmModule, backend });
           if (this.threadId === 0) {
             const hooks = window as unknown as {
               __chess0Nnue?: boolean;
@@ -177,6 +178,7 @@ export class EngineClient {
     stopBuffer?: SharedArrayBuffer | null,
     sharedMemory?: WebAssembly.Memory | null,
     wasmModule?: WebAssembly.Module | null,
+    wasmBackend?: EngineBackend | null,
   ): void {
     const payload = {
       type: 'init' as const,
@@ -184,11 +186,12 @@ export class EngineClient {
       buffer: stopBuffer ?? undefined,
       sharedMemory: sharedMemory ?? undefined,
       wasmModule: wasmModule ?? undefined,
+      wasmBackend: wasmBackend ?? undefined,
     };
     try {
       this.worker.postMessage(payload);
     } catch {
-      const { wasmModule: _omit, ...withoutModule } = payload;
+      const { wasmModule: _omit, wasmBackend: _omitBackend, ...withoutModule } = payload;
       this.worker.postMessage(withoutModule);
     }
   }

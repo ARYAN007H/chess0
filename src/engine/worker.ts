@@ -32,6 +32,7 @@ let workerThreadId = 0;
 let stopFlag: Int32Array | null = null;
 let sharedMemory: WebAssembly.Memory | null = null;
 let precompiledModule: WebAssembly.Module | null = null;
+let precompiledBackend: EngineBackend | null = null;
 let nnueTier: 'none' | 'v1' | '10m' = 'none';
 
 export interface WorkerRequest {
@@ -50,6 +51,7 @@ export interface WorkerRequest {
   buffer?: SharedArrayBuffer;
   sharedMemory?: WebAssembly.Memory | null;
   wasmModule?: WebAssembly.Module | null;
+  wasmBackend?: EngineBackend | null;
   helperThreads?: number;
 }
 
@@ -122,7 +124,7 @@ function postNnueStatus(payload: {
 async function initRuntime(): Promise<void> {
   await initConfigPromise;
   try {
-    rust = await RustWasmEngine.load(BASE_URL, stopFlag, sharedMemory, workerThreadId, precompiledModule);
+    rust = await RustWasmEngine.load(BASE_URL, stopFlag, sharedMemory, workerThreadId, precompiledModule, precompiledBackend);
     rust?.setThreadId(workerThreadId);
     rust?.setStopFlag(stopFlag);
   } catch (err) {
@@ -239,6 +241,7 @@ async function handleMessage(msg: WorkerRequest): Promise<void> {
         if (msg.wasmModule instanceof WebAssembly.Module) {
           precompiledModule = msg.wasmModule;
         }
+        precompiledBackend = msg.wasmBackend ?? null;
         if (!initConfigured) {
           initConfigured = true;
           initConfigResolve();
