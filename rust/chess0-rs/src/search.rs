@@ -1383,7 +1383,6 @@ impl EngineState {
                         }
                         if !threats_init {
                             threats = b.attacks_bb(us ^ 1);
-                            threats_init = true;
                         }
                         self.update_quiet_histories(b, tt_move, ply, depth, &quiets, quiet_count, threats);
                     } else if cap_pc < 6 {
@@ -1847,7 +1846,6 @@ impl EngineState {
                             }
                             if !threats_init {
                                 threats = b.attacks_bb(us ^ 1);
-                                threats_init = true;
                             }
                             self.update_quiet_histories(b, mv, ply, depth, &quiets, quiet_count, threats);
                         } else if cap_pc < 6 {
