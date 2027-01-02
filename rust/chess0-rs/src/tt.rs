@@ -19,6 +19,8 @@ use core::sync::atomic::{AtomicPtr, AtomicUsize};
 use core::sync::atomic::AtomicU64;
 #[cfg(not(target_has_atomic = "64"))]
 use core::sync::atomic::AtomicU32;
+#[cfg(all(feature = "wasm-smp", not(target_has_atomic = "64")))]
+compile_error!("wasm-smp requires 64-bit atomics");
 
 pub const BOUND_NONE: u8 = 0;
 pub const BOUND_EXACT: u8 = 1;
@@ -227,7 +229,7 @@ fn tt_layout(n_buckets: usize) -> std::alloc::Layout {
 #[cfg(not(target_arch = "wasm32"))]
 fn alloc_buckets(n_buckets: usize) -> *mut TtBucket {
     let layout = tt_layout(n_buckets);
-    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    let raw = unsafe { std::alloc::alloc(layout) };
     if raw.is_null() {
         std::alloc::handle_alloc_error(layout);
     }
@@ -237,6 +239,9 @@ fn alloc_buckets(n_buckets: usize) -> *mut TtBucket {
         unsafe {
             let _ = madvise(raw as *mut core::ffi::c_void, layout.size(), MADV_HUGEPAGE);
         }
+    }
+    unsafe {
+        core::ptr::write_bytes(raw, 0, layout.size());
     }
     raw as *mut TtBucket
 }
@@ -289,7 +294,7 @@ impl TranspositionTable {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let clamped = mb.clamp(1, MAX_HASH_MB);
-            let n_buckets = ((clamped * 1024 * 1024) / core::mem::size_of::<TtBucket>()).max(1024);
+            let n_buckets = (clamped.saturating_mul(1024 * 1024) / core::mem::size_of::<TtBucket>()).max(1024);
             let _guard = self.resize_lock.lock().unwrap();
             let old_ptr = self.ptr.load(Ordering::Relaxed);
             let old_len = self.len.load(Ordering::Relaxed);
@@ -321,7 +326,7 @@ impl TranspositionTable {
 
     #[inline(always)]
     fn cur_age(&self) -> u8 {
-        let a = self.age.load(Ordering::Relaxed);
+        let a = self.age.load(Ordering::Relaxed) & AGE_MASK;
         if a == 0 {
             1
         } else {
@@ -355,9 +360,14 @@ impl TranspositionTable {
     #[inline(always)]
     pub fn new_search(&self) {
         self.ensure_init();
-        let next = self.age.fetch_add(1, Ordering::Relaxed).wrapping_add(1) & AGE_MASK;
-        if next == 0 {
-            self.age.store(1, Ordering::Relaxed);
+        let mut cur = self.age.load(Ordering::Relaxed);
+        loop {
+            let masked = cur & AGE_MASK;
+            let next = if masked == 0 || masked >= AGE_MASK { 1 } else { masked + 1 };
+            match self.age.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
         }
     }
 
@@ -451,7 +461,8 @@ impl TranspositionTable {
                 break;
             }
             let age_diff = ((cur_age.wrapping_sub(hit.age())) & AGE_MASK) as i32;
-            let quality = (hit.depth as i32) - age_diff * 4;
+            let quality = (hit.depth as i32) - age_diff * 4
+                + if hit.is_pv() || hit.bound() == BOUND_EXACT { 2 } else { 0 };
             if quality < worst_quality {
                 worst_quality = quality;
                 replace_idx = i;
@@ -460,7 +471,10 @@ impl TranspositionTable {
             }
         }
 
-        if same_key && bound != BOUND_EXACT && old.age() == cur_age && depth < old.depth - 3 {
+        if same_key
+            && old.age() == cur_age
+            && ((bound != BOUND_EXACT && depth < old.depth - 3) || (depth == 0 && old.depth >= 4))
+        {
             if mv != Move::NULL && old.mv == 0 {
                 let (kept_eval, kept_has_eval) = if has_eval {
                     (static_eval, true)
@@ -512,6 +526,7 @@ impl TranspositionTable {
     pub fn hashfull(&self) -> usize {
         #[cfg(target_arch = "wasm32")]
         {
+            let cur_age = self.cur_age();
             let mut filled = 0usize;
             let sample = 250usize.min(TT_BUCKETS);
             for b in 0..sample {
@@ -520,7 +535,7 @@ impl TranspositionTable {
                     let d = unsafe { bucket.slots.get_unchecked(i) }
                         .data
                         .load(Ordering::Relaxed);
-                    if d != 0 {
+                    if d != 0 && unpack_data(d).age() == cur_age {
                         filled += 1;
                     }
                 }

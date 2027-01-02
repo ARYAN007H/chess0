@@ -120,6 +120,9 @@ impl Board {
                         b'k' => KING,
                         _ => continue,
                     };
+                    if rank < 0 || rank >= 8 || file < 0 || file >= 8 {
+                        continue;
+                    }
                     let sq = (rank * 8 + file) as usize;
                     let bit = 1u64 << sq;
                     b.pieces[pc as usize] |= bit;
@@ -165,7 +168,11 @@ impl Board {
 
         if let Some(ep) = parts.next() {
             let bytes = ep.as_bytes();
-            if bytes.len() == 2 && bytes[0] >= b'a' && bytes[0] <= b'h' {
+            if bytes.len() == 2
+                && bytes[0] >= b'a'
+                && bytes[0] <= b'h'
+                && (bytes[1] == b'3' || bytes[1] == b'6')
+            {
                 let f = (bytes[0] - b'a') as usize;
                 let r = (bytes[1] - b'1') as usize;
                 b.ep_sq = (r * 8 + f) as u8;
@@ -175,6 +182,12 @@ impl Board {
 
         if let Some(hm) = parts.next() {
             b.halfmove = parse_u16_ascii(hm, 0);
+        }
+        if ((b.pieces[KING as usize] & b.colors[WHITE]) == 0
+            || (b.pieces[KING as usize] & b.colors[BLACK]) == 0)
+            && fen != Self::STARTPOS_FEN
+        {
+            return Self::from_fen(Self::STARTPOS_FEN);
         }
         b
     }
@@ -240,12 +253,21 @@ impl Board {
             return false;
         }
         let minors = self.pieces[KNIGHT as usize] | self.pieces[BISHOP as usize];
-        minors.count_ones() <= 1
+        let cnt = minors.count_ones();
+        if cnt <= 1 {
+            return true;
+        }
+        if cnt == 2 && self.pieces[KNIGHT as usize] == 0 {
+            const LIGHT_SQ: u64 = 0x55AA_55AA_55AA_55AA;
+            let bishops = self.pieces[BISHOP as usize];
+            return (bishops & LIGHT_SQ) == 0 || (bishops & !LIGHT_SQ) == 0;
+        }
+        false
     }
 
     #[inline(always)]
-    pub fn is_attacked_by(&self, sq: usize, by_color: usize, occ: u64) -> bool {
-        let enemy = unsafe { *self.colors.get_unchecked(by_color) };
+    pub fn is_attacked_by_masked(&self, sq: usize, by_color: usize, occ: u64, enemy_mask: u64) -> bool {
+        let enemy = unsafe { *self.colors.get_unchecked(by_color) } & enemy_mask;
         if (pawn_attacks(by_color ^ 1, sq) & self.pieces[PAWN as usize] & enemy) != 0 {
             return true;
         }
@@ -256,17 +278,88 @@ impl Board {
             return true;
         }
         let bq = (self.pieces[BISHOP as usize] | self.pieces[QUEEN as usize]) & enemy;
-        if (bishop_attacks(sq, occ) & bq) != 0 {
+        if bq != 0 && (bishop_attacks(sq, occ) & bq) != 0 {
             return true;
         }
         let rq = (self.pieces[ROOK as usize] | self.pieces[QUEEN as usize]) & enemy;
-        (rook_attacks(sq, occ) & rq) != 0
+        rq != 0 && (rook_attacks(sq, occ) & rq) != 0
+    }
+
+    #[inline(always)]
+    pub fn is_attacked_by(&self, sq: usize, by_color: usize, occ: u64) -> bool {
+        self.is_attacked_by_masked(sq, by_color, occ, !0u64)
     }
 
     #[inline(always)]
     pub fn in_check(&self) -> bool {
         let us = self.stm as usize;
         self.is_attacked_by(self.king_sq(us), us ^ 1, self.occ())
+    }
+
+    #[inline(always)]
+    pub fn gives_check(&self, mv: Move) -> bool {
+        let us = self.stm as usize;
+        let them = us ^ 1;
+        let ksq = self.king_sq(them);
+        if ksq >= 64 {
+            return false;
+        }
+        let from = mv.from();
+        let to = mv.to();
+        let from_bit = 1u64 << from;
+        let to_bit = 1u64 << to;
+        let pc = unsafe { *self.mailbox.get_unchecked(from) };
+        let flags = mv.flags();
+        let placed = if mv.is_promo() { mv.promo_piece() } else { pc };
+
+        let mut occ = (self.occ() ^ from_bit) | to_bit;
+        let mut our_bq = (self.pieces[BISHOP as usize] | self.pieces[QUEEN as usize]) & self.colors[us];
+        let mut our_rq = (self.pieces[ROOK as usize] | self.pieces[QUEEN as usize]) & self.colors[us];
+
+        our_bq &= !from_bit;
+        our_rq &= !from_bit;
+
+        if flags == FLAG_EP {
+            let cap_sq = if us == WHITE { to - 8 } else { to + 8 };
+            occ ^= 1u64 << cap_sq;
+        } else if flags == FLAG_KCASTLE {
+            let (rf, rt) = if us == WHITE { (7usize, 5usize) } else { (63usize, 61usize) };
+            let r_mask = (1u64 << rf) | (1u64 << rt);
+            occ ^= r_mask;
+            our_rq ^= r_mask;
+        } else if flags == FLAG_QCASTLE {
+            let (rf, rt) = if us == WHITE { (0usize, 3usize) } else { (56usize, 59usize) };
+            let r_mask = (1u64 << rf) | (1u64 << rt);
+            occ ^= r_mask;
+            our_rq ^= r_mask;
+        }
+
+        match placed {
+            PAWN => {
+                if (pawn_attacks(them, ksq) & to_bit) != 0 {
+                    return true;
+                }
+            }
+            KNIGHT => {
+                if (knight_attacks(ksq) & to_bit) != 0 {
+                    return true;
+                }
+            }
+            BISHOP => {
+                our_bq |= to_bit;
+            }
+            ROOK => {
+                our_rq |= to_bit;
+            }
+            QUEEN => {
+                our_bq |= to_bit;
+                our_rq |= to_bit;
+            }
+            _ => {}
+        }
+
+        (our_bq != 0 && (bishop_attacks(ksq, occ) & our_bq) != 0)
+            || (our_rq != 0 && (rook_attacks(ksq, occ) & our_rq) != 0)
     }
 
     #[inline(always)]
@@ -397,19 +490,20 @@ impl Board {
 
         // Validate capture & promo flags against board
         if flags == FLAG_EP {
-            if pc != PAWN || self.ep_sq as usize != to {
+            if pc != PAWN || self.ep_sq as usize != to || (occ & to_bit) != 0 {
                 return false;
             }
             if (pawn_attacks(them, to) & from_bit) == 0 {
                 return false;
             }
             let cap_sq = if us == WHITE { to - 8 } else { to + 8 };
-            if (self.pieces[PAWN as usize] & theirs & (1u64 << cap_sq)) == 0 {
+            let cap_bit = 1u64 << cap_sq;
+            if (self.pieces[PAWN as usize] & theirs & cap_bit) == 0 {
                 return false;
             }
             let ksq = self.king_sq(us);
-            let occ_after = (occ ^ from_bit ^ (1u64 << cap_sq)) | to_bit;
-            return !self.is_attacked_by(ksq, them, occ_after);
+            let occ_after = (occ ^ from_bit ^ cap_bit) | to_bit;
+            return !self.is_attacked_by_masked(ksq, them, occ_after, !cap_bit);
         }
 
         if flags == FLAG_KCASTLE || flags == FLAG_QCASTLE {

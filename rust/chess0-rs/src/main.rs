@@ -201,7 +201,7 @@ fn play_datagen_game(eng: &mut EngineState, rng: &mut SplitMix64, limits: Search
         }
     }
 
-    eng.new_game();
+    eng.new_game_local();
     let mut result_white: Option<f64> = None;
     let mut low_count = 0u32;
     let mut high_count = 0u32;
@@ -326,8 +326,7 @@ fn datagen_worker(
     ndd2: bool,
 ) {
     let mut eng = EngineState::new_boxed();
-    // Helper-style id so concurrent new_game() calls never wipe SHARED_TT.
-    eng.thread_id = 1;
+    eng.thread_id = 0;
     eng.external_stop = None;
     let mut rng = SplitMix64::new(seed);
     let mut local_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
@@ -388,6 +387,10 @@ fn run_datagen(args: &[String], use_nnue: bool, eval_file: &str) {
     } else {
         clear_nnue();
         println!("datagen: NNUE disabled (PeSTO eval)");
+    }
+    if ndd2 && !nnue_loaded() {
+        eprintln!("datagen: --format ndd2 requires a loaded NNUE network");
+        std::process::exit(1);
     }
 
     let limits = if depth > 0 {
@@ -593,20 +596,20 @@ fn run_nnue_parity(path: &str) {
         eng.acc.entries[ply + 1].delta = delta;
         eng.acc.entries[ply + 1].computed_pair = [false, false];
 
-        // Deliberately skip calling eval on odd plies to test multi-ply lazy resolution!
+        // Verify lazy vs fresh parity on every ply (both Black-to-move and White-to-move).
+        let (lazy_stm, lazy_vol) = eng.acc.eval_stm_with_vol(ply + 1, &b);
+        let lazy_wpov = if b.stm as usize == WHITE { lazy_stm } else { -lazy_stm };
+        let (fresh_wpov, fresh_vol) = eval_nnue_white_pov_with_vol(&b);
+        assert!(
+            lazy_wpov == fresh_wpov && lazy_vol == fresh_vol,
+            "LAZY ACC MISMATCH at ply {}: lazy=({},{}) fresh=({},{})",
+            ply + 1,
+            lazy_wpov,
+            lazy_vol,
+            fresh_wpov,
+            fresh_vol
+        );
         if ply % 2 == 1 {
-            let (lazy_stm, lazy_vol) = eng.acc.eval_stm_with_vol(ply + 1, &b);
-            let lazy_wpov = if b.stm as usize == WHITE { lazy_stm } else { -lazy_stm };
-            let (fresh_wpov, fresh_vol) = eval_nnue_white_pov_with_vol(&b);
-            assert!(
-                lazy_wpov == fresh_wpov && lazy_vol == fresh_vol,
-                "LAZY ACC MISMATCH at ply {}: lazy=({},{}) fresh=({},{})",
-                ply + 1,
-                lazy_wpov,
-                lazy_vol,
-                fresh_wpov,
-                fresh_vol
-            );
             println!("LINE_PLY {} {} {}", ply + 1, uci, lazy_wpov);
         }
     }
@@ -648,6 +651,7 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
     let mut game_hashes: Vec<u64> = vec![board.hash];
     let mut threads = 1usize;
     let mut move_overhead = 20u64;
+    let mut ponder_enabled = false;
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -715,11 +719,13 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                                 } else {
                                     clear_nnue();
                                 }
+                                SHARED_TT.clear();
                             } else if name == "evalfile" {
                                 eval_file = val;
                                 if use_nnue && !load_default_or_file_nnue(&eval_file) {
                                     clear_nnue();
                                 }
+                                SHARED_TT.clear();
                             } else if name == "threads" {
                                 threads = val.parse::<usize>().unwrap_or(1).clamp(1, 64);
                                 if let Ok(mut pool) = smp_pool().lock() {
@@ -728,6 +734,7 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                             } else if name == "move overhead" || name == "moveoverhead" {
                                 move_overhead = val.parse::<u64>().unwrap_or(20).min(2000);
                             } else if name == "ponder" {
+                                ponder_enabled = val.eq_ignore_ascii_case("true");
                             } else {
                                 #[cfg(feature = "tune")]
                                 if let Ok(iv) = val.parse::<i32>() {
@@ -818,19 +825,19 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                         }
                         "wtime" if i + 1 < tokens.len() => {
                             i += 1;
-                            wtime = tokens[i].parse().ok();
+                            wtime = tokens[i].parse::<i64>().ok().map(|v| v.max(0) as u64);
                         }
                         "btime" if i + 1 < tokens.len() => {
                             i += 1;
-                            btime = tokens[i].parse().ok();
+                            btime = tokens[i].parse::<i64>().ok().map(|v| v.max(0) as u64);
                         }
                         "winc" if i + 1 < tokens.len() => {
                             i += 1;
-                            winc = tokens[i].parse().unwrap_or(0);
+                            winc = tokens[i].parse::<i64>().unwrap_or(0).max(0) as u64;
                         }
                         "binc" if i + 1 < tokens.len() => {
                             i += 1;
-                            binc = tokens[i].parse().unwrap_or(0);
+                            binc = tokens[i].parse::<i64>().unwrap_or(0).max(0) as u64;
                         }
                         "movestogo" if i + 1 < tokens.len() => {
                             i += 1;
@@ -855,18 +862,23 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                 let (soft_ms, hard_ms, max_depth) = if infinite {
                     (0, 0, MAX_PLY as i32 - 4)
                 } else if movetime > 0 {
-                    (movetime, movetime, depth)
-                } else if depth > 0 || max_nodes > 0 {
-                    (0, 0, depth)
+                    let mt = if movetime > move_overhead {
+                        movetime.saturating_sub(move_overhead).max(1)
+                    } else {
+                        movetime.max(1)
+                    };
+                    (mt, mt, depth)
                 } else if clock_mode {
                     let my_time = if board.stm as usize == WHITE { wtime } else { btime };
                     let my_inc = if board.stm as usize == WHITE { winc } else { binc };
                     let t = my_time.unwrap_or(0);
-                    let safe_max = t.saturating_sub(move_overhead).max(10);
+                    let safe_max = t.saturating_sub(move_overhead).min(t).max(1);
                     let div = if movestogo > 0 { (movestogo + 2).min(40) } else { 32 };
-                    let soft = (t / div + (my_inc * 3) / 4).min(safe_max).max(10);
+                    let soft = (t / div + (my_inc * 3) / 4).min(safe_max).max(1);
                     let hard = (soft * 3).min(t / 3).min(safe_max).max(soft);
                     (soft, hard, depth)
+                } else if depth > 0 || max_nodes > 0 {
+                    (0, 0, depth)
                 } else {
                     (3000, 5000, depth)
                 };
@@ -943,7 +955,7 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                         thread::sleep(std::time::Duration::from_millis(2));
                     }
                     let mut out = io::stdout();
-                    if res.pv_len >= 2 && res.pv[1] != Move::NULL && res.pv[0] == res.best_move {
+                    if ponder_enabled && res.pv_len >= 2 && res.pv[1] != Move::NULL && res.pv[0] == res.best_move {
                         let _ = writeln!(
                             out,
                             "bestmove {} ponder {}",
@@ -1053,7 +1065,9 @@ fn main() {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(4)
                 .clamp(1, 64);
-            if use_nnue && !load_default_or_file_nnue(&eval_file) {
+            if use_nnue {
+                assert!(load_default_or_file_nnue(&eval_file), "failed to load {}", eval_file);
+            } else {
                 clear_nnue();
             }
             SHARED_TT.resize_mb(64);

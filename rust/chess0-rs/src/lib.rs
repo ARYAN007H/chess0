@@ -26,7 +26,7 @@ use crate::search::MAX_WASM_THREADS;
 use crate::types::MoveList;
 use core::cell::UnsafeCell;
 #[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 #[cfg(target_arch = "wasm32")]
 #[panic_handler]
@@ -170,8 +170,7 @@ static WORKER_STACKS: SyncCell<[AlignedWorkerStack; MAX_WASM_THREADS]> = SyncCel
 struct ThreadSlotCtrl {
     wake_seq: AtomicU32, // +0: dedicated per-helper futex wait/notify target
     online: AtomicU32,   // +1: 1 once helper entered wasm_helper_loop
-    nodes_lo: AtomicU32, // +2: published low 32 bits of thread nodes
-    nodes_hi: AtomicU32, // +3: published high 32 bits of thread nodes
+    nodes: AtomicU64,    // +2..+3: published 64-bit thread nodes
     _pad: [u32; 12],     // pad to exact 64-byte cache line (16 u32 words)
 }
 
@@ -181,8 +180,7 @@ impl ThreadSlotCtrl {
         Self {
             wake_seq: AtomicU32::new(0),
             online: AtomicU32::new(0),
-            nodes_lo: AtomicU32::new(0),
-            nodes_hi: AtomicU32::new(0),
+            nodes: AtomicU64::new(0),
             _pad: [0; 12],
         }
     }
@@ -262,18 +260,14 @@ static SHARED_ROOT: SyncCell<SharedRoot> = SyncCell::new(SharedRoot {
 pub(crate) fn smp_publish_nodes(tid: usize, nodes: u64) {
     if tid < MAX_WASM_THREADS {
         let tc = &SMP_CTRL.threads[tid];
-        tc.nodes_lo.store((nodes & 0xFFFF_FFFF) as u32, Ordering::Relaxed);
-        tc.nodes_hi.store((nodes >> 32) as u32, Ordering::Relaxed);
+        tc.nodes.store(nodes, Ordering::Relaxed);
     }
 }
 
 #[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
 #[inline(always)]
 fn smp_read_nodes(tid: usize) -> u64 {
-    let tc = &SMP_CTRL.threads[tid];
-    let lo = tc.nodes_lo.load(Ordering::Relaxed) as u64;
-    let hi = tc.nodes_hi.load(Ordering::Relaxed) as u64;
-    (hi << 32) | lo
+    SMP_CTRL.threads[tid].nodes.load(Ordering::Relaxed)
 }
 
 #[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
@@ -291,26 +285,26 @@ fn smp_sum_nodes(leader_nodes: u64) -> u64 {
 #[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
 #[inline(always)]
 fn smp_leader_should_stop() -> bool {
-    if SMP_CTRL.external_stop.load(Ordering::Relaxed) != 0
-        || SMP_CTRL.shutdown.load(Ordering::Relaxed) != 0
+    if SMP_CTRL.external_stop.load(Ordering::Acquire) != 0
+        || SMP_CTRL.shutdown.load(Ordering::Acquire) != 0
     {
         return true;
     }
-    let expected = SMP_CTRL.cmd_gen.load(Ordering::Relaxed);
-    expected != 0 && SMP_CTRL.external_gen.load(Ordering::Relaxed) != expected
+    let expected = SMP_CTRL.cmd_gen.load(Ordering::Acquire);
+    expected != 0 && SMP_CTRL.external_gen.load(Ordering::Acquire) != expected
 }
 
 #[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
 #[inline(always)]
 fn smp_helper_should_stop() -> bool {
-    if SMP_CTRL.helper_stop.load(Ordering::Relaxed) != 0
-        || SMP_CTRL.external_stop.load(Ordering::Relaxed) != 0
-        || SMP_CTRL.shutdown.load(Ordering::Relaxed) != 0
+    if SMP_CTRL.helper_stop.load(Ordering::Acquire) != 0
+        || SMP_CTRL.external_stop.load(Ordering::Acquire) != 0
+        || SMP_CTRL.shutdown.load(Ordering::Acquire) != 0
     {
         return true;
     }
-    let expected = SMP_CTRL.cmd_gen.load(Ordering::Relaxed);
-    expected != 0 && SMP_CTRL.external_gen.load(Ordering::Relaxed) != expected
+    let expected = SMP_CTRL.cmd_gen.load(Ordering::Acquire);
+    expected != 0 && SMP_CTRL.external_gen.load(Ordering::Acquire) != expected
 }
 
 #[inline(always)]
@@ -370,7 +364,10 @@ pub extern "C" fn wasm_max_threads() -> u32 {
 pub extern "C" fn wasm_worker_stack_top(tid: u32) -> u32 {
     #[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
     {
-        let idx = (tid as usize).min(MAX_WASM_THREADS - 1);
+        if (tid as usize) >= MAX_WASM_THREADS {
+            return 0;
+        }
+        let idx = tid as usize;
         let base = WORKER_STACKS.get() as usize;
         let top = base + (idx + 1) * WORKER_STACK_BYTES;
         (top & !15usize) as u32
@@ -920,7 +917,18 @@ pub extern "C" fn wasm_search_smp(
 
 #[no_mangle]
 pub extern "C" fn wasm_pv_ptr_t(tid: u32) -> *const u16 {
-    slot_mut(tid).pv_buf.as_ptr()
+    #[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
+    {
+        if (tid as usize) >= MAX_WASM_THREADS {
+            return core::ptr::null();
+        }
+        unsafe { (*WORKER_SLOTS.get())[tid as usize].pv_buf.as_ptr() }
+    }
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasm-smp")))]
+    {
+        let _ = tid;
+        unsafe { (*WORKER_SLOT0.get()).pv_buf.as_ptr() }
+    }
 }
 
 #[no_mangle]
@@ -1072,6 +1080,7 @@ pub extern "C" fn wasm_eval_bench_pos(pos_id: u32) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn wasm_eval_bench_vol(idx: u32) -> i32 {
+    init_attacks();
     let fens = [
         Board::STARTPOS_FEN,
         "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
@@ -1084,6 +1093,7 @@ pub extern "C" fn wasm_eval_bench_vol(idx: u32) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn wasm_bench_search_depth(pos_id: u32, depth: i32) -> u64 {
+    init_attacks();
     let fen = match pos_id {
         0 => Board::STARTPOS_FEN,
         1 => "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",

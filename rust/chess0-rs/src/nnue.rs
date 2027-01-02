@@ -538,7 +538,16 @@ pub fn load_nnue_bytes(bytes: &[u8]) -> i32 {
     let qb = read_i16_le(bytes, 22) as i32;
     let scale = read_i16_le(bytes, 24) as i32;
 
-    if inp != expect_in || h1 == 0 || h1 > MAX_H1_LEGACY || h2 == 0 || h2 > MAX_H2 || (h1 & 7) != 0 {
+    if inp != expect_in
+        || h1 == 0
+        || h1 > MAX_H1_LEGACY
+        || h2 == 0
+        || h2 > MAX_H2
+        || (h1 & 7) != 0
+        || qa <= 0
+        || qb <= 0
+        || (screlu && qa > 255)
+    {
         return -4;
     }
     let expected_len = 26 + 2 * h1 * inp * 2 + 2 * h1 * 2 + 2 * h1 * h2 + h2;
@@ -2383,7 +2392,7 @@ fn eval_v6_bucket(
     let pos_val = (l3_sum as i64) + fwd_skip;
     let mut cp = div_round_i64(pos_val * (net.scale as i64), 8192);
     if net.has_psqt {
-        let pq_diff = (pq_us[bucket] - pq_them[bucket]) as i64;
+        let pq_diff = (pq_us[bucket] as i64) - (pq_them[bucket] as i64);
         cp += div_round_i64(pq_diff, 2 * PSQT_Q);
     }
     cp

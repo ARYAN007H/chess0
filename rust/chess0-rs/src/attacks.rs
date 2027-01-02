@@ -1,5 +1,6 @@
 use crate::types::{BLACK, WHITE};
 use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Copy, Clone)]
 pub struct Magic {
@@ -32,7 +33,7 @@ static KING_ATK: SyncCell<[u64; 64]> = SyncCell::new([0; 64]);
 static PAWN_ATK: SyncCell<[[u64; 64]; 2]> = SyncCell::new([[0; 64]; 2]);
 static BETWEEN: SyncCell<[[u64; 64]; 64]> = SyncCell::new([[0; 64]; 64]);
 static LINE: SyncCell<[[u64; 64]; 64]> = SyncCell::new([[0; 64]; 64]);
-static INITIALIZED: SyncCell<bool> = SyncCell::new(false);
+static INIT_STATE: AtomicU8 = AtomicU8::new(0);
 
 #[inline(always)]
 fn slider_index(occ: u64, m: &Magic) -> usize {
@@ -87,10 +88,19 @@ fn bishop_attacks_slow(sq: usize, occ: u64) -> u64 {
 }
 
 pub fn init_attacks() {
-    unsafe {
-        if *INITIALIZED.get() {
-            return;
+    if INIT_STATE.load(Ordering::Acquire) == 2 {
+        return;
+    }
+    if INIT_STATE
+        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        while INIT_STATE.load(Ordering::Acquire) != 2 {
+            core::hint::spin_loop();
         }
+        return;
+    }
+    unsafe {
         let atk_tbl = &mut *ATTACK_TABLE.get();
         let knight_tbl = &mut *KNIGHT_ATK.get();
         let king_tbl = &mut *KING_ATK.get();
@@ -183,7 +193,7 @@ pub fn init_attacks() {
                 }
             }
         }
-        *INITIALIZED.get() = true;
+        INIT_STATE.store(2, Ordering::Release);
     }
 }
 

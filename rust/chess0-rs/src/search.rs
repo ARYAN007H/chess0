@@ -155,6 +155,9 @@ pub struct EngineState {
 
     pub hash_hist: [u64; HASH_HIST_CAP],
     pub game_ply: usize,
+    pub plies_from_null: [u16; MAX_PLY],
+    pub double_exts: [u8; MAX_PLY],
+    pub nmp_min_ply: i32,
 
     pub nodes: u64,
     pub root_node_counts: [u64; 4096],
@@ -206,6 +209,9 @@ impl EngineState {
             pv_len: [0; MAX_PLY],
             hash_hist: [0; HASH_HIST_CAP],
             game_ply: 0,
+            plies_from_null: [0; MAX_PLY],
+            double_exts: [0; MAX_PLY],
+            nmp_min_ply: 0,
             nodes: 0,
             root_node_counts: [0; 4096],
             seldepth: 0,
@@ -295,16 +301,8 @@ impl EngineState {
         self.lmr_epoch = cur_epoch;
     }
 
-    pub fn new_game(&mut self) {
+    pub fn new_game_local(&mut self) {
         self.init();
-        // Native Lazy SMP shares one TT: only the main thread may wipe it.
-        // WASM workers each own a private module instance / TT, so every worker clears.
-        #[cfg(all(target_arch = "wasm32", not(feature = "wasm-smp")))]
-        SHARED_TT.clear();
-        #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-smp"))]
-        if self.thread_id == 0 {
-            SHARED_TT.clear();
-        }
         unsafe {
             core::ptr::write_bytes(&mut self.history as *mut _, 0, 1);
             core::ptr::write_bytes(&mut self.cont_hist_1 as *mut _, 0, 1);
@@ -320,6 +318,21 @@ impl EngineState {
             core::ptr::write_bytes(&mut self.vol_cache as *mut _, 0, 1);
         }
         self.game_ply = 0;
+        self.plies_from_null = [0; MAX_PLY];
+        self.double_exts = [0; MAX_PLY];
+        self.nmp_min_ply = 0;
+    }
+
+    pub fn new_game(&mut self) {
+        self.new_game_local();
+        // Native Lazy SMP shares one TT: only the main thread may wipe it.
+        // WASM workers each own a private module instance / TT, so every worker clears.
+        #[cfg(all(target_arch = "wasm32", not(feature = "wasm-smp")))]
+        SHARED_TT.clear();
+        #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-smp"))]
+        if self.thread_id == 0 {
+            SHARED_TT.clear();
+        }
     }
 
     pub fn set_game_history(&mut self, hashes: &[u64]) {
@@ -412,14 +425,23 @@ impl EngineState {
     }
 
     #[inline(always)]
-    fn is_repetition(&self, hash: u64, halfmove: u16, cur_idx: usize) -> bool {
-        let back = (halfmove as usize).min(cur_idx);
-        let start = cur_idx - back;
+    fn is_repetition(&self, hash: u64, halfmove: u16, cur_idx: usize, ply: usize) -> bool {
+        let limit = (halfmove as usize)
+            .min(self.plies_from_null[ply] as usize)
+            .min(cur_idx);
+        let start = cur_idx - limit;
         let mut i = cur_idx;
+        let mut pre_root_hits = 0u8;
         while i >= start + 2 {
             i -= 2;
             if unsafe { *self.hash_hist.get_unchecked(i) } == hash {
-                return true;
+                if i >= self.game_ply {
+                    return true;
+                }
+                pre_root_hits += 1;
+                if pre_root_hits >= 2 {
+                    return true;
+                }
             }
         }
         false
@@ -831,15 +853,17 @@ impl EngineState {
 
         let hist_idx = self.record_hash(ply, b.hash);
         if ply > 0
-            && (b.halfmove >= 100
-                || b.is_insufficient_material()
-                || self.is_repetition(b.hash, b.halfmove, hist_idx))
+            && (b.is_insufficient_material()
+                || self.is_repetition(b.hash, b.halfmove, hist_idx, ply))
         {
             return 0;
         }
 
         let (checkers, pinned) = checkers_and_pinned_pub(b);
         let checked = checkers != 0;
+        if ply > 0 && b.halfmove >= 100 && !checked {
+            return 0;
+        }
         let alpha_orig = alpha;
 
         let mut tt_move = Move::NULL;
@@ -932,6 +956,11 @@ impl EngineState {
                 self.acc.entries[next_ply].delta = delta;
                 self.acc.entries[next_ply].computed_pair = [false, false];
             }
+            if next_ply < MAX_PLY {
+                self.plies_from_null[next_ply] =
+                    self.plies_from_null[ply].saturating_add(1).min(b.halfmove);
+                self.double_exts[next_ply] = self.double_exts[ply];
+            }
             let score = -self.qsearch(b, -beta, -alpha, next_ply);
             b.unmake_undo(mv, undo);
 
@@ -1009,9 +1038,8 @@ impl EngineState {
         let hist_idx = self.record_hash(ply, b.hash);
 
         if !is_root {
-            if b.halfmove >= 100
-                || b.is_insufficient_material()
-                || self.is_repetition(b.hash, b.halfmove, hist_idx)
+            if b.is_insufficient_material()
+                || self.is_repetition(b.hash, b.halfmove, hist_idx, ply)
             {
                 return 0;
             }
@@ -1030,7 +1058,19 @@ impl EngineState {
 
         let (checkers, pinned) = checkers_and_pinned_pub(b);
         let checked = checkers != 0;
-        if checked && depth < MAX_PLY as i32 - 4 {
+        if !is_root && b.halfmove >= 100 {
+            if !checked {
+                return 0;
+            }
+            let mut ev_list = MoveList::new();
+            gen_captures_cp(b, &mut ev_list, checkers, pinned);
+            return if ev_list.len == 0 {
+                -MATE + (ply as i32)
+            } else {
+                0
+            };
+        }
+        if checked && excluded_mv == Move::NULL && depth < MAX_PLY as i32 - 4 {
             depth += 1;
         }
 
@@ -1183,6 +1223,8 @@ impl EngineState {
             if can_null
                 && depth >= 3
                 && eval_score >= beta
+                && beta.abs() < MATE_BOUND
+                && (ply as i32) >= self.nmp_min_ply
                 && b.has_non_pawn_material(b.stm as usize)
             {
                 let r = 3 + (depth >> 2) + ((eval_score - beta) / params::nmp_eval_div()).clamp(0, 3);
@@ -1194,6 +1236,10 @@ impl EngineState {
                 if next_ply < MAX_ACC_PLY {
                     self.acc.entries[next_ply].delta = NnueDelta::default();
                     self.acc.entries[next_ply].computed_pair = [false, false];
+                }
+                if next_ply < MAX_PLY {
+                    self.plies_from_null[next_ply] = 0;
+                    self.double_exts[next_ply] = self.double_exts[ply];
                 }
                 let ns = -self.negamax::<false>(
                     b,
@@ -1211,7 +1257,10 @@ impl EngineState {
                 if ns >= beta {
                     let mut verified = true;
                     if depth >= 14 && (ply as i32) < self.root_depth * 2 {
+                        let prev_min = self.nmp_min_ply;
+                        self.nmp_min_ply = (ply as i32) + (3 * (depth - r)) / 4;
                         let v = self.negamax::<false>(b, depth - r, beta - 1, beta, ply, false, false);
+                        self.nmp_min_ply = prev_min;
                         if self.stopped {
                             return 0;
                         }
@@ -1246,6 +1295,11 @@ impl EngineState {
                     if next_ply < MAX_ACC_PLY {
                         self.acc.entries[next_ply].delta = delta;
                         self.acc.entries[next_ply].computed_pair = [false, false];
+                    }
+                    if next_ply < MAX_PLY {
+                        self.plies_from_null[next_ply] =
+                            self.plies_from_null[ply].saturating_add(1).min(b.halfmove);
+                        self.double_exts[next_ply] = self.double_exts[ply];
                     }
                     let mut s = -self.qsearch(b, -pb_beta, -pb_beta + 1, next_ply);
                     if s >= pb_beta {
@@ -1325,6 +1379,10 @@ impl EngineState {
             {
                 let s_beta = (tt_score - (depth * params::sing_beta_mult_x10()) / 10).max(-MATE_BOUND);
                 let s_depth = (depth - 1) >> 1;
+                let saved_k = self.killers[ply];
+                let saved_se = self.static_eval[ply];
+                let saved_pm = self.ply_move[ply];
+                let saved_pt1 = self.ply_pt1[ply];
                 self.excluded[ply] = tt_move;
                 let s_score = self.negamax::<false>(
                     b,
@@ -1336,12 +1394,20 @@ impl EngineState {
                     cut_node,
                 );
                 self.excluded[ply] = Move::NULL;
+                self.killers[ply] = saved_k;
+                self.static_eval[ply] = saved_se;
+                self.ply_move[ply] = saved_pm;
+                self.ply_pt1[ply] = saved_pt1;
                 if self.stopped {
                     return 0;
                 }
                 if s_score < s_beta {
                     ext = 1;
-                    if !IS_PV && s_score < s_beta - params::sing_dext_margin() && (ply as i32) < self.root_depth * 2 {
+                    if !IS_PV
+                        && s_score < s_beta - params::sing_dext_margin()
+                        && (ply as i32) < self.root_depth * 2
+                        && self.double_exts[ply] < 6
+                    {
                         ext = 2;
                     }
                 } else if s_beta >= beta {
@@ -1372,6 +1438,11 @@ impl EngineState {
             if next_ply < MAX_ACC_PLY {
                 self.acc.entries[next_ply].delta = delta;
                 self.acc.entries[next_ply].computed_pair = [false, false];
+            }
+            if next_ply < MAX_PLY {
+                self.plies_from_null[next_ply] =
+                    self.plies_from_null[ply].saturating_add(1).min(b.halfmove);
+                self.double_exts[next_ply] = self.double_exts[ply] + u8::from(ext == 2);
             }
 
             let root_nodes_start = self.nodes;
@@ -1474,7 +1545,7 @@ impl EngineState {
         let promo_rank = if us == WHITE { 0x00FF_0000_0000_0000u64 } else { 0x0000_0000_0000_FF00u64 };
         let has_promo_pawn = (b.pieces[PAWN as usize] & b.colors[us] & promo_rank) != 0;
         let mut idx: usize = 0;
-        let mut bad_caps: [MaybeUninit<(Move, i32)>; 32] = [MaybeUninit::uninit(); 32];
+        let mut bad_caps: [MaybeUninit<(Move, i32)>; 64] = [MaybeUninit::uninit(); 64];
         let mut bad_len: usize = 0;
         let mut bad_idx: usize = 0;
         let mut special_moves: [(Move, i32); 3] = [(Move::NULL, 0); 3];
@@ -1512,7 +1583,7 @@ impl EngineState {
                                 (unsafe { *b.mailbox.get_unchecked(cand.to()) }) as usize
                             };
                             if SEE_VAL[from_pc] > SEE_VAL[cap_pc] && !b.see_ge(cand, 0) {
-                                if bad_len < 32 {
+                                if bad_len < 64 {
                                     let payload = cs - (1 << 27);
                                     unsafe {
                                         bad_caps
@@ -1684,8 +1755,24 @@ impl EngineState {
             };
 
             let is_quiet = !mv.is_capture() && !mv.is_promo();
+            let from = mv.from();
+            let to = mv.to();
+            let pc = b.mailbox[from] as usize;
+            let gives_chk = b.gives_check(mv);
+            let pt_bonus = if is_quiet && m_score < (1 << 24) && pc != PAWN as usize {
+                if ((pawn_threats >> from) & 1) != 0 && ((pawn_threats >> to) & 1) == 0 {
+                    3500
+                } else if ((pawn_threats >> to) & 1) != 0 {
+                    -3500
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            let raw_hist = m_score - pt_bonus;
 
-            if !IS_PV && !is_root && !checked && moves_searched > 0 && best_score > -MATE_BOUND {
+            if !IS_PV && !is_root && !checked && !gives_chk && moves_searched > 0 && best_score > -MATE_BOUND {
                 if is_quiet {
                     if depth <= 4 {
                         let lim = if improving {
@@ -1708,7 +1795,7 @@ impl EngineState {
                         skip_quiets = true;
                         continue;
                     }
-                    if depth <= 3 && m_score < -params::hist_prune_mult() * depth {
+                    if depth <= 3 && raw_hist < -params::hist_prune_mult() * depth {
                         continue;
                     }
                     if depth <= 6 && !b.see_ge(mv, -params::see_quiet_mult() * depth) {
@@ -1723,9 +1810,6 @@ impl EngineState {
                 }
             }
 
-            let from = mv.from();
-            let to = mv.to();
-            let pc = b.mailbox[from] as usize;
             let cap_pc = if mv.flags() == FLAG_EP {
                 PAWN as usize
             } else if mv.is_capture() {
@@ -1743,6 +1827,11 @@ impl EngineState {
             if next_ply < MAX_ACC_PLY {
                 self.acc.entries[next_ply].delta = delta;
                 self.acc.entries[next_ply].computed_pair = [false, false];
+            }
+            if next_ply < MAX_PLY {
+                self.plies_from_null[next_ply] =
+                    self.plies_from_null[ply].saturating_add(1).min(b.halfmove);
+                self.double_exts[next_ply] = self.double_exts[ply];
             }
 
             moves_searched += 1;
@@ -1801,7 +1890,10 @@ impl EngineState {
                     if m_score >= (1 << 25) - 2 {
                         r -= 1024;
                     } else {
-                        r -= (m_score * 1024) / params::lmr_hist_div();
+                        r -= (raw_hist * 1024) / params::lmr_hist_div();
+                    }
+                    if gives_chk {
+                        r -= 1024;
                     }
                     if pc != PAWN as usize {
                         if ((pawn_threats >> from) & 1) != 0 && ((pawn_threats >> to) & 1) == 0 {
@@ -2012,6 +2104,19 @@ impl EngineState {
         self.ply_move = [Move::NULL; MAX_PLY];
         self.ply_pt1 = [0; MAX_PLY];
         self.killers = [[Move::NULL; 2]; MAX_PLY];
+        self.plies_from_null[0] = b.halfmove;
+        self.double_exts[0] = 0;
+        self.nmp_min_ply = 0;
+        for c in 0..2 {
+            for f in 0..64 {
+                for t in 0..64 {
+                    for th in 0..4 {
+                        let v = self.history[c][f][t][th];
+                        self.history[c][f][t][th] = v - (v >> 3);
+                    }
+                }
+            }
+        }
 
         self.acc.reset_root(b);
 
@@ -2074,12 +2179,18 @@ impl EngineState {
                     break;
                 }
                 if score <= alpha {
+                    beta = (alpha + beta) / 2;
                     alpha = (alpha - delta).max(-INF);
                     delta = delta + (delta >> 1);
                     if delta > 1500 {
                         alpha = -INF;
                     }
                 } else if score >= beta {
+                    if self.pv_len[0] > 0 && self.pv_table[0][0] != Move::NULL {
+                        best_move = self.pv_table[0][0];
+                        best_pv_len = self.pv_len[0];
+                        best_pv[..best_pv_len].copy_from_slice(&self.pv_table[0][..best_pv_len]);
+                    }
                     beta = (beta + delta).min(INF);
                     delta = delta + (delta >> 1);
                     if delta > 1500 {
@@ -2267,6 +2378,9 @@ impl EngineState {
         self.ply_move = [Move::NULL; MAX_PLY];
         self.ply_pt1 = [0; MAX_PLY];
         self.killers = [[Move::NULL; 2]; MAX_PLY];
+        self.plies_from_null[0] = b.halfmove;
+        self.double_exts[0] = 0;
+        self.nmp_min_ply = 0;
 
         self.acc.reset_root(b);
 
