@@ -93,6 +93,11 @@ export async function loadCachedNnueBytes(url: string): Promise<Uint8Array> {
   return bytes;
 }
 
+export async function getCachedNnueBytesOnly(url: string): Promise<Uint8Array | null> {
+  const cached = await idbGetBytes(url);
+  return cached && cached.byteLength > 64 ? cached : null;
+}
+
 export function countFenPieces(fen: string): number {
   const boardPart = fen.split(' ')[0] ?? '';
   let count = 0;

@@ -16,7 +16,7 @@ import { inCheckOf, legalMoves } from './movegen';
 import { moveToSan } from './san';
 import type { MultiPvLine, SearchInfo, SearchLimits, SearchResult } from './search';
 
-export type EngineBackend = 'rust-wasm-simd' | 'rust-wasm-scalar' | 'typescript';
+export type EngineBackend = 'rust-wasm-simd-smp' | 'rust-wasm-simd' | 'rust-wasm-scalar' | 'typescript';
 
 /**
  * Minimal valid wasm module containing a `v128.const` instruction. Validating
@@ -52,13 +52,35 @@ export function supportsWasmSimd128(): boolean {
 const MAX_IO_BYTES = 4096;
 const MAX_NNUE_BYTES = 26 * 1024 * 1024;
 const MAX_PV_PLY = 96;
+export const WASM_SMP_INITIAL_PAGES = 2816; // 176 MiB shared linear memory
+export const WASM_SMP_MAX_PAGES = 4096;     // 256 MiB max
 // Rust search.rs uses MATE = 29000 and MATE_BOUND = 28000.
 const RUST_MATE = 29000;
 const RUST_MATE_BOUND = 28000;
 const PROMO_CHARS = ['n', 'b', 'r', 'q'] as const;
 
 interface WasmExports {
-  memory: WebAssembly.Memory;
+  memory?: WebAssembly.Memory;
+  __stack_pointer?: WebAssembly.Global;
+  wasm_is_shared_smp?: () => number;
+  wasm_max_threads?: () => number;
+  wasm_worker_stack_top?: (tid: number) => number;
+  wasm_init_t?: (tid: number) => void;
+  wasm_reset_engine_t?: (tid: number) => void;
+  wasm_io_buf_ptr_t?: (tid: number) => number;
+  wasm_set_fen_t?: (tid: number, len: number) => number;
+  wasm_apply_uci_t?: (tid: number, len: number) => number;
+  wasm_search_t?: (tid: number, maxDepth: number, movetimeMs: number, multiPv: number) => bigint | number;
+  wasm_pv_ptr_t?: (tid: number) => number;
+  wasm_multipv_count_t?: (tid: number) => number;
+  wasm_multipv_score_t?: (tid: number, idx: number) => number;
+  wasm_multipv_pv_len_t?: (tid: number, idx: number) => number;
+  wasm_multipv_pv_ptr_t?: (tid: number, idx: number) => number;
+  wasm_last_depth_t?: (tid: number) => number;
+  wasm_last_seldepth_t?: (tid: number) => number;
+  wasm_last_time_ms_t?: (tid: number) => number;
+  wasm_last_score_t?: (tid: number) => number;
+  wasm_last_move_t?: (tid: number) => number;
   wasm_init: () => void;
   wasm_set_thread_id: (tid: number) => void;
   wasm_reset_engine: () => void;
@@ -162,6 +184,9 @@ function makeMultiPvLine(
 
 export class RustWasmEngine {
   private readonly ex: WasmExports;
+  private readonly mem: WebAssembly.Memory;
+  readonly isSharedSmp: boolean;
+  private tid = 0;
   readonly backend: EngineBackend;
   private readonly encoder = new TextEncoder();
   private activeRoot: Position | null = null;
@@ -171,19 +196,25 @@ export class RustWasmEngine {
   private stopFlag: Int32Array | null = null;
   private activeGen = 0;
 
-  private constructor(ex: WasmExports, backend: EngineBackend) {
+  private constructor(ex: WasmExports, mem: WebAssembly.Memory, backend: EngineBackend, tid: number, isSharedSmp: boolean) {
     this.ex = ex;
+    this.mem = mem;
     this.backend = backend;
+    this.tid = tid;
+    this.isSharedSmp = isSharedSmp;
   }
 
   /** Load SIMD128 wasm when supported, otherwise fall back to scalar wasm. */
-  static async load(baseUrl = '/', stopFlag: Int32Array | null = null): Promise<RustWasmEngine | null> {
+  static async load(baseUrl = '/', stopFlag: Int32Array | null = null, sharedMemory: WebAssembly.Memory | null = null, threadId = 0): Promise<RustWasmEngine | null> {
     const prefix = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
-    const candidates: Array<{ file: string; backend: EngineBackend }> = [];
-    if (supportsWasmSimd128()) {
-      candidates.push({ file: 'chess0-simd128.wasm', backend: 'rust-wasm-simd' });
+    const candidates: Array<{ file: string; backend: EngineBackend; shared: boolean }> = [];
+    if (sharedMemory && supportsWasmSimd128()) {
+      candidates.push({ file: 'chess0-simd128-smp.wasm', backend: 'rust-wasm-simd-smp', shared: true });
     }
-    candidates.push({ file: 'chess0-scalar.wasm', backend: 'rust-wasm-scalar' });
+    if (supportsWasmSimd128()) {
+      candidates.push({ file: 'chess0-simd128.wasm', backend: 'rust-wasm-simd', shared: false });
+    }
+    candidates.push({ file: 'chess0-scalar.wasm', backend: 'rust-wasm-scalar', shared: false });
 
     let lastErr: unknown = null;
     for (const candidate of candidates) {
@@ -217,16 +248,29 @@ export class RustWasmEngine {
                 rank,
               );
             },
+            ...(candidate.shared && sharedMemory ? { memory: sharedMemory } : {}),
           },
         };
         const { instance } = await WebAssembly.instantiate(bytes, imports);
         const ex = instance.exports as unknown as WasmExports;
-        if (!ex.memory) throw new Error('missing wasm memory export');
-        ref = new RustWasmEngine(ex, candidate.backend);
+        const mem = candidate.shared && sharedMemory ? sharedMemory : ex.memory;
+        if (!mem) throw new Error('missing wasm memory');
+        const isShared = candidate.shared && (ex.wasm_is_shared_smp?.() ?? 0) !== 0;
+        if (isShared && threadId > 0) {
+          if (!ex.__stack_pointer || typeof ex.wasm_worker_stack_top !== 'function') {
+            throw new Error('SMP module missing __stack_pointer or wasm_worker_stack_top');
+          }
+          ex.__stack_pointer.value = ex.wasm_worker_stack_top(threadId >>> 0);
+        }
+        ref = new RustWasmEngine(ex, mem, candidate.backend, threadId >>> 0, isShared);
         ref.stopFlag = stopFlag;
-        ref.ex.wasm_init();
-        if (typeof ref.ex.wasm_set_thread_id === 'function') {
-          ref.ex.wasm_set_thread_id(0);
+        if (typeof ex.wasm_init_t === 'function') {
+          ex.wasm_init_t(ref.tid);
+        } else {
+          ex.wasm_init();
+          if (typeof ex.wasm_set_thread_id === 'function') {
+            ex.wasm_set_thread_id(ref.tid);
+          }
         }
         return ref;
       } catch (err) {
@@ -249,15 +293,15 @@ export class RustWasmEngine {
     if (bytes.length === 0 || bytes.length > MAX_IO_BYTES) {
       throw new Error(`Rust WASM I/O payload out of range: ${bytes.length}`);
     }
-    const ptr = this.ex.wasm_io_buf_ptr();
-    new Uint8Array(this.ex.memory.buffer, ptr, bytes.length).set(bytes);
+    const ptr = this.ex.wasm_io_buf_ptr_t ? this.ex.wasm_io_buf_ptr_t(this.tid) : this.ex.wasm_io_buf_ptr();
+    new Uint8Array(this.mem.buffer, ptr, bytes.length).set(bytes);
     return bytes.length;
   }
 
   loadNnue(bytes: Uint8Array): boolean {
     if (bytes.length === 0 || bytes.length > MAX_NNUE_BYTES) return false;
     const ptr = this.ex.wasm_nnue_buf_ptr();
-    new Uint8Array(this.ex.memory.buffer, ptr, bytes.length).set(bytes);
+    new Uint8Array(this.mem.buffer, ptr, bytes.length).set(bytes);
     return this.ex.wasm_load_nnue(bytes.length) === 0;
   }
 
@@ -270,13 +314,11 @@ export class RustWasmEngine {
   }
 
   resetSearchState(): void {
-    this.ex.wasm_reset_engine();
+    if (this.ex.wasm_reset_engine_t) this.ex.wasm_reset_engine_t(this.tid); else this.ex.wasm_reset_engine();
   }
 
   setThreadId(tid: number): void {
-    if (typeof this.ex.wasm_set_thread_id === 'function') {
-      this.ex.wasm_set_thread_id(tid >>> 0);
-    }
+    this.tid = tid >>> 0; if (!this.isSharedSmp && typeof this.ex.wasm_set_thread_id === 'function') this.ex.wasm_set_thread_id(this.tid);
   }
 
   setStopFlag(flag: Int32Array | null): void {
@@ -292,14 +334,14 @@ export class RustWasmEngine {
 
   setFen(fen: string): boolean {
     const len = this.writeIo(fen);
-    const ok = this.ex.wasm_set_fen(len) === 0;
+    const ok = (this.ex.wasm_set_fen_t ? this.ex.wasm_set_fen_t(this.tid, len) : this.ex.wasm_set_fen(len)) === 0;
     this.lastSyncKey = null;
     return ok;
   }
 
   applyUci(uci: string): boolean {
     const len = this.writeIo(uci);
-    const ok = this.ex.wasm_apply_uci(len) === 1;
+    const ok = (this.ex.wasm_apply_uci_t ? this.ex.wasm_apply_uci_t(this.tid, len) : this.ex.wasm_apply_uci(len)) === 1;
     if (ok) this.lastSyncKey = null;
     return ok;
   }
@@ -325,7 +367,7 @@ export class RustWasmEngine {
   private readPvUci(ptr: number, len: number): string[] {
     const n = Math.max(0, Math.min(len, MAX_PV_PLY));
     if (n === 0 || ptr === 0) return [];
-    const dv = new DataView(this.ex.memory.buffer);
+    const dv = new DataView(this.mem.buffer);
     const out: string[] = [];
     for (let i = 0; i < n; i++) {
       const bits = dv.getUint16(ptr + i * 2, true);
@@ -348,7 +390,8 @@ export class RustWasmEngine {
     const cb = this.activeOnInfo;
     const root = this.activeRoot;
     if (!cb || !root) return;
-    const pvUci = this.readPvUci(this.ex.wasm_pv_ptr(), pvLen);
+    const pvPtr = this.ex.wasm_pv_ptr_t ? this.ex.wasm_pv_ptr_t(this.tid) : this.ex.wasm_pv_ptr();
+    const pvUci = this.readPvUci(pvPtr, pvLen);
     const line = makeMultiPvLine(rank + 1, score, root, pvUci);
     if (!line) return;
 
@@ -425,31 +468,33 @@ export class RustWasmEngine {
     let rawNodes: bigint | number = 0;
     this.activeGen = gen;
     try {
-      rawNodes = this.ex.wasm_search(maxDepth, movetime >>> 0, multiPv);
+      rawNodes = this.ex.wasm_search_t
+        ? this.ex.wasm_search_t(this.tid, maxDepth, movetime >>> 0, multiPv)
+        : this.ex.wasm_search(maxDepth, movetime >>> 0, multiPv);
     } finally {
       this.activeOnInfo = null;
       this.activeGen = 0;
     }
     const nodes = typeof rawNodes === 'bigint' ? Number(rawNodes) : rawNodes;
 
-    const depth = this.ex.wasm_last_depth();
-    const seldepth = this.ex.wasm_last_seldepth();
-    const timeMs = Math.max(1, this.ex.wasm_last_time_ms() >>> 0);
+    const depth = this.ex.wasm_last_depth_t ? this.ex.wasm_last_depth_t(this.tid) : this.ex.wasm_last_depth();
+    const seldepth = this.ex.wasm_last_seldepth_t ? this.ex.wasm_last_seldepth_t(this.tid) : this.ex.wasm_last_seldepth();
+    const timeMs = Math.max(1, (this.ex.wasm_last_time_ms_t ? this.ex.wasm_last_time_ms_t(this.tid) : this.ex.wasm_last_time_ms()) >>> 0);
     const nps = Math.round(nodes / (timeMs / 1000));
-    const bestBits = this.ex.wasm_last_move() & 0xffff;
+    const bestBits = (this.ex.wasm_last_move_t ? this.ex.wasm_last_move_t(this.tid) : this.ex.wasm_last_move()) & 0xffff;
     let bestMoveUci = bestBits !== 0 ? moveBitsToUci(bestBits) : '';
 
-    const count = Math.min(this.ex.wasm_multipv_count() >>> 0, 4);
+    const count = Math.min((this.ex.wasm_multipv_count_t ? this.ex.wasm_multipv_count_t(this.tid) : this.ex.wasm_multipv_count()) >>> 0, 4);
     const lines: MultiPvLine[] = [];
     for (let idx = 0; idx < count; idx++) {
-      const pvLen = this.ex.wasm_multipv_pv_len(idx) >>> 0;
+      const pvLen = (this.ex.wasm_multipv_pv_len_t ? this.ex.wasm_multipv_pv_len_t(this.tid, idx) : this.ex.wasm_multipv_pv_len(idx)) >>> 0;
       if (pvLen === 0) continue;
-      const pvUci = this.readPvUci(this.ex.wasm_multipv_pv_ptr(idx), pvLen);
-      const line = makeMultiPvLine(lines.length + 1, this.ex.wasm_multipv_score(idx), root, pvUci);
+      const pvUci = this.readPvUci(this.ex.wasm_multipv_pv_ptr_t ? this.ex.wasm_multipv_pv_ptr_t(this.tid, idx) : this.ex.wasm_multipv_pv_ptr(idx), pvLen);
+      const line = makeMultiPvLine(lines.length + 1, this.ex.wasm_multipv_score_t ? this.ex.wasm_multipv_score_t(this.tid, idx) : this.ex.wasm_multipv_score(idx), root, pvUci);
       if (line) lines.push(line);
     }
     if (lines.length === 0 && bestMoveUci) {
-      const line = makeMultiPvLine(1, this.ex.wasm_last_score(), root, [bestMoveUci]);
+      const line = makeMultiPvLine(1, this.ex.wasm_last_score_t ? this.ex.wasm_last_score_t(this.tid) : this.ex.wasm_last_score(), root, [bestMoveUci]);
       if (line) lines.push(line);
     }
     if (!bestMoveUci && lines.length > 0) {
@@ -464,7 +509,7 @@ export class RustWasmEngine {
       ? primary.scoreMate !== undefined
         ? { scoreMate: primary.scoreMate }
         : { scoreCp: primary.scoreCp ?? 0 }
-      : decodeScore(this.ex.wasm_last_score());
+      : decodeScore(this.ex.wasm_last_score_t ? this.ex.wasm_last_score_t(this.tid) : this.ex.wasm_last_score());
 
     return {
       bestMove,

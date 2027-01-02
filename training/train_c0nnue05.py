@@ -147,6 +147,7 @@ class C0NNUE05(nn.Module):
         buckets: int = 8,
         use_psqt: bool = True,
         use_vol: bool = True,
+        detach_vol: bool = True,
     ):
         super().__init__()
         self.inp = inp
@@ -154,6 +155,7 @@ class C0NNUE05(nn.Module):
         self.buckets = buckets
         self.use_psqt = bool(use_psqt)
         self.use_vol = bool(use_vol)
+        self.detach_vol = bool(detach_vol)
 
         self.emb = nn.EmbeddingBag(inp + 1, h1, mode="sum", padding_idx=inp)
         self.b1 = nn.Parameter(torch.zeros(h1))
@@ -232,7 +234,8 @@ class C0NNUE05(nn.Module):
 
         vol_cp = None
         if self.w2_vol is not None and self.b2_vol is not None:
-            vol = (h * self.w2_vol[bucket]).sum(dim=1) + self.b2_vol[bucket]
+            h_vol = h.detach() if self.detach_vol else h
+            vol = (h_vol * self.w2_vol[bucket]).sum(dim=1) + self.b2_vol[bucket]
             vol_cp = vol * float(VOL_SCALE)
         return ev_cp, vol_cp
 
@@ -453,10 +456,17 @@ def train_local(args) -> None:
         buckets=args.buckets,
         use_psqt=not args.no_psqt,
         use_vol=not args.no_vol,
+        detach_vol=not args.no_detach_vol,
     ).to(dev)
     if args.init_from_v4_bin:
         model.init_from_v4_bin(args.init_from_v4_bin)
         print(f"warm-started C0NNUE05 from C0NNUE04 binary: {args.init_from_v4_bin}")
+        if args.freeze_backbone:
+            for p in (model.emb.weight, model.b1, model.w2, model.b2):
+                p.requires_grad = False
+            if model.psqt is not None:
+                model.psqt.weight.requires_grad = False
+            print("freeze-backbone active: training ONLY volatility head (w2_vol, b2_vol) -> 0-cp eval drift!", flush=True)
 
     opt = torch.optim.AdamW(
         adamw_param_groups_v5(model, args.weight_decay), lr=args.lr, betas=(0.9, 0.999)
@@ -492,13 +502,21 @@ def train_local(args) -> None:
             tgt = args.wdl_lambda * t_eval + (1.0 - args.wdl_lambda) * bwdl
             ev_loss = torch.mean(torch.abs(p_wdl - tgt).pow(args.loss_power))
 
-            loss = ev_loss
-            if pred_vol is not None and float(bhs.sum().item()) > 0.0:
+            if args.freeze_backbone:
+                assert pred_vol is not None, "--freeze-backbone requires volatility head"
                 v_err = F.smooth_l1_loss(pred_vol / VOL_TARGET_CAP, bsw / VOL_TARGET_CAP, reduction="none")
                 vol_loss = (v_err * bhs).sum() / bhs.sum().clamp_min(1.0)
-                loss = loss + args.vol_weight * vol_loss
+                loss = vol_loss
                 vol_sum += float(vol_loss.item())
                 vol_batches += 1
+            else:
+                loss = ev_loss
+                if pred_vol is not None and float(bhs.sum().item()) > 0.0:
+                    v_err = F.smooth_l1_loss(pred_vol / VOL_TARGET_CAP, bsw / VOL_TARGET_CAP, reduction="none")
+                    vol_loss = (v_err * bhs).sum() / bhs.sum().clamp_min(1.0)
+                    loss = loss + args.vol_weight * vol_loss
+                    vol_sum += float(vol_loss.item())
+                    vol_batches += 1
 
             loss.backward()
             opt.step()
@@ -553,6 +571,7 @@ def train_streaming(args) -> None:
         buckets=args.buckets,
         use_psqt=not args.no_psqt,
         use_vol=not args.no_vol,
+        detach_vol=not args.no_detach_vol,
     ).to(dev)
     if args.init_from_v4_bin and not args.resume:
         base_model.init_from_v4_bin(args.init_from_v4_bin)
@@ -941,6 +960,8 @@ def main() -> None:
     ap.add_argument("--resume", default="")
     ap.add_argument("--ndd2-vol", default="", help="NDD2 volatility corpus mixed on GPU into streaming batches")
     ap.add_argument("--vol-mix-ratio", type=float, default=0.08, help="Fraction of each streaming batch from --ndd2-vol")
+    ap.add_argument("--freeze-backbone", action="store_true", help="Freeze eval backbone bit-exact from v4 and train ONLY volatility head")
+    ap.add_argument("--no-detach-vol", action="store_true", help="Allow vol_loss gradients into shared w1 (default: detached)")
     args = ap.parse_args()
 
     streaming = bool(args.binpack or args.hf_manifest)

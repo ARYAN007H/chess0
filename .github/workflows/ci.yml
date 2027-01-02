@@ -55,6 +55,11 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
 
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: wasm32-unknown-unknown
+          components: rust-src
+
       - name: Install binaryen (wasm-opt)
         run: |
           sudo apt-get update -qq
@@ -79,11 +84,23 @@ jobs:
             target/wasm32-unknown-unknown/release/chess0_rs.wasm \
             -o ../../public/chess0-scalar.wasm
 
+          RUSTFLAGS="-D warnings -C strip=symbols -C target-feature=+simd128,+atomics,+bulk-memory,+mutable-globals -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--initial-memory=184549376 -C link-arg=--max-memory=268435456 -C link-arg=--export=__stack_pointer" \
+            cargo +nightly build --release --target wasm32-unknown-unknown --lib --features wasm-smp \
+            -Z build-std=core,panic_abort
+          wasm-opt -O4 \
+            --enable-threads --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --enable-simd \
+            --strip-debug --strip-producers \
+            target/wasm32-unknown-unknown/release/chess0_rs.wasm \
+            -o ../../public/chess0-simd128-smp.wasm
+
       - name: Report raw and gzip WASM sizes
         run: |
-          for f in public/chess0-simd128.wasm public/chess0-scalar.wasm; do
+          for f in public/chess0-simd128.wasm public/chess0-scalar.wasm public/chess0-simd128-smp.wasm; do
             echo "$f: $(stat -c%s "$f") bytes raw, $(gzip -c "$f" | wc -c) bytes gzip"
           done
+
+      - name: Verify Shared-Memory WASM Lazy SMP (Live 2-Worker Shared 64 MiB TT Test)
+        run: node scripts/verify-wasm-smp.mjs public/chess0-simd128-smp.wasm public/nnue-v1.bin 9
 
       - run: bun install --frozen-lockfile
 

@@ -176,52 +176,87 @@ pub struct EngineState {
     pub saved_hard_ms: u64,
 }
 
+pub const MAX_WASM_THREADS: usize = 8;
+
+impl EngineState {
+    pub const fn zeroed() -> Self {
+        Self {
+            acc: AccStack::zeroed(),
+            lmr: [[0; 64]; 64],
+            lmr_epoch: 0,
+            root_excluded: [Move::NULL; 4],
+            root_excluded_len: 0,
+            history: [[[0; 64]; 64]; 2],
+            cont_hist: [[0; 384]; 384],
+            cap_hist: [[0; 6]; 768],
+            killers: [[Move::NULL; 2]; MAX_PLY],
+            counter_moves: [[[Move::NULL; 64]; 64]; 2],
+            pawn_corr: [[0; CORR_SIZE]; 2],
+            np_corr: [[[0; CORR_SIZE]; 2]; 2],
+            minor_corr: [[0; CORR_SIZE]; 2],
+            major_corr: [[0; CORR_SIZE]; 2],
+            cont_corr: [[0; 384]; 2],
+            static_eval: [0; MAX_PLY],
+            excluded: [Move::NULL; MAX_PLY],
+            ply_move: [Move::NULL; MAX_PLY],
+            ply_pt1: [0; MAX_PLY],
+            pv_table: [[Move::NULL; MAX_PLY]; MAX_PLY],
+            pv_len: [0; MAX_PLY],
+            hash_hist: [0; HASH_HIST_CAP],
+            game_ply: 0,
+            nodes: 0,
+            root_node_counts: [0; 4096],
+            seldepth: 0,
+            root_depth: 0,
+            stopped: false,
+            root_vol_x: 0,
+            vol_cache: [0; VOL_CACHE_SIZE],
+            hard_deadline_ms: 0,
+            max_nodes: 0,
+            now_fn: None,
+            thread_id: 0,
+            external_stop: None,
+            ponder_active: None,
+            ponder_hit_pending: false,
+            ponder_hit_ms: 0,
+            saved_hard_ms: 0,
+        }
+    }
+}
+
 /// 100% all-zero static initializer -> 0 bytes in .wasm binary!
-static ENGINE: SyncCell<EngineState> = SyncCell::new(EngineState {
-    acc: AccStack::zeroed(),
-    lmr: [[0; 64]; 64],
-    lmr_epoch: 0,
-    root_excluded: [Move::NULL; 4],
-    root_excluded_len: 0,
-    history: [[[0; 64]; 64]; 2],
-    cont_hist: [[0; 384]; 384],
-    cap_hist: [[0; 6]; 768],
-    killers: [[Move::NULL; 2]; MAX_PLY],
-    counter_moves: [[[Move::NULL; 64]; 64]; 2],
-    pawn_corr: [[0; CORR_SIZE]; 2],
-    np_corr: [[[0; CORR_SIZE]; 2]; 2],
-    minor_corr: [[0; CORR_SIZE]; 2],
-    major_corr: [[0; CORR_SIZE]; 2],
-    cont_corr: [[0; 384]; 2],
-    static_eval: [0; MAX_PLY],
-    excluded: [Move::NULL; MAX_PLY],
-    ply_move: [Move::NULL; MAX_PLY],
-    ply_pt1: [0; MAX_PLY],
-    pv_table: [[Move::NULL; MAX_PLY]; MAX_PLY],
-    pv_len: [0; MAX_PLY],
-    hash_hist: [0; HASH_HIST_CAP],
-    game_ply: 0,
-    nodes: 0,
-    root_node_counts: [0; 4096],
-    seldepth: 0,
-    root_depth: 0,
-    stopped: false,
-    root_vol_x: 0,
-    vol_cache: [0; VOL_CACHE_SIZE],
-    hard_deadline_ms: 0,
-    max_nodes: 0,
-    now_fn: None,
-    thread_id: 0,
-    external_stop: None,
-    ponder_active: None,
-    ponder_hit_pending: false,
-    ponder_hit_ms: 0,
-    saved_hard_ms: 0,
-});
+#[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
+static ENGINES: SyncCell<[EngineState; MAX_WASM_THREADS]> = SyncCell::new([
+    EngineState::zeroed(),
+    EngineState::zeroed(),
+    EngineState::zeroed(),
+    EngineState::zeroed(),
+    EngineState::zeroed(),
+    EngineState::zeroed(),
+    EngineState::zeroed(),
+    EngineState::zeroed(),
+]);
+
+#[cfg(not(all(target_arch = "wasm32", feature = "wasm-smp")))]
+static ENGINE: SyncCell<EngineState> = SyncCell::new(EngineState::zeroed());
 
 #[inline(always)]
 pub fn engine_mut() -> &'static mut EngineState {
-    unsafe { &mut *ENGINE.get() }
+    engine_mut_for(0)
+}
+
+#[inline(always)]
+pub fn engine_mut_for(tid: usize) -> &'static mut EngineState {
+    #[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
+    {
+        let idx = tid.min(MAX_WASM_THREADS - 1);
+        unsafe { &mut (*ENGINES.get())[idx] }
+    }
+    #[cfg(not(all(target_arch = "wasm32", feature = "wasm-smp")))]
+    {
+        let _ = tid;
+        unsafe { &mut *ENGINE.get() }
+    }
 }
 
 fn approx_ln(x: f64) -> f64 {
@@ -262,9 +297,9 @@ impl EngineState {
         self.init();
         // Native Lazy SMP shares one TT: only the main thread may wipe it.
         // WASM workers each own a private module instance / TT, so every worker clears.
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", not(feature = "wasm-smp")))]
         SHARED_TT.clear();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-smp"))]
         if self.thread_id == 0 {
             SHARED_TT.clear();
         }
@@ -1288,6 +1323,9 @@ impl EngineState {
 
             let root_nodes_start = self.nodes;
             let new_depth = depth - 1 + ext;
+            if IS_PV {
+                self.pv_len[next_ply] = 0;
+            }
             let score = -self.negamax::<IS_PV>(
                 b,
                 new_depth,
@@ -1644,6 +1682,9 @@ impl EngineState {
             let mut score: i32;
 
             if moves_searched == 1 {
+                if IS_PV {
+                    self.pv_len[next_ply] = 0;
+                }
                 score = -self.negamax::<IS_PV>(
                     b,
                     new_depth,
@@ -1732,6 +1773,7 @@ impl EngineState {
                     );
                 }
                 if IS_PV && score > alpha && score < beta {
+                    self.pv_len[next_ply] = 0;
                     score = -self.negamax::<true>(
                         b,
                         new_depth,
@@ -1848,9 +1890,9 @@ impl EngineState {
         F: FnMut(&SearchInfo),
     {
         self.init();
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", not(feature = "wasm-smp")))]
         SHARED_TT.new_search();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-smp"))]
         if self.thread_id == 0 {
             SHARED_TT.new_search();
         }
@@ -2112,9 +2154,9 @@ impl EngineState {
         }
 
         self.init();
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", not(feature = "wasm-smp")))]
         SHARED_TT.new_search();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-smp"))]
         if self.thread_id == 0 {
             SHARED_TT.new_search();
         }

@@ -204,8 +204,8 @@ jobs:
           om["lichess_opening_explorer"]["enabled"] = True
           om["lichess_opening_explorer"]["min_time"] = 15
           om["lichess_opening_explorer"]["source"] = "masters"
-          om["lichess_opening_explorer"]["sort"] = "winrate"
-          om["lichess_opening_explorer"]["min_games"] = 10
+          om["lichess_opening_explorer"]["sort"] = "games"
+          om["lichess_opening_explorer"]["min_games"] = 500
           om["lichess_cloud_analysis"]["enabled"] = False
           om["online_egtb"]["enabled"] = True
           om["online_egtb"]["min_time"] = 10
@@ -215,8 +215,9 @@ jobs:
 
           dor = cfg["engine"]["draw_or_resign"]
           dor["resign_enabled"] = True
-          dor["resign_score"] = -900
-          dor["resign_moves"] = 4
+          dor["resign_score"] = -1800
+          dor["resign_moves"] = 6
+          dor["resign_for_egtb_minus_two"] = False
           dor["offer_draw_enabled"] = True
           dor["offer_draw_score"] = 0
           dor["offer_draw_moves"] = 8
@@ -251,6 +252,7 @@ jobs:
           PY
 
       - name: Run Bot for This Cycle
+        id: run_bot
         env:
           HOURS: ${{ inputs.hours || '5.75' }}
         run: |
@@ -264,11 +266,11 @@ jobs:
           )
           echo "Running Unleashed lichess-bot for ${SECONDS_TOTAL}s on $(nproc) cores"
           set +e
-          timeout --signal=INT --kill-after=30s "${SECONDS_TOTAL}s" \
+          timeout --signal=INT --kill-after=120s "${SECONDS_TOTAL}s" \
             ./venv/bin/python -u lichess-bot.py -v --logfile bot.log
           status=$?
           set -e
-          if [[ "$status" -ne 0 && "$status" -ne 124 && "$status" -ne 130 ]]; then
+          if [[ "$status" -ne 0 && "$status" -ne 124 && "$status" -ne 130 && "$status" -ne 137 && "$status" -ne 143 ]]; then
             echo "lichess-bot exited with status $status"
             sed -E 's/lip_[A-Za-z0-9]+/lip_***REDACTED***/g' bot.log | tail -n 80
             exit "$status"
@@ -290,7 +292,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Start Next 6h Cycle
-        if: ${{ success() }}
+        if: ${{ !cancelled() && steps.run_bot.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

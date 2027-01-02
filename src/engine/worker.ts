@@ -1,9 +1,12 @@
 /**
  * Web worker entry: owns the searching Position and answers requests from
- * the UI. Supports SharedArrayBuffer instant-abort (`stopFlag` [stop, gen])
- * so stale queued or running WASM searches exit in <1 ms, and guarantees
- * every `search` request ALWAYS posts either `bestmove` or `error` with `id`
- * so main-thread promises can never deadlock.
+ * the UI. Supports:
+ * - True Shared-Memory WASM Lazy SMP (`chess0-simd128-smp.wasm` with a single
+ *   shared 64 MiB lock-free AtomicU64 TT + single-copy NNUE across 1..8 workers)
+ * - Progressive 10M NNUE boot (instant cached 10M on repeat visits; instant 201 KB
+ *   v1 boot + background 10M upgrade on first visit, applied race-free while idle)
+ * - SharedArrayBuffer instant-abort (`stopFlag` [stop, gen]) so stale searches
+ *   exit in <1 ms and main-thread promises never deadlock.
  */
 
 import { Engine } from './engine';
@@ -13,11 +16,13 @@ import { evalNnueWhitePov, loadNnueWeights } from './nnue';
 import { setEvalOverride, clearEvalCaches } from './evalV3';
 import { RustWasmEngine } from './rustWasm';
 import type { EngineBackend } from './rustWasm';
-import { loadCachedNnueBytes } from './cloudCache';
+import { getCachedNnueBytesOnly, loadCachedNnueBytes } from './cloudCache';
 
 const engine = new Engine();
 const ctx = self as unknown as Worker;
 const BASE_URL = import.meta.env.BASE_URL;
+const NNUE_10M_URL = `${BASE_URL}nnue-v4-10m.bin`;
+const NNUE_V1_URL = `${BASE_URL}nnue-v1.bin`;
 
 let rust: RustWasmEngine | null = null;
 let backend: EngineBackend = 'typescript';
@@ -25,9 +30,11 @@ let baseFen = engine.fen();
 let historyUcis: string[] = [];
 let workerThreadId = 0;
 let stopFlag: Int32Array | null = null;
+let sharedMemory: WebAssembly.Memory | null = null;
+let nnueTier: 'none' | 'v1' | '10m' = 'none';
 
 export interface WorkerRequest {
-  type: 'reset' | 'move' | 'undo' | 'search' | 'setThread' | 'setStopBuffer';
+  type: 'init' | 'reset' | 'move' | 'undo' | 'search' | 'setThread' | 'setStopBuffer' | 'apply10mNnue';
   id?: number;
   gen?: number;
   fen?: string;
@@ -40,6 +47,7 @@ export interface WorkerRequest {
   intent?: 'move' | 'eval';
   threadId?: number;
   buffer?: SharedArrayBuffer;
+  sharedMemory?: WebAssembly.Memory | null;
 }
 
 function isStaleGen(gen?: number): boolean {
@@ -47,9 +55,54 @@ function isStaleGen(gen?: number): boolean {
   return Atomics.load(stopFlag, 1) !== gen || Atomics.load(stopFlag, 0) !== 0;
 }
 
-async function initRuntime(): Promise<void> {
+let initConfigResolve!: () => void;
+const initConfigPromise = new Promise<void>((resolve) => {
+  initConfigResolve = resolve;
+});
+let initConfigured = false;
+// Fallback for standalone worker callers that don't send an explicit 'init' message.
+setTimeout(() => {
+  if (!initConfigured) {
+    initConfigured = true;
+    initConfigResolve();
+  }
+}, 300);
+
+function loadBytesIntoEngine(bytes: Uint8Array, tier: 'v1' | '10m'): boolean {
+  let active = false;
+  if (rust) {
+    if (!rust.loadNnue(bytes)) return false;
+    active = true;
+  }
+  if (tier === 'v1') {
+    try {
+      loadNnueWeights(bytes);
+      setEvalOverride(evalNnueWhitePov);
+      clearEvalCaches();
+      active = true;
+    } catch {
+      // Hand eval fallback if JS NNUE rejects.
+    }
+  }
+  if (active) nnueTier = tier;
+  return active;
+}
+
+async function prefetch10mInBackground(): Promise<void> {
   try {
-    rust = await RustWasmEngine.load(BASE_URL, stopFlag);
+    const bytes = await loadCachedNnueBytes(NNUE_10M_URL);
+    if (bytes.byteLength > 1_000_000) {
+      ctx.postMessage({ type: 'nnue10mReady', byteLength: bytes.byteLength });
+    }
+  } catch {
+    // Optional on deployments that only ship nnue-v1.bin (e.g., GitHub Pages).
+  }
+}
+
+async function initRuntime(): Promise<void> {
+  await initConfigPromise;
+  try {
+    rust = await RustWasmEngine.load(BASE_URL, stopFlag, sharedMemory, workerThreadId);
     rust?.setThreadId(workerThreadId);
     rust?.setStopFlag(stopFlag);
   } catch (err) {
@@ -58,25 +111,38 @@ async function initRuntime(): Promise<void> {
   backend = rust ? rust.backend : 'typescript';
 
   let nnueActive = false;
+  // In shared-memory SMP mode, Worker 0 owns the single shared NET instance in linear memory;
+  // helpers 1..N-1 skip loading NNUE altogether once Worker 0 signals ready!
+  if (rust?.isSharedSmp && workerThreadId > 0) {
+    nnueActive = rust.isNnueLoaded();
+    ctx.postMessage({ type: 'nnue', active: nnueActive, backend, sharedSmp: true, tier: nnueActive ? 'shared' : 'none' });
+    return;
+  }
+
   try {
-    const bytes = await loadCachedNnueBytes(`${BASE_URL}nnue-v1.bin`);
-    if (rust) {
-      if (!rust.loadNnue(bytes)) throw new Error('Rust WASM rejected NNUE weights');
+    const cached10m = await getCachedNnueBytesOnly(NNUE_10M_URL);
+    if (cached10m && cached10m.byteLength > 1_000_000 && loadBytesIntoEngine(cached10m, '10m')) {
       nnueActive = true;
-    }
-    try {
-      loadNnueWeights(bytes);
-      setEvalOverride(evalNnueWhitePov);
-      clearEvalCaches();
-      nnueActive = true;
-    } catch {
-      // C0NNUE04 nets are Rust-WASM native; JS fallback keeps hand eval if WASM unavailable.
+    } else {
+      const v1Bytes = await loadCachedNnueBytes(NNUE_V1_URL);
+      if (loadBytesIntoEngine(v1Bytes, 'v1')) {
+        nnueActive = true;
+      }
+      if (workerThreadId === 0) {
+        void prefetch10mInBackground();
+      }
     }
   } catch (err) {
     console.warn('[chess0 worker] NNUE unavailable, using hand eval:', err instanceof Error ? err.message : err);
   }
 
-  ctx.postMessage({ type: 'nnue', active: nnueActive, backend });
+  ctx.postMessage({
+    type: 'nnue',
+    active: nnueActive,
+    backend,
+    sharedSmp: Boolean(rust?.isSharedSmp),
+    tier: nnueTier,
+  });
 }
 
 function postBestMove(msg: WorkerRequest, result: SearchResult, cancelled = false): void {
@@ -124,6 +190,44 @@ function postCancelled(msg: WorkerRequest): void {
 async function handleMessage(msg: WorkerRequest): Promise<void> {
   try {
     switch (msg.type) {
+      case 'init': {
+        if (typeof msg.threadId === 'number') {
+          workerThreadId = Math.max(0, Math.floor(msg.threadId));
+        }
+        if (msg.buffer instanceof SharedArrayBuffer && msg.buffer.byteLength >= 8) {
+          stopFlag = new Int32Array(msg.buffer);
+        }
+        if (msg.sharedMemory instanceof WebAssembly.Memory) {
+          sharedMemory = msg.sharedMemory;
+        }
+        if (!initConfigured) {
+          initConfigured = true;
+          initConfigResolve();
+        }
+        await runtimePromise;
+        break;
+      }
+      case 'apply10mNnue': {
+        try {
+          await runtimePromise;
+          if (nnueTier !== '10m' && !(rust?.isSharedSmp && workerThreadId > 0)) {
+            const cached10m = await getCachedNnueBytesOnly(NNUE_10M_URL);
+            if (cached10m && cached10m.byteLength > 1_000_000 && loadBytesIntoEngine(cached10m, '10m')) {
+              rust?.resetSearchState();
+              ctx.postMessage({
+                type: 'nnue',
+                active: true,
+                backend,
+                sharedSmp: Boolean(rust?.isSharedSmp),
+                tier: '10m',
+              });
+            }
+          }
+        } finally {
+          ctx.postMessage({ type: 'nnue10mApplied' });
+        }
+        break;
+      }
       case 'setThread': {
         workerThreadId = Math.max(0, Math.floor(msg.threadId ?? 0));
         rust?.setThreadId(workerThreadId);

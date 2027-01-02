@@ -94,7 +94,7 @@ def main() -> None:
     assert os.path.isfile(chess0_cli), f"missing {chess0_cli}"
 
     run(
-        f"{chess0_cli} datagen --format ndd2 --games 25000 --nodes 6000 --threads 4 "
+        f"{chess0_cli} datagen --format ndd2 --games 16000 --nodes 6000 --threads 4 "
         f"--opening-plies 8 --nnue {BASE_BIN} --seed 20270101 --out {NDD2_BIN}",
         cwd=REPO_DIR,
         env=env,
@@ -108,28 +108,16 @@ def main() -> None:
         else f"--init-from-v4-bin {BASE_BIN}"
     )
 
-    n_gpus = detect_gpu_count()
     train_script = os.path.join(REPO_DIR, "training", "train_c0nnue05.py")
-    launcher = (
-        f"{sys.executable} -m torch.distributed.run --standalone --nproc_per_node={n_gpus}"
-        if n_gpus > 1
-        else f"{sys.executable} -u"
-    )
     env["PYTHONUNBUFFERED"] = "1"
-    env.setdefault("NCCL_DEBUG", "WARN")
     cmd = (
-        f"{launcher} {train_script} "
-        f"--hf-manifest test80-ft "
-        f"--ndd2-vol {NDD2_BIN} --vol-mix-ratio 0.05 "
-        f"{init_or_resume} "
-        f"--feeder-lib {feeder_lib} "
-        f"--scratch-dir {SCRATCH_DIR} "
+        f"{sys.executable} -u {train_script} "
+        f"--data {NDD2_BIN} "
+        f"--init-from-v4-bin {BASE_BIN} "
+        f"--freeze-backbone --no-psqt "
         f"--features halfk32 --h1 416 --buckets 8 "
-        f"--batch 16384 --lr 2.0e-4 --lr-min 1.0e-5 "
-        f"--schedule cosine --weight-decay 0.001 --vol-weight 0.04 --ema-decay 0.999 "
-        f"--total-positions 3000000000 --superbatch-size 100000000 --max-hours 9.8 "
-        f"--reservoir 1048576 --feeder-threads 4 "
-        f"--checkpoint {WORK_DIR}/c0nnue05-halfk32-416-10m.pt "
+        f"--epochs 24 --batch 8192 --lr 2.0e-3 --lr-min 5.0e-5 "
+        f"--weight-decay 0.0005 --ema-decay 0.995 "
         f"--out {OUT_BIN} --parity-check"
     )
     run(cmd, cwd=REPO_DIR, env=env)

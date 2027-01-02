@@ -1,11 +1,17 @@
 /**
- * Multi-worker Lazy SMP pool with SharedArrayBuffer instant-abort.
- * Resilient by design: uses per-helper `.catch(() => null)` + post-leader
- * grace cap so a slow or failed helper worker can NEVER deadlock the UI.
+ * Multi-worker Lazy SMP pool with True Shared-Memory WASM (`SharedArrayBuffer`
+ * + single shared 64 MiB lock-free AtomicU64 TT + single-copy 10M NNUE) and
+ * instant-abort. Falls back automatically to isolated SIMD128/scalar workers
+ * when crossOriginIsolated is unavailable.
  */
 
 import { EngineClient } from './engineClient';
 import type { EngineBestMove, EngineInfoEvent, SearchOptions } from './engineClient';
+import {
+  supportsWasmSimd128,
+  WASM_SMP_INITIAL_PAGES,
+  WASM_SMP_MAX_PAGES,
+} from './engine/rustWasm';
 
 type InfoHandler = (info: EngineInfoEvent) => void;
 
@@ -20,7 +26,7 @@ export function supportsSharedAbort(): boolean {
 
 export function defaultThreadCount(): number {
   const hc = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4;
-  return Math.max(1, Math.min(4, Math.floor(hc / 2)));
+  return Math.max(1, Math.min(8, Math.floor(hc / 2)));
 }
 
 export class EnginePoolClient {
@@ -28,7 +34,13 @@ export class EnginePoolClient {
   private readyPromise: Promise<void>;
   private stopBuf: SharedArrayBuffer | null = null;
   private stopInt32: Int32Array | null = null;
+  private sharedMemory: WebAssembly.Memory | null = null;
+  private sharedSmpActive = false;
   private generation = 1;
+  private searching = false;
+  private pending10mUpgrade = false;
+  private smpInitPromise: Promise<boolean>;
+  private nnueUpgradePromise: Promise<void> = Promise.resolve();
 
   constructor(threads: number) {
     const n = Math.max(1, Math.min(8, threads | 0));
@@ -37,11 +49,55 @@ export class EnginePoolClient {
       this.stopInt32 = new Int32Array(this.stopBuf);
       Atomics.store(this.stopInt32, 0, 0);
       Atomics.store(this.stopInt32, 1, this.generation);
+
+      if (supportsWasmSimd128() && typeof WebAssembly !== 'undefined') {
+        try {
+          this.sharedMemory = new WebAssembly.Memory({
+            initial: WASM_SMP_INITIAL_PAGES,
+            maximum: WASM_SMP_MAX_PAGES,
+            shared: true,
+          });
+        } catch {
+          this.sharedMemory = null;
+        }
+      }
     }
-    for (let i = 0; i < n; i++) {
-      this.workers.push(new EngineClient(i, this.stopBuf));
+
+    const on10mReady = () => {
+      this.pending10mUpgrade = true;
+      if (!this.searching) {
+        this.flush10mUpgrade();
+      }
+    };
+
+    // Worker 0 initializes first (populates shared attack tables & loads NNUE into shared memory).
+    const leader = new EngineClient(0, this.stopBuf, this.sharedMemory, false, on10mReady);
+    this.workers.push(leader);
+    for (let i = 1; i < n; i++) {
+      this.workers.push(new EngineClient(i, this.stopBuf, this.sharedMemory, true));
     }
+
+    // Once Worker 0 finishes WASM + NNUE init, launch helpers against the exact same sharedMemory
+    // (if SMP succeeded) or isolated memory (if falling back).
+    this.smpInitPromise = leader.isSharedSmp.then((isSmp) => {
+      this.sharedSmpActive = isSmp;
+      const helperMem = isSmp ? this.sharedMemory : null;
+      for (let i = 1; i < this.workers.length; i++) {
+        this.workers[i].startInit(i, this.stopBuf, helperMem);
+      }
+      return isSmp;
+    });
+
     this.readyPromise = Promise.all(this.workers.map((w) => w.waitReady())).then(() => undefined);
+  }
+
+  private flush10mUpgrade(): void {
+    if (!this.pending10mUpgrade || this.searching) return;
+    this.pending10mUpgrade = false;
+    const task = this.sharedSmpActive
+      ? (this.workers[0]?.apply10mNnue() ?? Promise.resolve())
+      : Promise.all(this.workers.map((w) => w.apply10mNnue())).then(() => undefined);
+    this.nnueUpgradePromise = this.nnueUpgradePromise.then(() => task).catch(() => undefined);
   }
 
   get size(): number {
@@ -50,6 +106,10 @@ export class EnginePoolClient {
 
   get hasSharedAbort(): boolean {
     return this.stopInt32 !== null;
+  }
+
+  get hasSharedSmp(): boolean {
+    return this.sharedSmpActive;
   }
 
   abort(): void {
@@ -90,57 +150,83 @@ export class EnginePoolClient {
 
   async search(options: SearchOptions, onInfo?: InfoHandler): Promise<EngineBestMove> {
     if (this.workers.length === 0) throw new Error('EnginePoolClient has no active workers');
+    if (this.workers.length > 1) {
+      await this.smpInitPromise;
+    }
+    if (this.pending10mUpgrade && !this.searching) {
+      this.flush10mUpgrade();
+    }
+    await this.nnueUpgradePromise;
 
     const gen = this.beginSearchGen();
     const opts: SearchOptions = { ...options, gen };
+    const useHelpers =
+      this.workers.length > 1 &&
+      (opts.depth === undefined || (this.sharedSmpActive && opts.depth >= 7));
 
-    if (opts.depth !== undefined || this.workers.length === 1) {
-      return this.workers[0].search(opts, onInfo);
+    if (!useHelpers) {
+      this.searching = true;
+      try {
+        return await this.workers[0].search(opts, onInfo);
+      } finally {
+        this.searching = false;
+        this.flush10mUpgrade();
+      }
     }
 
-    const leaderPromise = this.workers[0].search(opts, onInfo);
-    const helperPromises = this.workers.slice(1).map((w) => w.search(opts).catch(() => null));
-
-    let leaderResult: EngineBestMove | null = null;
+    this.searching = true;
     try {
-      leaderResult = await leaderPromise;
-    } catch {
-      leaderResult = null;
+      const leaderPromise = this.workers[0].search(opts, onInfo);
+      const helperPromises = this.workers.slice(1).map((w) => w.search(opts).catch(() => null));
+
+      let leaderResult: EngineBestMove | null = null;
+      try {
+        leaderResult = await leaderPromise;
+      } catch {
+        leaderResult = null;
+      }
+
+      if (this.stopInt32 && Atomics.load(this.stopInt32, 1) === gen) {
+        Atomics.store(this.stopInt32, 0, 1);
+      }
+
+      const helpersSettled = await Promise.race([
+        Promise.all(helperPromises),
+        new Promise<Array<EngineBestMove | null>>((resolve) =>
+          window.setTimeout(() => resolve([]), leaderResult ? 180 : 1200),
+        ),
+      ]);
+
+      const results: EngineBestMove[] = [];
+      if (leaderResult && !leaderResult.cancelled) results.push(leaderResult);
+      for (const r of helpersSettled) {
+        if (r && !r.cancelled && r.uci) results.push(r);
+      }
+
+      if (results.length === 0) {
+        if (leaderResult) return leaderResult;
+        throw new Error('All search workers failed or were aborted');
+      }
+
+      // In shared-memory SMP, Worker 0 holds the authoritative Multi-PV & complete root result
+      // while helpers contribute shared-TT speed and aggregate NPS.
+      let best = this.sharedSmpActive && leaderResult && !leaderResult.cancelled ? leaderResult : results[0];
+      if (!this.sharedSmpActive) {
+        for (const r of results) {
+          if (r.depth > best.depth || (r.depth === best.depth && r.nodes > best.nodes)) best = r;
+        }
+      }
+
+      return {
+        ...best,
+        nodes: results.reduce((a, r) => a + r.nodes, 0),
+        nps: results.reduce((a, r) => a + r.nps, 0),
+        timeMs: results.reduce((a, r) => Math.max(a, r.timeMs), 0),
+      };
+    } finally {
+      this.searching = false;
+      this.flush10mUpgrade();
     }
-
-    if (this.stopInt32 && Atomics.load(this.stopInt32, 1) === gen) {
-      Atomics.store(this.stopInt32, 0, 1);
-    }
-
-    const helpersSettled = await Promise.race([
-      Promise.all(helperPromises),
-      new Promise<Array<EngineBestMove | null>>((resolve) =>
-        window.setTimeout(() => resolve([]), leaderResult ? 180 : 1200),
-      ),
-    ]);
-
-    const results: EngineBestMove[] = [];
-    if (leaderResult && !leaderResult.cancelled) results.push(leaderResult);
-    for (const r of helpersSettled) {
-      if (r && !r.cancelled && r.uci) results.push(r);
-    }
-
-    if (results.length === 0) {
-      if (leaderResult) return leaderResult;
-      throw new Error('All search workers failed or were aborted');
-    }
-
-    let best = results[0];
-    for (const r of results) {
-      if (r.depth > best.depth || (r.depth === best.depth && r.nodes > best.nodes)) best = r;
-    }
-
-    return {
-      ...best,
-      nodes: results.reduce((a, r) => a + r.nodes, 0),
-      nps: results.reduce((a, r) => a + r.nps, 0),
-      timeMs: results.reduce((a, r) => Math.max(a, r.timeMs), 0),
-    };
   }
 
   terminate(): void {
