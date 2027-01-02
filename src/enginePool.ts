@@ -70,7 +70,7 @@ export class EnginePoolClient {
 
     const on10mReady = () => {
       this.pending10mUpgrade = true;
-      if (!this.searching) {
+      if (this.activeSearches === 0) {
         this.flush10mUpgrade();
       }
     };

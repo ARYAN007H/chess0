@@ -593,7 +593,9 @@ export function useChessGame() {
             applyMoveInfo({ ...result, source: 'wasm', sourceLabel: undefined }, false);
           }
           if (targetFen !== undefined && engineRef.current) {
-            client.reset(engineRef.current.fen());
+            if (engineRef.current) {
+        client.reset(engineRef.current.fen());
+      }
           }
         })
         .catch(() => {
@@ -1420,7 +1422,9 @@ export function useChessGame() {
     } finally {
       reviewRunningRef.current = false;
       setEngineReview(null);
-      client.reset(engineRef.current.fen());
+      if (engineRef.current) {
+        client.reset(engineRef.current.fen());
+      }
     }
   }, [ensureInit, gameId, history]);
 
