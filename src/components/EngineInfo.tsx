@@ -4,6 +4,7 @@ import type { MultiPvLine } from '../engine/search';
 import type { EngineBackend } from '../engine/rustWasm';
 
 const BACKEND_LABELS: Record<EngineBackend, string> = {
+  'rust-wasm-simd-smp': 'Rust WASM SMP',
   'rust-wasm-simd': 'Rust WASM SIMD',
   'rust-wasm-scalar': 'Rust WASM',
   typescript: 'TypeScript',
@@ -12,17 +13,20 @@ const BACKEND_LABELS: Record<EngineBackend, string> = {
 interface EngineRuntime {
   backend: EngineBackend;
   nnue: boolean;
+  tier: string;
 }
 
 function readEngineRuntime(): EngineRuntime {
-  if (typeof window === 'undefined') return { backend: 'typescript', nnue: false };
+  if (typeof window === 'undefined') return { backend: 'typescript', nnue: false, tier: '' };
   const hooks = window as unknown as {
     __chess0Nnue?: boolean;
     __chess0Backend?: EngineBackend;
+    __chess0NnueTier?: string;
   };
   return {
     backend: hooks.__chess0Backend ?? 'typescript',
     nnue: Boolean(hooks.__chess0Nnue),
+    tier: hooks.__chess0NnueTier ?? '',
   };
 }
 
@@ -30,9 +34,15 @@ function useEngineRuntime(): EngineRuntime {
   const [runtime, setRuntime] = useState<EngineRuntime>(readEngineRuntime);
   useEffect(() => {
     const onBackend = (event: Event) => {
-      const detail = (event as CustomEvent<{ active?: boolean; backend?: EngineBackend }>).detail;
+      const detail = (
+        event as CustomEvent<{ active?: boolean; backend?: EngineBackend; tier?: string }>
+      ).detail;
       if (detail) {
-        setRuntime({ backend: detail.backend ?? 'typescript', nnue: Boolean(detail.active) });
+        setRuntime({
+          backend: detail.backend ?? 'typescript',
+          nnue: Boolean(detail.active),
+          tier: detail.tier ?? '',
+        });
       } else {
         setRuntime(readEngineRuntime());
       }
@@ -142,7 +152,8 @@ export function EngineInfo({
             {info.nps > 0 ? ` · ${fmtCount(info.nps)} n/s` : ''}
           </p>
           <p className="text-2xs text-ink-3">
-            {BACKEND_LABELS[runtime.backend]} · NNUE {runtime.nnue ? 'on' : 'off'}
+            {BACKEND_LABELS[runtime.backend]} · NNUE{' '}
+            {runtime.nnue ? (runtime.tier === '10m' ? '10M' : runtime.tier === 'v1' ? 'v1' : 'on') : 'off'}
             {searchThreads && searchThreads > 1 ? ` · ${searchThreads}T` : ''}
             {hasSharedAbort ? ' · SAB' : ''}
             {info.sourceLabel ? (

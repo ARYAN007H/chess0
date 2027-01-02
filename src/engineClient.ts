@@ -61,7 +61,8 @@ export class EngineClient {
   readonly isSharedSmp: Promise<boolean>;
   private sharedSmpResolve!: (v: boolean) => void;
   private onNnue10mReady?: () => void;
-  private threadId = 0;
+  private readonly threadId: number;
+  private pending10mResolvers: Array<() => void> = [];
 
   constructor(threadId = 0, stopBuffer?: SharedArrayBuffer | null, sharedMemory?: WebAssembly.Memory | null, deferInit = false, onNnue10mReady?: () => void) {
     this.threadId = threadId;
@@ -90,14 +91,27 @@ export class EngineClient {
         case 'nnue': {
           const active = Boolean(msg.active);
           const backend: EngineBackend = (msg.backend as EngineBackend | undefined) ?? 'typescript';
+          const tier = typeof msg.tier === 'string' ? msg.tier : '';
           this.nnueResolve(active);
           this.sharedSmpResolve(Boolean(msg.sharedSmp));
           if (this.threadId === 0) {
-            const hooks = window as unknown as { __chess0Nnue?: boolean; __chess0Backend?: EngineBackend };
+            const hooks = window as unknown as {
+              __chess0Nnue?: boolean;
+              __chess0Backend?: EngineBackend;
+              __chess0NnueTier?: string;
+            };
             hooks.__chess0Nnue = active;
             hooks.__chess0Backend = backend;
-            window.dispatchEvent(new CustomEvent('chess0:backend', { detail: { active, backend } }));
+            hooks.__chess0NnueTier = tier;
+            window.dispatchEvent(
+              new CustomEvent('chess0:backend', { detail: { active, backend, tier } }),
+            );
           }
+          break;
+        }
+        case 'nnue10mApplied': {
+          const resolvers = this.pending10mResolvers.splice(0);
+          for (const fn of resolvers) fn();
           break;
         }
         case 'nnue10mReady':
@@ -149,8 +163,16 @@ export class EngineClient {
     });
   }
 
-  apply10mNnue(): void {
-    this.worker.postMessage({ type: 'apply10mNnue' });
+  apply10mNnue(): Promise<void> {
+    return new Promise((resolve) => {
+      const done = () => {
+        window.clearTimeout(timer);
+        resolve();
+      };
+      const timer = window.setTimeout(done, 15000);
+      this.pending10mResolvers.push(done);
+      this.worker.postMessage({ type: 'apply10mNnue' });
+    });
   }
 
   private rejectAll(err: Error): void {
@@ -159,6 +181,7 @@ export class EngineClient {
       entry.reject(err);
       this.pending.delete(id);
     }
+    this.pending10mResolvers.splice(0).forEach((fn) => fn());
   }
 
   waitReady(): Promise<void> {

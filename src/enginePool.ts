@@ -39,6 +39,8 @@ export class EnginePoolClient {
   private generation = 1;
   private searching = false;
   private pending10mUpgrade = false;
+  private smpInitPromise: Promise<boolean>;
+  private nnueUpgradePromise: Promise<void> = Promise.resolve();
 
   constructor(threads: number) {
     const n = Math.max(1, Math.min(8, threads | 0));
@@ -77,12 +79,13 @@ export class EnginePoolClient {
 
     // Once Worker 0 finishes WASM + NNUE init, launch helpers against the exact same sharedMemory
     // (if SMP succeeded) or isolated memory (if falling back).
-    void leader.isSharedSmp.then((isSmp) => {
+    this.smpInitPromise = leader.isSharedSmp.then((isSmp) => {
       this.sharedSmpActive = isSmp;
       const helperMem = isSmp ? this.sharedMemory : null;
       for (let i = 1; i < this.workers.length; i++) {
         this.workers[i].startInit(i, this.stopBuf, helperMem);
       }
+      return isSmp;
     });
 
     this.readyPromise = Promise.all(this.workers.map((w) => w.waitReady())).then(() => undefined);
@@ -91,12 +94,10 @@ export class EnginePoolClient {
   private flush10mUpgrade(): void {
     if (!this.pending10mUpgrade || this.searching) return;
     this.pending10mUpgrade = false;
-    if (this.sharedSmpActive) {
-      // Single shared NET in linear memory: only Worker 0 writes it while all helpers are idle.
-      this.workers[0]?.apply10mNnue();
-    } else {
-      for (const w of this.workers) w.apply10mNnue();
-    }
+    const task = this.sharedSmpActive
+      ? (this.workers[0]?.apply10mNnue() ?? Promise.resolve())
+      : Promise.all(this.workers.map((w) => w.apply10mNnue())).then(() => undefined);
+    this.nnueUpgradePromise = this.nnueUpgradePromise.then(() => task).catch(() => undefined);
   }
 
   get size(): number {
@@ -149,9 +150,13 @@ export class EnginePoolClient {
 
   async search(options: SearchOptions, onInfo?: InfoHandler): Promise<EngineBestMove> {
     if (this.workers.length === 0) throw new Error('EnginePoolClient has no active workers');
+    if (this.workers.length > 1) {
+      await this.smpInitPromise;
+    }
     if (this.pending10mUpgrade && !this.searching) {
       this.flush10mUpgrade();
     }
+    await this.nnueUpgradePromise;
 
     const gen = this.beginSearchGen();
     const opts: SearchOptions = { ...options, gen };

@@ -66,7 +66,7 @@ setTimeout(() => {
     initConfigured = true;
     initConfigResolve();
   }
-}, 25);
+}, 300);
 
 function loadBytesIntoEngine(bytes: Uint8Array, tier: 'v1' | '10m'): boolean {
   let active = false;
@@ -208,19 +208,23 @@ async function handleMessage(msg: WorkerRequest): Promise<void> {
         break;
       }
       case 'apply10mNnue': {
-        await runtimePromise;
-        if (nnueTier === '10m') break;
-        if (rust?.isSharedSmp && workerThreadId > 0) break;
-        const cached10m = await getCachedNnueBytesOnly(NNUE_10M_URL);
-        if (cached10m && cached10m.byteLength > 1_000_000 && loadBytesIntoEngine(cached10m, '10m')) {
-          rust?.resetSearchState();
-          ctx.postMessage({
-            type: 'nnue',
-            active: true,
-            backend,
-            sharedSmp: Boolean(rust?.isSharedSmp),
-            tier: '10m',
-          });
+        try {
+          await runtimePromise;
+          if (nnueTier !== '10m' && !(rust?.isSharedSmp && workerThreadId > 0)) {
+            const cached10m = await getCachedNnueBytesOnly(NNUE_10M_URL);
+            if (cached10m && cached10m.byteLength > 1_000_000 && loadBytesIntoEngine(cached10m, '10m')) {
+              rust?.resetSearchState();
+              ctx.postMessage({
+                type: 'nnue',
+                active: true,
+                backend,
+                sharedSmp: Boolean(rust?.isSharedSmp),
+                tier: '10m',
+              });
+            }
+          }
+        } finally {
+          ctx.postMessage({ type: 'nnue10mApplied' });
         }
         break;
       }

@@ -19,7 +19,9 @@ use crate::nnue::{
     clear_nnue, eval_nnue_white_pov, eval_nnue_white_pov_with_vol, load_nnue_bytes, nnue_loaded,
 };
 use crate::perft::{perft_bulk, perft_nobulk_undo, verify_cpw_suite};
-use crate::search::{engine_mut, engine_mut_for, MultiPvEntry, SearchLimits, MAX_PLY, MAX_WASM_THREADS};
+use crate::search::{engine_mut, engine_mut_for, MultiPvEntry, SearchLimits, MAX_PLY};
+#[cfg(all(target_arch = "wasm32", feature = "wasm-smp"))]
+use crate::search::MAX_WASM_THREADS;
 use crate::types::MoveList;
 use core::cell::UnsafeCell;
 
@@ -493,7 +495,7 @@ pub extern "C" fn wasm_multipv_pv_ptr_t(tid: u32, idx: u32) -> *const u16 {
     if (idx as usize) >= 4 {
         return slot.pv_buf.as_ptr();
     }
-    slot.multipv_lines[idx as usize].pv.as_ptr()
+    slot.multipv_lines[idx as usize].pv.as_ptr() as *const u16
 }
 
 #[no_mangle]
