@@ -235,39 +235,41 @@ def safe_download_shard(url: str, dest: str, proc_holder: Optional[List[Optional
     if validate_shard_file(dest):
         return
     part = dest + ".part"
-    cmd = [
-        "curl",
-        "-fSL",
-        "--retry",
-        "8",
-        "--retry-all-errors",
-        "--retry-delay",
-        "5",
-        "--connect-timeout",
-        "30",
-        "-C",
-        "-",
-        "-o",
-        part,
-        url,
-    ]
-    p = subprocess.Popen(cmd)
-    if proc_holder is not None:
-        proc_holder[0] = p
-    try:
-        rc = p.wait()
-    finally:
-        if proc_holder is not None and proc_holder[0] is p:
-            proc_holder[0] = None
-    if rc != 0:
-        raise subprocess.CalledProcessError(rc, cmd)
-    if not validate_shard_file(part):
+    for attempt in range(2):
+        cmd = [
+            "curl",
+            "-fSL",
+            "--retry",
+            "8",
+            "--retry-all-errors",
+            "--retry-delay",
+            "5",
+            "--connect-timeout",
+            "30",
+        ]
+        if attempt == 0 and os.path.exists(part):
+            cmd.extend(["-C", "-"])
+        cmd.extend(["-o", part, url])
+        p = subprocess.Popen(cmd)
+        if proc_holder is not None:
+            proc_holder[0] = p
         try:
-            os.remove(part)
+            rc = p.wait()
+        finally:
+            if proc_holder is not None and proc_holder[0] is p:
+                proc_holder[0] = None
+        if rc == 0 and validate_shard_file(part):
+            os.replace(part, dest)
+            return
+        try:
+            if os.path.exists(part):
+                os.remove(part)
         except OSError:
             pass
-        raise RuntimeError(f"Downloaded shard failed magic/size validation: {url}")
-    os.replace(part, dest)
+        if attempt == 1:
+            if rc != 0:
+                raise subprocess.CalledProcessError(rc, cmd)
+            raise RuntimeError(f"Downloaded shard failed magic/size validation: {url}")
 
 
 class ShardedFeederLib:
@@ -568,14 +570,22 @@ class C0NNUE06(nn.Module):
 
     @torch.no_grad()
     def clamp_weights_(self) -> None:
-        self.w1_main.clamp_(-W1_CLIP, W1_CLIP)
         if self.w1_fact is not None:
             self.w1_fact.clamp_(-FACT_CLIP, FACT_CLIP)
+            w_view = self.w1_main.view(self.king_buckets, 768, self.h1)
+            eff = (w_view + self.w1_fact.unsqueeze(0)).clamp_(-W1_CLIP, W1_CLIP)
+            w_view.copy_(eff - self.w1_fact.unsqueeze(0))
+        else:
+            self.w1_main.clamp_(-W1_CLIP, W1_CLIP)
         self.b1.clamp_(-B1_CLIP, B1_CLIP)
         if self.psqt_main is not None:
-            self.psqt_main.clamp_(-PSQT_CLIP, PSQT_CLIP)
-        if self.psqt_fact is not None:
-            self.psqt_fact.clamp_(-PSQT_CLIP, PSQT_CLIP)
+            if self.psqt_fact is not None:
+                self.psqt_fact.clamp_(-PSQT_CLIP * 0.5, PSQT_CLIP * 0.5)
+                p_view = self.psqt_main.view(self.king_buckets, 768, self.buckets)
+                eff_p = (p_view + self.psqt_fact.unsqueeze(0)).clamp_(-PSQT_CLIP, PSQT_CLIP)
+                p_view.copy_(eff_p - self.psqt_fact.unsqueeze(0))
+            else:
+                self.psqt_main.clamp_(-PSQT_CLIP, PSQT_CLIP)
         self.w_l1.clamp_(-W_CLIP, W_CLIP)
         self.w_l2.clamp_(-W_CLIP, W_CLIP)
         self.w_l3.clamp_(-W_CLIP, W_CLIP)
@@ -1227,11 +1237,18 @@ def train_streaming(args) -> None:
 
                 slot, fu_h, ft_h, ob_h, yb_h, wb_h = item
                 # Keep idx_us/idx_them as int16 & ob as uint8 directly (zero extra GPU cast!)
-                fu = fu_h.to(dev, non_blocking=True)
-                ft = ft_h.to(dev, non_blocking=True)
-                ob = ob_h.to(dev, non_blocking=True)
-                yb = yb_h.to(dev, non_blocking=True).to(torch.float32)
-                wb = wb_h.to(dev, non_blocking=True).to(torch.float32) * 0.5
+                if use_cuda:
+                    fu = fu_h.to(dev, non_blocking=True)
+                    ft = ft_h.to(dev, non_blocking=True)
+                    ob = ob_h.to(dev, non_blocking=True)
+                    yb = yb_h.to(dev, non_blocking=True).to(torch.float32)
+                    wb = wb_h.to(dev, non_blocking=True).to(torch.float32) * 0.5
+                else:
+                    fu = fu_h.clone()
+                    ft = ft_h.clone()
+                    ob = ob_h.clone()
+                    yb = yb_h.to(torch.float32).clone()
+                    wb = wb_h.to(torch.float32).clone() * 0.5
                 pref.release(slot)
 
                 is_sync_micro = (micro_i + 1) >= grad_accum
@@ -1272,21 +1289,26 @@ def train_streaming(args) -> None:
 
                 if is_sync_micro:
                     set_lr(opt, current_lr(step, total_steps))
+                    stepped = True
                     if use_amp:
+                        scale_before = scaler.get_scale()
                         scaler.step(opt)
                         scaler.update()
-                        if (step & 63) == 0 and scaler.get_scale() > 2048.0:
-                            scaler.update(2048.0)
+                        scale_after = scaler.get_scale()
+                        stepped = scale_after >= scale_before
+                        scale_cap = 512.0 if world_size > 1 else 2048.0
+                        if scale_after > scale_cap:
+                            scaler.update(scale_cap)
                     else:
                         opt.step()
                     opt.zero_grad(set_to_none=True)
                     micro_i = 0
-                    step += 1
-
-                    if (step & 3) == 0 and ema is not None:
-                        ema.update(base_model)
-                    if (step & 15) == 0:
-                        base_model.clamp_weights_()
+                    if stepped:
+                        step += 1
+                        if (step & 3) == 0 and ema is not None:
+                            ema.update(base_model)
+                        if (step & 15) == 0:
+                            base_model.clamp_weights_()
 
                     if super_seen >= args.superbatch_size:
                         base_model.clamp_weights_()

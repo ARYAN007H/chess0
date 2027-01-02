@@ -52,9 +52,9 @@ QB = 64
 SCALE = 400
 # Hard clamp bounds so quantized weights never overflow i16 during SIMD dot_screlu_v4:
 # max |acc_q * w2_q| = 255 * 127 = 32,385 <= 32,767 (i16::MAX)
-# 32 pieces * 3.9 * QA(255) = 31,824 < 32,767, so the i16 accumulator cannot wrap.
+# 32 pieces * 3.9 * QA(255) + 1.0 * QA(255) = 32,079 < 32,767, so the i16 accumulator cannot wrap.
 W1_CLIP = 3.9
-B1_CLIP = 3.9
+B1_CLIP = 1.0
 W2_CLIP = 127.0 / QB  # 1.984375
 
 FEATURE_INP = {

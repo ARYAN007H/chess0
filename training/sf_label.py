@@ -105,20 +105,17 @@ class Stockfish:
         cp = None
         while True:
             line = self._recv()
-            if line.startswith("info") and " score cp " in line:
-                # last info line before bestmove wins
-                parts = line.split()
-                cp = int(parts[parts.index("score") + 2])
+            if line.startswith("info"):
+                if " lowerbound" in line or " upperbound" in line:
+                    continue
+                if " score mate " in line:
+                    cp = None
+                elif " score cp " in line:
+                    parts = line.split()
+                    cp = int(parts[parts.index("score") + 2])
             elif line.startswith("bestmove"):
                 break
         return cp
-
-    def quit(self):
-        try:
-            self._send("quit")
-            self.proc.wait(timeout=5)
-        except Exception:
-            self.proc.kill()
 
     def quit(self):
         try:
@@ -288,7 +285,7 @@ def _merge(args, raw, count, n_fens):
     with open(tmp, "wb") as f:
         f.write(out)
     os.replace(tmp, args.out)
-    print(f"wrote {args.out}: {len(labels)} SF labels, {n_fens - len(labels)} carried over, {count} total")
+    print(f"wrote {args.out}: {len(labels)} SF labels, {max(0, n_fens - len(labels))} carried over, {count} total")
 
 
 if __name__ == "__main__":

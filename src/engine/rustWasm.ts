@@ -56,7 +56,7 @@ export function supportsWasmSimd128(): boolean {
 
 /**
  * Minimal valid wasm module containing `i32x4.relaxed_dot_i8x16_i7x16_add_s`
- * (opcode `0xfd 0x92 0x02`) to detect real WASM Relaxed SIMD hardware support.
+ * (opcode `0xfd 0x93 0x02`) to detect real WASM Relaxed SIMD hardware support.
  */
 export const RELAXED_SIMD_PROBE_BYTES = new Uint8Array([
   0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
@@ -67,7 +67,7 @@ export const RELAXED_SIMD_PROBE_BYTES = new Uint8Array([
   0xfd, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
   0xfd, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
   0xfd, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-  0xfd, 0x92, 0x02,
+  0xfd, 0x93, 0x02,
   0x1a, 0x41, 0x01, 0x0b,
 ]);
 
@@ -293,28 +293,53 @@ export class RustWasmEngine {
       shared: boolean;
       module?: WebAssembly.Module;
     }> = [];
-    if (precompiledModule && sharedMemory && supportsWasmSimd128()) {
-      candidates.push({
-        file: `${precompiledBackend ?? 'chess0-simd128-smp.wasm'} (precompiled)`,
-        backend: precompiledBackend ?? 'rust-wasm-simd-smp',
-        shared: true,
-        module: precompiledModule,
-      });
+    if (threadId > 0 && sharedMemory) {
+      if (precompiledModule && supportsWasmSimd128()) {
+        candidates.push({
+          file: `${precompiledBackend ?? 'chess0-simd128-smp.wasm'} (precompiled)`,
+          backend: precompiledBackend ?? 'rust-wasm-simd-smp',
+          shared: true,
+          module: precompiledModule,
+        });
+      } else if (precompiledBackend === 'rust-wasm-relaxed-simd-smp' && supportsWasmRelaxedSimd()) {
+        candidates.push({
+          file: 'chess0-relaxed-simd-smp.wasm',
+          backend: 'rust-wasm-relaxed-simd-smp',
+          shared: true,
+        });
+      } else if (precompiledBackend === 'rust-wasm-simd-smp' && supportsWasmSimd128()) {
+        candidates.push({
+          file: 'chess0-simd128-smp.wasm',
+          backend: 'rust-wasm-simd-smp',
+          shared: true,
+        });
+      } else {
+        return null;
+      }
+    } else {
+      if (precompiledModule && sharedMemory && supportsWasmSimd128()) {
+        candidates.push({
+          file: `${precompiledBackend ?? 'chess0-simd128-smp.wasm'} (precompiled)`,
+          backend: precompiledBackend ?? 'rust-wasm-simd-smp',
+          shared: true,
+          module: precompiledModule,
+        });
+      }
+      if (sharedMemory && supportsWasmRelaxedSimd()) {
+        candidates.push({
+          file: 'chess0-relaxed-simd-smp.wasm',
+          backend: 'rust-wasm-relaxed-simd-smp',
+          shared: true,
+        });
+      }
+      if (sharedMemory && supportsWasmSimd128()) {
+        candidates.push({ file: 'chess0-simd128-smp.wasm', backend: 'rust-wasm-simd-smp', shared: true });
+      }
+      if (supportsWasmSimd128()) {
+        candidates.push({ file: 'chess0-simd128.wasm', backend: 'rust-wasm-simd', shared: false });
+      }
+      candidates.push({ file: 'chess0-scalar.wasm', backend: 'rust-wasm-scalar', shared: false });
     }
-    if (sharedMemory && supportsWasmRelaxedSimd()) {
-      candidates.push({
-        file: 'chess0-relaxed-simd-smp.wasm',
-        backend: 'rust-wasm-relaxed-simd-smp',
-        shared: true,
-      });
-    }
-    if (sharedMemory && supportsWasmSimd128()) {
-      candidates.push({ file: 'chess0-simd128-smp.wasm', backend: 'rust-wasm-simd-smp', shared: true });
-    }
-    if (supportsWasmSimd128()) {
-      candidates.push({ file: 'chess0-simd128.wasm', backend: 'rust-wasm-simd', shared: false });
-    }
-    candidates.push({ file: 'chess0-scalar.wasm', backend: 'rust-wasm-scalar', shared: false });
 
     let lastErr: unknown = null;
     for (const candidate of candidates) {

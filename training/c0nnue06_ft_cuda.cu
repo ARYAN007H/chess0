@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
 
 constexpr int MAX_FEATS = 32;
 constexpr int TILE_B = 8;
@@ -21,11 +22,10 @@ struct __align__(16) Half8 {
 };
 
 __device__ __forceinline__ float clamp_crelu_fp16_safe(float x) {
+    if (isnan(x)) return x;
     if (x <= 0.0f) return 0.0f;
     if (x >= 1.0f) return 1.0f;
-    // Keep strictly open-interval (0, 1) activations strictly inside (0, 1) after FP16 rounding
-    // so backward's (c > 0.0f && c < 1.0f) CReLU derivative mask is 100% exact.
-    return fminf(fmaxf(x, 6.103515625e-5f), 0.99951171875f);
+    return (x < 6.103515625e-5f) ? 6.103515625e-5f : (x > 0.99951171875f ? 0.99951171875f : x);
 }
 
 __global__ void fuse_w1_fp16_fact_kernel(
@@ -125,7 +125,8 @@ __global__ void ft_pairwise_psqt_fwd_kernel(
         // Warp-parallel PSQT sum in the exact same warp (0 extra barriers!)
         if (psqt_fp32 != nullptr) {
             const int bkt = (int)bucket[pos];
-            float pq = valid ? psqt_fp32[(size_t)f * (size_t)buckets + (size_t)bkt] : 0.0f;
+            const bool bkt_ok = (bkt >= 0 && bkt < buckets);
+            float pq = (valid && bkt_ok) ? psqt_fp32[(size_t)f * (size_t)buckets + (size_t)bkt] : 0.0f;
             #pragma unroll
             for (int offset = 16; offset > 0; offset >>= 1) {
                 pq += __shfl_down_sync(0xFFFFFFFFu, pq, offset);
@@ -180,7 +181,10 @@ __global__ void ft_pairwise_psqt_fwd_kernel(
         sv1.h2 = __float22half2_rn(make_float2(clamp_crelu_fp16_safe(a12.x), clamp_crelu_fp16_safe(a12.y)));
         sv1.h3 = __float22half2_rn(make_float2(clamp_crelu_fp16_safe(a13.x), clamp_crelu_fp16_safe(a13.y)));
 
-        auto c01 = [](float x) -> float { return fminf(fmaxf(x, 0.0f), 1.0f); };
+        auto c01 = [](float x) -> float {
+            if (isnan(x)) return x;
+            return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x);
+        };
         ov.h0 = __float22half2_rn(make_float2(c01(a00.x) * c01(a10.x), c01(a00.y) * c01(a10.y)));
         ov.h1 = __float22half2_rn(make_float2(c01(a01.x) * c01(a11.x), c01(a01.y) * c01(a11.y)));
         ov.h2 = __float22half2_rn(make_float2(c01(a02.x) * c01(a12.x), c01(a02.y) * c01(a12.y)));
@@ -242,7 +246,9 @@ __global__ void ft_pairwise_psqt_bwd_kernel(
             const float gp = grad_psqt_persp[(size_t)persp * B + pos];
             if (gp != 0.0f) {
                 const int bkt = (int)bucket[pos];
-                atomicAdd(&grad_psqt[(size_t)f * (size_t)buckets + (size_t)bkt], gp);
+                if (bkt >= 0 && bkt < buckets) {
+                    atomicAdd(&grad_psqt[(size_t)f * (size_t)buckets + (size_t)bkt], gp);
+                }
             }
         }
     }
@@ -304,6 +310,7 @@ __global__ void ft_pairwise_psqt_bwd_kernel(
 
 torch::Tensor fuse_w1_fp16(torch::Tensor w1_main, torch::Tensor w1_fact) {
     TORCH_CHECK(w1_main.is_cuda() && w1_main.dtype() == torch::kFloat32 && w1_main.is_contiguous());
+    c10::cuda::CUDAGuard device_guard(w1_main.device());
     const int inp = (int)w1_main.size(0);
     const int h1 = (int)w1_main.size(1);
     TORCH_CHECK((h1 & 31) == 0, "h1 must be divisible by 32");
@@ -338,6 +345,7 @@ torch::Tensor fuse_w1_fp16(torch::Tensor w1_main, torch::Tensor w1_fact) {
 
 torch::Tensor reduce_fact_grad(torch::Tensor grad_w1) {
     TORCH_CHECK(grad_w1.is_cuda() && grad_w1.dtype() == torch::kFloat32 && grad_w1.is_contiguous());
+    c10::cuda::CUDAGuard device_guard(grad_w1.device());
     const int inp = (int)grad_w1.size(0);
     const int h1 = (int)grad_w1.size(1);
     TORCH_CHECK((h1 & 31) == 0 && (inp % 768) == 0, "invalid grad_w1 shape for factorizer reduction");
@@ -365,6 +373,7 @@ std::vector<torch::Tensor> ft_pairwise_psqt_fwd(
     torch::Tensor psqt_fp32
 ) {
     TORCH_CHECK(idx_us.is_cuda() && idx_us.dtype() == torch::kInt16 && idx_us.is_contiguous());
+    c10::cuda::CUDAGuard device_guard(idx_us.device());
     TORCH_CHECK(idx_them.is_cuda() && idx_them.dtype() == torch::kInt16 && idx_them.is_contiguous());
     TORCH_CHECK(bucket.is_cuda() && bucket.dtype() == torch::kUInt8 && bucket.is_contiguous());
     TORCH_CHECK(w1_fp16.is_cuda() && w1_fp16.dtype() == torch::kFloat16 && w1_fp16.is_contiguous());
@@ -392,6 +401,10 @@ std::vector<torch::Tensor> ft_pairwise_psqt_fwd(
 
     auto ft_out = torch::empty({B, h1}, torch::TensorOptions().dtype(torch::kFloat16).device(idx_us.device()));
     auto saved_acc = torch::empty({2 * B, h1}, torch::TensorOptions().dtype(torch::kFloat16).device(idx_us.device()));
+
+    if (B == 0) {
+        return {ft_out, saved_acc, psqt_persp};
+    }
 
     const int half8_cnt = h1 >> 4;
     const int threads = max(32, min(128, ((half8_cnt + 31) / 32) * 32));
@@ -429,7 +442,13 @@ std::vector<torch::Tensor> ft_pairwise_psqt_bwd(
     int h1,
     int buckets
 ) {
-    TORCH_CHECK((h1 & 31) == 0, "h1 must be divisible by 32");
+    TORCH_CHECK(grad_ft_out.is_cuda(), "grad_ft_out must be CUDA");
+    TORCH_CHECK(saved_acc.is_cuda() && saved_acc.dtype() == torch::kFloat16 && saved_acc.is_contiguous(), "saved_acc must be contiguous CUDA fp16");
+    TORCH_CHECK(idx_us.is_cuda() && idx_us.dtype() == torch::kInt16 && idx_us.is_contiguous(), "idx_us must be contiguous CUDA int16");
+    TORCH_CHECK(idx_them.is_cuda() && idx_them.dtype() == torch::kInt16 && idx_them.is_contiguous(), "idx_them must be contiguous CUDA int16");
+    TORCH_CHECK(bucket.is_cuda() && bucket.dtype() == torch::kUInt8 && bucket.is_contiguous(), "bucket must be contiguous CUDA uint8");
+    TORCH_CHECK(inp > 0 && h1 > 0 && (h1 & 31) == 0, "invalid inp/h1");
+    c10::cuda::CUDAGuard device_guard(idx_us.device());
     const bool grad_is_fp16 = (grad_ft_out.dtype() == torch::kFloat16);
     torch::Tensor g_ft = grad_is_fp16
         ? grad_ft_out.contiguous()
@@ -452,6 +471,10 @@ std::vector<torch::Tensor> ft_pairwise_psqt_bwd(
         gp_out = grad_psqt.data_ptr<float>();
     } else {
         grad_psqt = torch::empty({0}, opts);
+    }
+
+    if (B == 0) {
+        return {grad_w1, grad_b1, grad_psqt};
     }
 
     dim3 grid((B + TILE_B - 1) / TILE_B, 2);

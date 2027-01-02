@@ -20,6 +20,7 @@ const CHANNEL_CAP: usize = 16;
 const NDD1_BLOCK: usize = 100_000;
 const NDD1_RECORD: usize = 36;
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+const MAX_BINP_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 struct Sample {
@@ -48,7 +49,9 @@ struct SplitMix64 {
 
 impl SplitMix64 {
     fn new(seed: u64) -> Self {
-        Self { state: seed | 1 }
+        Self {
+            state: if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed },
+        }
     }
 
     fn next_u64(&mut self) -> u64 {
@@ -95,6 +98,7 @@ pub struct Feeder {
     raw: Arc<AtomicU64>,
     kept: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
+    io_err: Arc<AtomicBool>,
     handles: Vec<JoinHandle<()>>,
 }
 
@@ -298,7 +302,14 @@ fn read_binp_header<R: Read>(r: &mut R) -> std::io::Result<Option<usize>> {
             "binpack chunk missing BINP magic",
         ));
     }
-    Ok(Some(u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize))
+    let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+    if len > MAX_BINP_CHUNK_BYTES {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("binpack chunk length {len} exceeds limit {MAX_BINP_CHUNK_BYTES}"),
+        ));
+    }
+    Ok(Some(len))
 }
 
 fn reader_loop(
@@ -587,16 +598,19 @@ pub extern "C" fn feeder_create_sharded(
     let (sample_tx, sample_rx) = sync_channel::<Vec<Sample>>(CHANNEL_CAP);
     let raw_rx = Arc::new(Mutex::new(raw_rx));
     let stop = Arc::new(AtomicBool::new(false));
+    let io_err = Arc::new(AtomicBool::new(false));
     let raw = Arc::new(AtomicU64::new(0));
     let kept = Arc::new(AtomicU64::new(0));
 
     let mut handles = Vec::new();
     {
         let stop_r = Arc::clone(&stop);
+        let io_err_r = Arc::clone(&io_err);
         let world = (shard_world.max(1)) as u64;
         let rank = (shard_rank as u64) % world;
         handles.push(thread::spawn(move || {
             if let Err(e) = reader_loop(paths, raw_tx, stop_r, rank, world) {
+                io_err_r.store(true, Ordering::Release);
                 eprintln!("binpack-feeder I/O error: {e}");
             }
         }));
@@ -625,9 +639,19 @@ pub extern "C" fn feeder_create_sharded(
         raw,
         kept,
         stop,
+        io_err,
         handles,
     };
     Box::into_raw(Box::new(feeder))
+}
+
+#[no_mangle]
+pub extern "C" fn feeder_had_error(feeder: *mut Feeder) -> u32 {
+    if feeder.is_null() {
+        return 0;
+    }
+    let f = unsafe { &*feeder };
+    if f.io_err.load(Ordering::Acquire) { 1 } else { 0 }
 }
 
 #[no_mangle]

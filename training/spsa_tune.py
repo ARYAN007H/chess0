@@ -42,7 +42,7 @@ def format_rust_block(manifest: List[Dict[str, Any]], theta: Dict[str, float]) -
         val = max(int(p["min"]), min(int(p["max"]), val))
         is_lmr = "true" if name in ("lmr_base", "lmr_div") else "false"
         lines.append(
-            f'    {name:<19} "{name}",'
+            f'    {name + ",":<20} "{name}",'
             f'{" " * max(1, 20 - len(name))}{val:>5}, {int(p["min"]):>5}, {int(p["max"]):>5}, {int(p["c_end"]):>4}, {is_lmr};'
         )
     lines.append("}")
@@ -215,7 +215,7 @@ def main() -> None:
                 hi = float(p["max"])
                 c_end = float(p["c_end"])
                 ck = c_k[name]
-                step_k = args.step_scale * c_end * (a_scale / max(1e-6, c_scale)) * diff * float(delta[name])
+                step_k = args.step_scale * c_end * (a_scale * c_end / max(1e-6, ck)) * diff * float(delta[name])
                 max_jump = 2.0 * c_end
                 step_k = max(-max_jump, min(max_jump, step_k))
                 theta[name] = max(lo, min(hi, theta[name] + step_k))
@@ -225,9 +225,9 @@ def main() -> None:
         print(
             f"iter {k:4d}/{N} | W-L-D {w:2d}-{l:2d}-{d_cnt:2d} (diff={diff:+.3f}) | "
             f"games={total_games:5d} | {elapsed_m:5.1f}m | "
-            f"rfp=({theta['rfp_imp']:.1f},{theta['rfp_nonimp']:.1f}) "
-            f"lmr=({theta['lmr_base']:.0f},{theta['lmr_div']:.0f}) "
-            f"razor={theta['razor_mult']:.1f} corr_p={theta['corr_pawn_w']:.1f}",
+            f"rfp=({theta.get('rfp_imp', 0.0):.1f},{theta.get('rfp_nonimp', 0.0):.1f}) "
+            f"lmr=({theta.get('lmr_base', 0.0):.0f},{theta.get('lmr_div', 0.0):.0f}) "
+            f"razor={theta.get('razor_mult', 0.0):.1f} corr_p={theta.get('corr_pawn_w', 0.0):.1f}",
             flush=True,
         )
 
