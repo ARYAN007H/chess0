@@ -1299,6 +1299,9 @@ impl EngineState {
 
             let root_nodes_start = self.nodes;
             let new_depth = depth - 1 + ext;
+            if IS_PV {
+                self.pv_len[next_ply] = 0;
+            }
             let score = -self.negamax::<IS_PV>(
                 b,
                 new_depth,
@@ -1655,6 +1658,9 @@ impl EngineState {
             let mut score: i32;
 
             if moves_searched == 1 {
+                if IS_PV {
+                    self.pv_len[next_ply] = 0;
+                }
                 score = -self.negamax::<IS_PV>(
                     b,
                     new_depth,
@@ -1743,6 +1749,7 @@ impl EngineState {
                     );
                 }
                 if IS_PV && score > alpha && score < beta {
+                    self.pv_len[next_ply] = 0;
                     score = -self.negamax::<true>(
                         b,
                         new_depth,
