@@ -16,7 +16,12 @@ import { inCheckOf, legalMoves } from './movegen';
 import { moveToSan } from './san';
 import type { MultiPvLine, SearchInfo, SearchLimits, SearchResult } from './search';
 
-export type EngineBackend = 'rust-wasm-simd-smp' | 'rust-wasm-simd' | 'rust-wasm-scalar' | 'typescript';
+export type EngineBackend =
+  | 'rust-wasm-relaxed-simd-smp'
+  | 'rust-wasm-simd-smp'
+  | 'rust-wasm-simd'
+  | 'rust-wasm-scalar'
+  | 'typescript';
 
 /**
  * Minimal valid wasm module containing a `v128.const` instruction. Validating
@@ -49,6 +54,34 @@ export function supportsWasmSimd128(): boolean {
   }
 }
 
+/**
+ * Minimal valid wasm module containing `i32x4.relaxed_dot_i8x16_i7x16_add_s`
+ * (opcode `0xfd 0x92 0x02`) to detect real WASM Relaxed SIMD hardware support.
+ */
+export const RELAXED_SIMD_PROBE_BYTES = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+  0x03, 0x02, 0x01, 0x00,
+  0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00,
+  0x0a, 0x40, 0x01, 0x3e, 0x00,
+  0xfd, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0xfd, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0xfd, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0xfd, 0x92, 0x02,
+  0x1a, 0x41, 0x01, 0x0b,
+]);
+
+export function supportsWasmRelaxedSimd(): boolean {
+  if (typeof WebAssembly === 'undefined' || typeof WebAssembly.validate !== 'function') {
+    return false;
+  }
+  try {
+    return WebAssembly.validate(RELAXED_SIMD_PROBE_BYTES);
+  } catch {
+    return false;
+  }
+}
+
 const MAX_IO_BYTES = 4096;
 const MAX_NNUE_BYTES = 26 * 1024 * 1024;
 const MAX_PV_PLY = 96;
@@ -63,8 +96,20 @@ interface WasmExports {
   memory?: WebAssembly.Memory;
   __stack_pointer?: WebAssembly.Global;
   wasm_is_shared_smp?: () => number;
+  wasm_has_relaxed_simd?: () => number;
   wasm_max_threads?: () => number;
   wasm_worker_stack_top?: (tid: number) => number;
+  wasm_smp_ctrl_ptr?: () => number;
+  wasm_smp_registered_helpers?: () => number;
+  wasm_smp_total_nodes?: () => bigint | number;
+  wasm_helper_loop?: (tid: number) => void;
+  wasm_search_smp?: (
+    maxDepth: number,
+    movetimeMs: number,
+    multiPv: number,
+    helperThreads: number,
+    expectedGen: number,
+  ) => bigint | number;
   wasm_init_t?: (tid: number) => void;
   wasm_reset_engine_t?: (tid: number) => void;
   wasm_io_buf_ptr_t?: (tid: number) => number;
@@ -182,12 +227,29 @@ function makeMultiPvLine(
   return line;
 }
 
+async function compileWasmStreamingOrFallback(url: string): Promise<WebAssembly.Module> {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`http ${res.status}`);
+  if (typeof WebAssembly.compileStreaming === 'function') {
+    try {
+      return await WebAssembly.compileStreaming(res.clone());
+    } catch {
+      // Fall through when server omits application/wasm MIME header
+    }
+  }
+  const bytes = await res.arrayBuffer();
+  return WebAssembly.compile(bytes);
+}
+
 export class RustWasmEngine {
   private readonly ex: WasmExports;
   private readonly mem: WebAssembly.Memory;
   readonly isSharedSmp: boolean;
   private tid = 0;
   readonly backend: EngineBackend;
+  readonly compiledModule: WebAssembly.Module;
+  readonly smpCtrlPtr: number;
+  readonly hasFutexSmp: boolean;
   private readonly encoder = new TextEncoder();
   private activeRoot: Position | null = null;
   private activeOnInfo: ((info: SearchInfo) => void) | null = null;
@@ -196,18 +258,56 @@ export class RustWasmEngine {
   private stopFlag: Int32Array | null = null;
   private activeGen = 0;
 
-  private constructor(ex: WasmExports, mem: WebAssembly.Memory, backend: EngineBackend, tid: number, isSharedSmp: boolean) {
+  private constructor(
+    ex: WasmExports,
+    mem: WebAssembly.Memory,
+    backend: EngineBackend,
+    tid: number,
+    isSharedSmp: boolean,
+    compiledModule: WebAssembly.Module,
+    smpCtrlPtr: number,
+    hasFutexSmp: boolean,
+  ) {
     this.ex = ex;
     this.mem = mem;
     this.backend = backend;
     this.tid = tid;
     this.isSharedSmp = isSharedSmp;
+    this.compiledModule = compiledModule;
+    this.smpCtrlPtr = smpCtrlPtr;
+    this.hasFutexSmp = hasFutexSmp;
   }
 
-  /** Load SIMD128 wasm when supported, otherwise fall back to scalar wasm. */
-  static async load(baseUrl = '/', stopFlag: Int32Array | null = null, sharedMemory: WebAssembly.Memory | null = null, threadId = 0): Promise<RustWasmEngine | null> {
+  static async load(
+    baseUrl = '/',
+    stopFlag: Int32Array | null = null,
+    sharedMemory: WebAssembly.Memory | null = null,
+    threadId = 0,
+    precompiledModule: WebAssembly.Module | null = null,
+    precompiledBackend: EngineBackend | null = null,
+  ): Promise<RustWasmEngine | null> {
     const prefix = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
-    const candidates: Array<{ file: string; backend: EngineBackend; shared: boolean }> = [];
+    const candidates: Array<{
+      file: string;
+      backend: EngineBackend;
+      shared: boolean;
+      module?: WebAssembly.Module;
+    }> = [];
+    if (precompiledModule && sharedMemory && supportsWasmSimd128()) {
+      candidates.push({
+        file: `${precompiledBackend ?? 'chess0-simd128-smp.wasm'} (precompiled)`,
+        backend: precompiledBackend ?? 'rust-wasm-simd-smp',
+        shared: true,
+        module: precompiledModule,
+      });
+    }
+    if (sharedMemory && supportsWasmRelaxedSimd()) {
+      candidates.push({
+        file: 'chess0-relaxed-simd-smp.wasm',
+        backend: 'rust-wasm-relaxed-simd-smp',
+        shared: true,
+      });
+    }
     if (sharedMemory && supportsWasmSimd128()) {
       candidates.push({ file: 'chess0-simd128-smp.wasm', backend: 'rust-wasm-simd-smp', shared: true });
     }
@@ -219,9 +319,7 @@ export class RustWasmEngine {
     let lastErr: unknown = null;
     for (const candidate of candidates) {
       try {
-        const res = await fetch(`${prefix}${candidate.file}`);
-        if (!res.ok) throw new Error(`http ${res.status}`);
-        const bytes = await res.arrayBuffer();
+        const mod = candidate.module ?? (await compileWasmStreamingOrFallback(`${prefix}${candidate.file}`));
         let ref: RustWasmEngine | null = null;
         const imports = {
           env: {
@@ -251,7 +349,7 @@ export class RustWasmEngine {
             ...(candidate.shared && sharedMemory ? { memory: sharedMemory } : {}),
           },
         };
-        const { instance } = await WebAssembly.instantiate(bytes, imports);
+        const instance = await WebAssembly.instantiate(mod, imports);
         const ex = instance.exports as unknown as WasmExports;
         const mem = candidate.shared && sharedMemory ? sharedMemory : ex.memory;
         if (!mem) throw new Error('missing wasm memory');
@@ -262,7 +360,23 @@ export class RustWasmEngine {
           }
           ex.__stack_pointer.value = ex.wasm_worker_stack_top(threadId >>> 0);
         }
-        ref = new RustWasmEngine(ex, mem, candidate.backend, threadId >>> 0, isShared);
+        const smpCtrlPtr =
+          isShared && typeof ex.wasm_smp_ctrl_ptr === 'function' ? ex.wasm_smp_ctrl_ptr() >>> 0 : 0;
+        const hasFutexSmp =
+          isShared &&
+          smpCtrlPtr > 0 &&
+          typeof ex.wasm_helper_loop === 'function' &&
+          typeof ex.wasm_search_smp === 'function';
+        ref = new RustWasmEngine(
+          ex,
+          mem,
+          candidate.backend,
+          threadId >>> 0,
+          isShared,
+          mod,
+          smpCtrlPtr,
+          hasFutexSmp,
+        );
         ref.stopFlag = stopFlag;
         if (typeof ex.wasm_init_t === 'function') {
           ex.wasm_init_t(ref.tid);
@@ -324,6 +438,17 @@ export class RustWasmEngine {
   setStopFlag(flag: Int32Array | null): void {
     this.stopFlag = flag;
   }
+
+  runHelperLoop(): void {
+    if (this.hasFutexSmp && this.tid > 0) {
+      this.ex.wasm_helper_loop?.(this.tid);
+    }
+  }
+
+  registeredHelpers(): number {
+    return this.ex.wasm_smp_registered_helpers ? this.ex.wasm_smp_registered_helpers() >>> 0 : 0;
+  }
+
   private shouldStopNow(): number {
     const f = this.stopFlag;
     if (!f) return 0;
@@ -434,6 +559,7 @@ export class RustWasmEngine {
     limits: SearchLimits,
     onInfo?: (info: SearchInfo) => void,
     gen = 0,
+    helperThreads = 0,
   ): SearchResult {
     const root = clonePosition(rootPos);
     if (legalMoves(root).length === 0) {
@@ -468,9 +594,19 @@ export class RustWasmEngine {
     let rawNodes: bigint | number = 0;
     this.activeGen = gen;
     try {
-      rawNodes = this.ex.wasm_search_t
-        ? this.ex.wasm_search_t(this.tid, maxDepth, movetime >>> 0, multiPv)
-        : this.ex.wasm_search(maxDepth, movetime >>> 0, multiPv);
+      if (this.hasFutexSmp && this.tid === 0 && this.ex.wasm_search_smp) {
+        rawNodes = this.ex.wasm_search_smp(
+          maxDepth,
+          movetime >>> 0,
+          multiPv,
+          helperThreads >>> 0,
+          gen >>> 0,
+        );
+      } else {
+        rawNodes = this.ex.wasm_search_t
+          ? this.ex.wasm_search_t(this.tid, maxDepth, movetime >>> 0, multiPv)
+          : this.ex.wasm_search(maxDepth, movetime >>> 0, multiPv);
+      }
     } finally {
       this.activeOnInfo = null;
       this.activeGen = 0;

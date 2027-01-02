@@ -26,7 +26,9 @@ export function supportsSharedAbort(): boolean {
 
 export function defaultThreadCount(): number {
   const hc = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4;
-  return Math.max(1, Math.min(8, Math.floor(hc / 2)));
+  if (hc <= 2) return 1;
+  if (hc <= 4) return 2;
+  return Math.max(2, Math.min(8, hc - 2));
 }
 
 export class EnginePoolClient {
@@ -40,6 +42,8 @@ export class EnginePoolClient {
   private searching = false;
   private pending10mUpgrade = false;
   private smpInitPromise: Promise<boolean>;
+  private futexSmpActive = false;
+  private smpCtrlView: Int32Array | null = null;
   private nnueUpgradePromise: Promise<void> = Promise.resolve();
 
   constructor(threads: number) {
@@ -79,13 +83,21 @@ export class EnginePoolClient {
 
     // Once Worker 0 finishes WASM + NNUE init, launch helpers against the exact same sharedMemory
     // (if SMP succeeded) or isolated memory (if falling back).
-    this.smpInitPromise = leader.isSharedSmp.then((isSmp) => {
-      this.sharedSmpActive = isSmp;
-      const helperMem = isSmp ? this.sharedMemory : null;
-      for (let i = 1; i < this.workers.length; i++) {
-        this.workers[i].startInit(i, this.stopBuf, helperMem);
+    this.smpInitPromise = leader.smpInitInfo.then((info) => {
+      this.sharedSmpActive = info.sharedSmp;
+      this.futexSmpActive = info.futexSmp && info.smpCtrlPtr > 0 && this.sharedMemory !== null;
+      if (this.futexSmpActive && this.sharedMemory) {
+        this.smpCtrlView = new Int32Array(this.sharedMemory.buffer, info.smpCtrlPtr, 144);
+        Atomics.store(this.smpCtrlView, 0, 0); // external_stop
+        Atomics.store(this.smpCtrlView, 1, this.generation); // external_gen
+        Atomics.store(this.smpCtrlView, 4, 0); // shutdown
       }
-      return isSmp;
+      const helperMem = info.sharedSmp ? this.sharedMemory : null;
+      const helperMod = info.sharedSmp ? info.wasmModule : null;
+      for (let i = 1; i < this.workers.length; i++) {
+        this.workers[i].startInit(i, this.stopBuf, helperMem, helperMod, info.backend);
+      }
+      return info.sharedSmp;
     });
 
     this.readyPromise = Promise.all(this.workers.map((w) => w.waitReady())).then(() => undefined);
@@ -112,11 +124,19 @@ export class EnginePoolClient {
     return this.sharedSmpActive;
   }
 
+  get hasFutexSmp(): boolean {
+    return this.futexSmpActive;
+  }
+
   abort(): void {
     this.generation++;
     if (this.stopInt32) {
       Atomics.store(this.stopInt32, 1, this.generation);
       Atomics.store(this.stopInt32, 0, 1);
+    }
+    if (this.smpCtrlView) {
+      Atomics.store(this.smpCtrlView, 1, this.generation);
+      Atomics.store(this.smpCtrlView, 0, 1);
     }
   }
 
@@ -125,6 +145,10 @@ export class EnginePoolClient {
     if (this.stopInt32) {
       Atomics.store(this.stopInt32, 1, this.generation);
       Atomics.store(this.stopInt32, 0, 0);
+    }
+    if (this.smpCtrlView) {
+      Atomics.store(this.smpCtrlView, 1, this.generation);
+      Atomics.store(this.smpCtrlView, 0, 0);
     }
     return this.generation;
   }
@@ -135,16 +159,28 @@ export class EnginePoolClient {
 
   reset(fen?: string): void {
     this.abort();
+    if (this.futexSmpActive) {
+      this.workers[0]?.reset(fen);
+      return;
+    }
     for (const w of this.workers) w.reset(fen);
   }
 
   move(uci: string): void {
     this.abort();
+    if (this.futexSmpActive) {
+      this.workers[0]?.move(uci);
+      return;
+    }
     for (const w of this.workers) w.move(uci);
   }
 
   undo(plies: number): void {
     this.abort();
+    if (this.futexSmpActive) {
+      this.workers[0]?.undo(plies);
+      return;
+    }
     for (const w of this.workers) w.undo(plies);
   }
 
@@ -163,6 +199,17 @@ export class EnginePoolClient {
     const useHelpers =
       this.workers.length > 1 &&
       (opts.depth === undefined || (this.sharedSmpActive && opts.depth >= 7));
+
+    if (this.futexSmpActive) {
+      this.searching = true;
+      try {
+        const helperThreads = useHelpers ? Math.max(0, this.workers.length - 1) : 0;
+        return await this.workers[0].search({ ...opts, helperThreads }, onInfo);
+      } finally {
+        this.searching = false;
+        this.flush10mUpgrade();
+      }
+    }
 
     if (!useHelpers) {
       this.searching = true;
@@ -231,6 +278,17 @@ export class EnginePoolClient {
 
   terminate(): void {
     this.abort();
+    if (this.smpCtrlView) {
+      Atomics.store(this.smpCtrlView, 4, 1); // shutdown = 1
+      Atomics.store(this.smpCtrlView, 2, 1); // helper_stop = 1
+      Atomics.store(this.smpCtrlView, 0, 1); // external_stop = 1
+      Atomics.notify(this.smpCtrlView, 3);   // wake leader if waiting on active_helpers
+      for (let t = 1; t < 8; t++) {
+        const w = 16 + t * 16;
+        Atomics.add(this.smpCtrlView, w, 1);
+        Atomics.notify(this.smpCtrlView, w, 1);
+      }
+    }
     for (const w of this.workers) w.terminate();
     this.workers = [];
   }

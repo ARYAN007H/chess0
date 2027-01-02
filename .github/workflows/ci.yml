@@ -93,14 +93,27 @@ jobs:
             target/wasm32-unknown-unknown/release/chess0_rs.wasm \
             -o ../../public/chess0-simd128-smp.wasm
 
+          RUSTFLAGS="-D warnings -C strip=symbols -C target-feature=+simd128,+relaxed-simd,+atomics,+bulk-memory,+mutable-globals,+nontrapping-fptoint,+sign-ext -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--initial-memory=184549376 -C link-arg=--max-memory=268435456 -C link-arg=--export=__stack_pointer" \
+            cargo +nightly build --release --target wasm32-unknown-unknown --lib --features wasm-smp \
+            -Z build-std=core,panic_abort
+          if wasm-opt --help 2>&1 | grep -q "enable-relaxed-simd"; then
+            wasm-opt -O4 \
+              --enable-threads --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --enable-simd --enable-relaxed-simd \
+              --strip-debug --strip-producers \
+              target/wasm32-unknown-unknown/release/chess0_rs.wasm \
+              -o ../../public/chess0-relaxed-simd-smp.wasm
+          else
+            cp target/wasm32-unknown-unknown/release/chess0_rs.wasm ../../public/chess0-relaxed-simd-smp.wasm
+          fi
+
       - name: Report raw and gzip WASM sizes
         run: |
-          for f in public/chess0-simd128.wasm public/chess0-scalar.wasm public/chess0-simd128-smp.wasm; do
+          for f in public/chess0-simd128.wasm public/chess0-scalar.wasm public/chess0-simd128-smp.wasm public/chess0-relaxed-simd-smp.wasm; do
             echo "$f: $(stat -c%s "$f") bytes raw, $(gzip -c "$f" | wc -c) bytes gzip"
           done
 
       - name: Verify Shared-Memory WASM Lazy SMP (Live 2-Worker Shared 64 MiB TT Test)
-        run: node scripts/verify-wasm-smp.mjs public/chess0-simd128-smp.wasm public/nnue-v1.bin 9
+        run: timeout 120s node scripts/verify-wasm-smp.mjs public/chess0-simd128-smp.wasm public/nnue-v1.bin 9
 
       - run: bun install --frozen-lockfile
 

@@ -39,6 +39,15 @@ export interface SearchOptions {
   multiPv?: number;
   intent?: 'move' | 'eval';
   gen?: number;
+  helperThreads?: number;
+}
+
+export interface SmpInitInfo {
+  sharedSmp: boolean;
+  futexSmp: boolean;
+  smpCtrlPtr: number;
+  wasmModule: WebAssembly.Module | null;
+  backend: EngineBackend;
 }
 
 type InfoHandler = (info: EngineInfoEvent) => void;
@@ -60,6 +69,8 @@ export class EngineClient {
   private nnueResolve!: (active: boolean) => void;
   readonly isSharedSmp: Promise<boolean>;
   private sharedSmpResolve!: (v: boolean) => void;
+  readonly smpInitInfo: Promise<SmpInitInfo>;
+  private smpInitResolve!: (info: SmpInitInfo) => void;
   private onNnue10mReady?: () => void;
   private readonly threadId: number;
   private pending10mResolvers: Array<() => void> = [];
@@ -81,6 +92,9 @@ export class EngineClient {
     this.isSharedSmp = new Promise((resolve) => {
       this.sharedSmpResolve = resolve;
     });
+    this.smpInitInfo = new Promise((resolve) => {
+      this.smpInitResolve = resolve;
+    });
 
     this.worker.onmessage = (e: MessageEvent) => {
       const msg = e.data;
@@ -92,8 +106,13 @@ export class EngineClient {
           const active = Boolean(msg.active);
           const backend: EngineBackend = (msg.backend as EngineBackend | undefined) ?? 'typescript';
           const tier = typeof msg.tier === 'string' ? msg.tier : '';
+          const sharedSmp = Boolean(msg.sharedSmp);
+          const futexSmp = Boolean(msg.futexSmp);
+          const smpCtrlPtr = typeof msg.smpCtrlPtr === 'number' ? msg.smpCtrlPtr >>> 0 : 0;
+          const wasmModule = msg.wasmModule instanceof WebAssembly.Module ? msg.wasmModule : null;
           this.nnueResolve(active);
-          this.sharedSmpResolve(Boolean(msg.sharedSmp));
+          this.sharedSmpResolve(sharedSmp);
+          this.smpInitResolve({ sharedSmp, futexSmp, smpCtrlPtr, wasmModule, backend });
           if (this.threadId === 0) {
             const hooks = window as unknown as {
               __chess0Nnue?: boolean;
@@ -154,13 +173,27 @@ export class EngineClient {
     };
   }
 
-  startInit(threadId: number, stopBuffer?: SharedArrayBuffer | null, sharedMemory?: WebAssembly.Memory | null): void {
-    this.worker.postMessage({
-      type: 'init',
+  startInit(
+    threadId: number,
+    stopBuffer?: SharedArrayBuffer | null,
+    sharedMemory?: WebAssembly.Memory | null,
+    wasmModule?: WebAssembly.Module | null,
+    wasmBackend?: EngineBackend | null,
+  ): void {
+    const payload = {
+      type: 'init' as const,
       threadId,
       buffer: stopBuffer ?? undefined,
       sharedMemory: sharedMemory ?? undefined,
-    });
+      wasmModule: wasmModule ?? undefined,
+      wasmBackend: wasmBackend ?? undefined,
+    };
+    try {
+      this.worker.postMessage(payload);
+    } catch {
+      const { wasmModule: _omit, wasmBackend: _omitBackend, ...withoutModule } = payload;
+      this.worker.postMessage(withoutModule);
+    }
   }
 
   apply10mNnue(): Promise<void> {
