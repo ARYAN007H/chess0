@@ -195,6 +195,31 @@ impl Board {
         }
     }
 
+    /// Full bitboard of all squares attacked by `color` (pawns, king, knights, sliders).
+    #[inline(always)]
+    pub fn attacks_bb(&self, color: usize) -> u64 {
+        let occ = self.colors[WHITE] | self.colors[BLACK];
+        let ours = self.colors[color];
+        let mut atk = self.pawn_attacks_bb(color);
+        let k = self.pieces[KING as usize] & ours;
+        if k != 0 {
+            atk |= king_attacks(k.trailing_zeros() as usize);
+        }
+        let mut n = self.pieces[KNIGHT as usize] & ours;
+        while n != 0 {
+            atk |= knight_attacks(pop_lsb(&mut n));
+        }
+        let mut bq = (self.pieces[BISHOP as usize] | self.pieces[QUEEN as usize]) & ours;
+        while bq != 0 {
+            atk |= bishop_attacks(pop_lsb(&mut bq), occ);
+        }
+        let mut rq = (self.pieces[ROOK as usize] | self.pieces[QUEEN as usize]) & ours;
+        while rq != 0 {
+            atk |= rook_attacks(pop_lsb(&mut rq), occ);
+        }
+        atk
+    }
+
     #[inline(always)]
     pub fn king_sq(&self, color: usize) -> usize {
         (self.pieces[KING as usize] & self.colors[color]).trailing_zeros() as usize

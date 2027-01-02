@@ -9,7 +9,7 @@
 
 use crate::board::{Board, NnueDelta, SEE_VAL};
 use crate::eval::eval_pesto_stm;
-use crate::movegen::{checkers_and_pinned_pub, gen_captures, gen_captures_cp, gen_legal, gen_quiets_cp};
+use crate::movegen::{checkers_and_pinned_pub, gen_captures_cp, gen_legal, gen_quiets_cp};
 use crate::nnue::{nnue_loaded, AccStack, MAX_ACC_PLY};
 use crate::params;
 use crate::tt::{SHARED_TT, BOUND_EXACT, BOUND_LOWER, BOUND_UPPER};
@@ -132,8 +132,9 @@ pub struct EngineState {
     pub root_excluded: [Move; 4],
     pub root_excluded_len: usize,
 
-    pub history: [[[i16; 64]; 64]; 2],
-    pub cont_hist: [[i16; 384]; 384],
+    pub history: [[[[i16; 4]; 64]; 64]; 2],
+    pub cont_hist_1: [[i16; 384]; 768],
+    pub cont_hist_2: [[i16; 384]; 768],
     pub cap_hist: [[i16; 6]; 768],
     pub killers: [[Move; 2]; MAX_PLY],
     pub counter_moves: [[[Move; 64]; 64]; 2],
@@ -142,12 +143,12 @@ pub struct EngineState {
     pub np_corr: [[[i32; CORR_SIZE]; 2]; 2],
     pub minor_corr: [[i32; CORR_SIZE]; 2],
     pub major_corr: [[i32; CORR_SIZE]; 2],
-    pub cont_corr: [[i32; 384]; 2],
+    pub cont_corr: [i32; 768],
 
     pub static_eval: [i32; MAX_PLY],
     pub excluded: [Move; MAX_PLY],
     pub ply_move: [Move; MAX_PLY],
-    /// 0 = none, 1..=384 = piece_to + 1 (keeps static struct 100% all-zero -> .bss!)
+    /// 0 = none, 1..=768 = (color * 6 + pc) * 64 + to + 1
     pub ply_pt1: [u16; MAX_PLY],
     pub pv_table: [[Move; MAX_PLY]; MAX_PLY],
     pub pv_len: [usize; MAX_PLY],
@@ -186,8 +187,9 @@ impl EngineState {
             lmr_epoch: 0,
             root_excluded: [Move::NULL; 4],
             root_excluded_len: 0,
-            history: [[[0; 64]; 64]; 2],
-            cont_hist: [[0; 384]; 384],
+            history: [[[[0; 4]; 64]; 64]; 2],
+            cont_hist_1: [[0; 384]; 768],
+            cont_hist_2: [[0; 384]; 768],
             cap_hist: [[0; 6]; 768],
             killers: [[Move::NULL; 2]; MAX_PLY],
             counter_moves: [[[Move::NULL; 64]; 64]; 2],
@@ -195,7 +197,7 @@ impl EngineState {
             np_corr: [[[0; CORR_SIZE]; 2]; 2],
             minor_corr: [[0; CORR_SIZE]; 2],
             major_corr: [[0; CORR_SIZE]; 2],
-            cont_corr: [[0; 384]; 2],
+            cont_corr: [0; 768],
             static_eval: [0; MAX_PLY],
             excluded: [Move::NULL; MAX_PLY],
             ply_move: [Move::NULL; MAX_PLY],
@@ -305,7 +307,8 @@ impl EngineState {
         }
         unsafe {
             core::ptr::write_bytes(&mut self.history as *mut _, 0, 1);
-            core::ptr::write_bytes(&mut self.cont_hist as *mut _, 0, 1);
+            core::ptr::write_bytes(&mut self.cont_hist_1 as *mut _, 0, 1);
+            core::ptr::write_bytes(&mut self.cont_hist_2 as *mut _, 0, 1);
             core::ptr::write_bytes(&mut self.cap_hist as *mut _, 0, 1);
             core::ptr::write_bytes(&mut self.killers as *mut _, 0, 1);
             core::ptr::write_bytes(&mut self.counter_moves as *mut _, 0, 1);
@@ -437,7 +440,7 @@ impl EngineState {
                 + ((*self.major_corr.get_unchecked(us).get_unchecked(ma_idx) * params::corr_major_w()) >> 7)
         };
         if prev1 > 0 {
-            sum += (unsafe { *self.cont_corr.get_unchecked(us).get_unchecked(prev1 - 1) } * params::corr_cont_w()) >> 7;
+            sum += (unsafe { *self.cont_corr.get_unchecked(prev1 - 1) } * params::corr_cont_w()) >> 7;
         }
         (sum / CORR_GRAIN).clamp(-350, 350)
     }
@@ -480,7 +483,7 @@ impl EngineState {
 
         let prev1 = if ply >= 1 { self.ply_pt1[ply - 1] as usize } else { 0 };
         if prev1 > 0 {
-            let ce = unsafe { self.cont_corr.get_unchecked_mut(us).get_unchecked_mut(prev1 - 1) };
+            let ce = unsafe { self.cont_corr.get_unchecked_mut(prev1 - 1) };
             *ce = (*ce + d).clamp(-CORR_MAX, CORR_MAX);
         }
     }
@@ -528,6 +531,11 @@ impl EngineState {
     }
 
     #[inline(always)]
+    fn threat_idx(threats: u64, from: usize, to: usize) -> usize {
+        ((((threats >> from) & 1) << 1) | ((threats >> to) & 1)) as usize
+    }
+
+    #[inline(always)]
     fn gravity_update(entry: &mut i16, bonus: i32) {
         let cur = *entry as i32;
         let next = cur + bonus - (cur * bonus.abs()) / HIST_MAX;
@@ -543,6 +551,7 @@ impl EngineState {
         depth: i32,
         quiets: &[MaybeUninit<Move>],
         quiet_count: usize,
+        threats: u64,
     ) {
         let us = b.stm as usize;
         let bonus = (depth * depth * 16).min(1600);
@@ -554,15 +563,16 @@ impl EngineState {
         let bt = best_move.to();
         let bpc = b.mailbox[bf] as usize;
         let bpt = bpc * 64 + bt;
-        Self::gravity_update(&mut self.history[us][bf][bt], bonus);
+        let bti = Self::threat_idx(threats, bf, bt);
+        Self::gravity_update(&mut self.history[us][bf][bt][bti], bonus);
         if prev1 > 0 {
-            Self::gravity_update(&mut self.cont_hist[prev1 - 1][bpt], bonus);
+            Self::gravity_update(&mut self.cont_hist_1[prev1 - 1][bpt], bonus);
         }
         if prev2 > 0 {
-            Self::gravity_update(&mut self.cont_hist[prev2 - 1][bpt], bonus >> 1);
+            Self::gravity_update(&mut self.cont_hist_2[prev2 - 1][bpt], bonus >> 1);
         }
         if prev4 > 0 {
-            Self::gravity_update(&mut self.cont_hist[prev4 - 1][bpt], bonus >> 2);
+            Self::gravity_update(&mut self.cont_hist_2[prev4 - 1][bpt], bonus >> 2);
         }
 
         if ply >= 1 && self.ply_move[ply - 1] != Move::NULL {
@@ -580,15 +590,16 @@ impl EngineState {
             let qt = qm.to();
             let qpc = b.mailbox[qf] as usize;
             let qpt = qpc * 64 + qt;
-            Self::gravity_update(&mut self.history[us][qf][qt], malus);
+            let qti = Self::threat_idx(threats, qf, qt);
+            Self::gravity_update(&mut self.history[us][qf][qt][qti], malus);
             if prev1 > 0 {
-                Self::gravity_update(&mut self.cont_hist[prev1 - 1][qpt], malus);
+                Self::gravity_update(&mut self.cont_hist_1[prev1 - 1][qpt], malus);
             }
             if prev2 > 0 {
-                Self::gravity_update(&mut self.cont_hist[prev2 - 1][qpt], malus >> 1);
+                Self::gravity_update(&mut self.cont_hist_2[prev2 - 1][qpt], malus >> 1);
             }
             if prev4 > 0 {
-                Self::gravity_update(&mut self.cont_hist[prev4 - 1][qpt], malus >> 2);
+                Self::gravity_update(&mut self.cont_hist_2[prev4 - 1][qpt], malus >> 2);
             }
         }
     }
@@ -658,6 +669,7 @@ impl EngineState {
         list: &MoveList,
         scores: &mut ScoreBuf,
         ply: usize,
+        threats: u64,
         pawn_threats: u64,
     ) {
         let us = b.stm as usize;
@@ -676,15 +688,16 @@ impl EngineState {
                 continue;
             }
             let pt = pc * 64 + to;
-            let mut s = self.history[us][from][to] as i32;
+            let ti = Self::threat_idx(threats, from, to);
+            let mut s = self.history[us][from][to][ti] as i32;
             if prev1 > 0 {
-                s += self.cont_hist[prev1 - 1][pt] as i32;
+                s += self.cont_hist_1[prev1 - 1][pt] as i32;
             }
             if prev2 > 0 {
-                s += (self.cont_hist[prev2 - 1][pt] as i32) >> 1;
+                s += (self.cont_hist_2[prev2 - 1][pt] as i32) >> 1;
             }
             if prev4 > 0 {
-                s += (self.cont_hist[prev4 - 1][pt] as i32) >> 2;
+                s += (self.cont_hist_2[prev4 - 1][pt] as i32) >> 2;
             }
             if pc != PAWN as usize {
                 if ((pawn_threats >> from) & 1) != 0 && ((pawn_threats >> to) & 1) == 0 {
@@ -719,6 +732,7 @@ impl EngineState {
         let prev2 = if ply >= 2 { self.ply_pt1[ply - 2] as usize } else { 0 };
         let prev4 = if ply >= 4 { self.ply_pt1[ply - 4] as usize } else { 0 };
         let pawn_threats = b.pawn_attacks_bb(us ^ 1);
+        let threats = b.attacks_bb(us ^ 1);
 
         for i in 0..list.len {
             let m = list.get(i);
@@ -754,15 +768,15 @@ impl EngineState {
                 scores.set(i, (1 << 25) - 2);
             } else {
                 let pt = pc * 64 + to;
-                let mut s = self.history[us][from][to] as i32;
+                let mut s = self.history[us][from][to][Self::threat_idx(threats, from, to)] as i32;
                 if prev1 > 0 {
-                    s += self.cont_hist[prev1 - 1][pt] as i32;
+                    s += self.cont_hist_1[prev1 - 1][pt] as i32;
                 }
                 if prev2 > 0 {
-                    s += (self.cont_hist[prev2 - 1][pt] as i32) >> 1;
+                    s += (self.cont_hist_2[prev2 - 1][pt] as i32) >> 1;
                 }
                 if prev4 > 0 {
-                    s += (self.cont_hist[prev4 - 1][pt] as i32) >> 2;
+                    s += (self.cont_hist_2[prev4 - 1][pt] as i32) >> 2;
                 }
                 scores.set(i, s);
             }
@@ -1048,8 +1062,9 @@ impl EngineState {
                         {
                             let us = b.stm as usize;
                             let bonus = (depth * 10).min(240);
+                            let ti = Self::threat_idx(b.attacks_bb(us ^ 1), tt_move.from(), tt_move.to());
                             Self::gravity_update(
-                                &mut self.history[us][tt_move.from()][tt_move.to()],
+                                &mut self.history[us][tt_move.from()][tt_move.to()][ti],
                                 bonus,
                             );
                         }
@@ -1122,6 +1137,10 @@ impl EngineState {
 
         let vol_norm = if vol_cp >= 0 { ((vol_cp - 35) / 10).clamp(-3, 5) } else { 0 };
 
+        let us = b.stm as usize;
+        let mut list = MoveList::new();
+        let mut scores = ScoreBuf::new();
+
         // Pre-move-loop forward pruning (strictly non-PV)
         if !IS_PV && !checked && !is_root && excluded_mv == Move::NULL {
             // 1. Razoring
@@ -1189,22 +1208,23 @@ impl EngineState {
                 }
             }
 
-            // 4. ProbCut
-            if depth >= 5 && beta.abs() < MATE_BOUND {
-                let pb_beta = beta + params::probcut_margin();
-                let mut pb_list = MoveList::new();
-                gen_captures(b, &mut pb_list);
-                let mut pb_scores = ScoreBuf::new();
-                self.score_moves(b, &pb_list, &mut pb_scores, tt_move, ply, true);
+            // 4. ProbCut (reuses node MoveList/ScoreBuf, zero redundant pin gen, TT-gated + TT-stored)
+            let pb_beta = beta + params::probcut_margin();
+            if depth >= 5
+                && beta.abs() < MATE_BOUND
+                && !(tt_hit && tt_depth >= depth - 3 && tt_score < pb_beta)
+            {
+                gen_captures_cp(b, &mut list, 0, pinned);
+                self.score_captures(b, &list, &mut scores, tt_move);
                 let next_ply = ply + 1;
-                for i in 0..pb_list.len {
-                    let (m, _) = Self::pick_best(&mut pb_list, &mut pb_scores, i);
+                for i in 0..list.len {
+                    let (m, _) = Self::pick_best(&mut list, &mut scores, i);
                     if !b.see_ge(m, pb_beta - static_eval) {
                         continue;
                     }
                     let pc = b.mailbox[m.from()] as usize;
                     self.ply_move[ply] = m;
-                    self.ply_pt1[ply] = (pc * 64 + m.to() + 1) as u16;
+                    self.ply_pt1[ply] = ((us * 6 + pc) * 64 + m.to() + 1) as u16;
                     let mut delta = NnueDelta::default();
                     let undo = b.make_undo_delta(m, Some(&mut delta));
                     SHARED_TT.prefetch(b.hash);
@@ -1229,6 +1249,16 @@ impl EngineState {
                         return 0;
                     }
                     if s >= pb_beta {
+                        SHARED_TT.store(
+                            b.hash,
+                            m,
+                            s.clamp(-31000, 31000) as i16,
+                            raw_eval,
+                            has_raw_eval,
+                            (depth - 3).clamp(0, 127) as i8,
+                            BOUND_LOWER,
+                            tt_pv,
+                        );
                         return s;
                     }
                 }
@@ -1253,7 +1283,9 @@ impl EngineState {
         let mut caps = [MaybeUninit::<(u8, u8, u8)>::uninit(); 32];
         let mut cap_count = 0usize;
         let next_ply = ply + 1;
-        let pawn_threats = b.pawn_attacks_bb((b.stm as usize) ^ 1);
+        let pawn_threats = b.pawn_attacks_bb(us ^ 1);
+        let mut threats = 0u64;
+        let mut threats_init = false;
         let tt_capture = tt_move != Move::NULL && (tt_move.is_capture() || tt_move.is_promo());
 
         // Stage 0: TT move first (skips gen_legal completely on TT cutoffs!)
@@ -1311,7 +1343,7 @@ impl EngineState {
             };
 
             self.ply_move[ply] = tt_move;
-            self.ply_pt1[ply] = (pc * 64 + to + 1) as u16;
+            self.ply_pt1[ply] = ((us * 6 + pc) * 64 + to + 1) as u16;
 
             let mut delta = NnueDelta::default();
             let undo = b.make_undo_delta(tt_move, Some(&mut delta));
@@ -1373,7 +1405,10 @@ impl EngineState {
                             self.killers[ply][1] = self.killers[ply][0];
                             self.killers[ply][0] = tt_move;
                         }
-                        self.update_quiet_histories(b, tt_move, ply, depth, &quiets, quiet_count);
+                        if !threats_init {
+                            threats = b.attacks_bb(us ^ 1);
+                        }
+                        self.update_quiet_histories(b, tt_move, ply, depth, &quiets, quiet_count, threats);
                     } else if cap_pc < 6 {
                         self.update_cap_histories(b, pc, to, cap_pc, depth, &caps, cap_count);
                     }
@@ -1412,11 +1447,11 @@ impl EngineState {
         // True Staged Move Generation (single reused MoveList + ScoreBuf -> -1.75 KiB/ply stack):
         //   !checked: Stage 1 Good Captures -> Stage 2 Killers/Counter -> Stage 3 Quiets -> Stage 4 Bad Captures
         //    checked: Stage 5 All Evasions
-        let us = b.stm as usize;
         let mut stage: u8 = if checked { 5 } else { 1 };
         let mut stage_init = false;
-        let mut list = MoveList::new();
-        let mut scores = ScoreBuf::new();
+        let mut skip_quiets = false;
+        let promo_rank = if us == WHITE { 0x00FF_0000_0000_0000u64 } else { 0x0000_0000_0000_FF00u64 };
+        let has_promo_pawn = (b.pieces[PAWN as usize] & b.colors[us] & promo_rank) != 0;
         let mut idx: usize = 0;
         let mut bad_caps: [MaybeUninit<(Move, i32)>; 32] = [MaybeUninit::uninit(); 32];
         let mut bad_len: usize = 0;
@@ -1480,6 +1515,11 @@ impl EngineState {
                     }
                 }
                 2 => {
+                    if skip_quiets {
+                        stage = if has_promo_pawn { 3 } else { 4 };
+                        stage_init = false;
+                        continue;
+                    }
                     if !stage_init {
                         stage_init = true;
                         let k1 = self.killers[ply][0];
@@ -1531,17 +1571,30 @@ impl EngineState {
                 3 => {
                     if !stage_init {
                         stage_init = true;
+                        if skip_quiets && !has_promo_pawn {
+                            stage = 4;
+                            continue;
+                        }
                         idx = 0;
                         gen_quiets_cp(b, &mut list, pinned);
                         if list.len > 0 {
                             any_legal = true;
-                            self.score_quiets(b, &list, &mut scores, ply, pawn_threats);
+                            if !threats_init {
+                                threats = b.attacks_bb(us ^ 1);
+                                threats_init = true;
+                            }
+                            self.score_quiets(b, &list, &mut scores, ply, threats, pawn_threats);
                         }
                     }
                     let mut picked: Option<(Move, i32)> = None;
                     while idx < list.len {
                         let (cand, cs) = Self::pick_best(&mut list, &mut scores, idx);
                         idx += 1;
+                        if skip_quiets && !cand.is_promo() {
+                            // Promos are scored >= (1 << 26) and picked first; all remaining moves are quiets.
+                            idx = list.len;
+                            break;
+                        }
                         if cand == tried_tt
                             || cand == excluded_mv
                             || (is_root && self.is_root_excluded(cand))
@@ -1620,6 +1673,7 @@ impl EngineState {
                             (LMP_COUNTS[depth as usize] >> 1) + 2
                         };
                         if quiet_count >= lim && m_score < (1 << 24) {
+                            skip_quiets = true;
                             continue;
                         }
                     }
@@ -1630,6 +1684,7 @@ impl EngineState {
                         && eval_score + fut_margin <= alpha
                         && alpha.abs() < MATE_BOUND
                     {
+                        skip_quiets = true;
                         continue;
                     }
                     if depth <= 3 && m_score < -params::hist_prune_mult() * depth {
@@ -1655,7 +1710,7 @@ impl EngineState {
             };
 
             self.ply_move[ply] = mv;
-            self.ply_pt1[ply] = (pc * 64 + to + 1) as u16;
+            self.ply_pt1[ply] = ((us * 6 + pc) * 64 + to + 1) as u16;
 
             let mut delta = NnueDelta::default();
             let undo = b.make_undo_delta(mv, Some(&mut delta));
@@ -1813,7 +1868,10 @@ impl EngineState {
                                 self.killers[ply][1] = self.killers[ply][0];
                                 self.killers[ply][0] = mv;
                             }
-                            self.update_quiet_histories(b, mv, ply, depth, &quiets, quiet_count);
+                            if !threats_init {
+                                threats = b.attacks_bb(us ^ 1);
+                            }
+                            self.update_quiet_histories(b, mv, ply, depth, &quiets, quiet_count, threats);
                         } else if cap_pc < 6 {
                             self.update_cap_histories(b, pc, to, cap_pc, depth, &caps, cap_count);
                         }
