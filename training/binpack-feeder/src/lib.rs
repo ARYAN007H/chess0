@@ -280,7 +280,7 @@ fn open_input(path: &str) -> std::io::Result<InputReader> {
     if is_ndd1 {
         Ok(InputReader::Ndd1(buf))
     } else if is_zst {
-        let dec = Decoder::new(buf).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
+        let dec = Decoder::with_buffer(buf).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
         Ok(InputReader::ZstBinpack(dec))
     } else {
         Ok(InputReader::RawBinpack(buf))
