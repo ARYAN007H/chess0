@@ -118,6 +118,7 @@ def main() -> None:
         f"--loss-power 2.6 --wdl-lambda 0.72 --weight-decay 0.005 --ema-decay 0.995 "
         f"--total-positions {TOTAL_POSITIONS} --superbatch-size 100000000 --checkpoint-every 500000000 "
         f"--max-hours {MAX_HOURS} --reservoir 524288 --feeder-threads 4 "
+        f"--soup-k 5 "
         f"--resume {shlex.quote(resume_pt)} "
         f"--checkpoint {CKPT_PT} "
         f"--out {OUT_BIN} "

@@ -24,7 +24,7 @@ import struct
 import subprocess
 import threading
 import time
-from typing import List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -129,25 +129,39 @@ def load_c0nnue06_cuda_ext(build_dir: str = "/tmp/c0nnue06_cuda_ext", verbose: b
 
 class _FusedFtPairwisePsqtFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, idx_us, idx_them, bucket_u8, w1_main, w1_fact, b1, psqt_main, psqt_fact, ext):
+    def forward(ctx, idx_us, idx_them, bucket_u8, w1_main, w1_fact, b1, psqt_main, psqt_fact, ext, cache_box):
         inp = int(w1_main.size(0))
         h1 = int(w1_main.size(1))
         has_fact = w1_fact is not None
-        w1_m = w1_main.float().contiguous()
-        w1_f = w1_fact.float().contiguous() if has_fact else torch.empty(0, device=w1_m.device, dtype=torch.float32)
-        w1_h = ext.fuse_w1_fp16(w1_m, w1_f)
-        b1_h = b1.to(torch.float16).contiguous()
-
         has_psqt = psqt_main is not None
         has_psqt_fact = has_psqt and (psqt_fact is not None)
-        if has_psqt:
-            if has_psqt_fact:
-                kb = inp // 768
-                pq_f = (psqt_main.view(kb, 768, -1) + psqt_fact.unsqueeze(0)).reshape(inp, -1).float().contiguous()
-            else:
-                pq_f = psqt_main.float().contiguous()
+
+        cache_key = (
+            w1_main._version,
+            w1_fact._version if has_fact else -1,
+            b1._version,
+            psqt_main._version if has_psqt else -1,
+            psqt_fact._version if has_psqt_fact else -1,
+            str(w1_main.device),
+        )
+        if cache_box is not None and cache_box[0] == cache_key and cache_box[1] is not None:
+            w1_h, b1_h, pq_f = cache_box[1]
         else:
-            pq_f = torch.empty(0, device=w1_m.device, dtype=torch.float32)
+            w1_m = w1_main.float().contiguous()
+            w1_f = w1_fact.float().contiguous() if has_fact else torch.empty(0, device=w1_m.device, dtype=torch.float32)
+            w1_h = ext.fuse_w1_fp16(w1_m, w1_f)
+            b1_h = b1.to(torch.float16).contiguous()
+            if has_psqt:
+                if has_psqt_fact:
+                    kb = inp // 768
+                    pq_f = (psqt_main.view(kb, 768, -1) + psqt_fact.unsqueeze(0)).reshape(inp, -1).float().contiguous()
+                else:
+                    pq_f = psqt_main.float().contiguous()
+            else:
+                pq_f = torch.empty(0, device=w1_m.device, dtype=torch.float32)
+            if cache_box is not None:
+                cache_box[0] = cache_key
+                cache_box[1] = (w1_h, b1_h, pq_f)
 
         ft_out, saved_acc, psqt_persp = ext.fwd(idx_us, idx_them, bucket_u8, w1_h, b1_h, pq_f)
         ctx.save_for_backward(saved_acc, idx_us, idx_them, bucket_u8)
@@ -172,10 +186,16 @@ class _FusedFtPairwisePsqtFn(torch.autograd.Function):
             grad_ft_out, saved_acc, idx_us, idx_them, bucket_u8, gp, ctx.inp, ctx.h1, ctx.buckets
         )
         kb = ctx.inp // 768
-        grad_w1_fact = grad_w1.view(kb, 768, ctx.h1).sum(dim=0) if ctx.has_fact else None
+        if ctx.has_fact:
+            if hasattr(ctx.ext, "reduce_fact_grad"):
+                grad_w1_fact = ctx.ext.reduce_fact_grad(grad_w1)
+            else:
+                grad_w1_fact = grad_w1.view(kb, 768, ctx.h1).sum(dim=0)
+        else:
+            grad_w1_fact = None
         grad_psqt_main = grad_psqt if ctx.has_psqt else None
         grad_psqt_fact = grad_psqt.view(kb, 768, ctx.buckets).sum(dim=0) if ctx.has_psqt_fact else None
-        return None, None, None, grad_w1, grad_w1_fact, grad_b1, grad_psqt_main, grad_psqt_fact, None
+        return None, None, None, grad_w1, grad_w1_fact, grad_b1, grad_psqt_main, grad_psqt_fact, None, None
 
 
 def resolve_v6_manifest(spec: str) -> List[str]:
@@ -514,6 +534,7 @@ class C0NNUE06(nn.Module):
         self.use_factorizer = bool(use_factorizer and inp > 768)
         self.use_cuda_kernel = bool(use_cuda_kernel)
         self._cuda_ext = None
+        self._fused_cache = [None, None]
 
         self.w1_main = nn.Parameter(torch.empty(inp, h1))
         self.w1_fact = nn.Parameter(torch.empty(768, h1)) if self.use_factorizer else None
@@ -558,6 +579,8 @@ class C0NNUE06(nn.Module):
         self.w_l1.clamp_(-W_CLIP, W_CLIP)
         self.w_l2.clamp_(-W_CLIP, W_CLIP)
         self.w_l3.clamp_(-W_CLIP, W_CLIP)
+        self._fused_cache[0] = None
+        self._fused_cache[1] = None
 
     def _effective_w1_psqt(self):
         if self.use_factorizer and self.w1_fact is not None:
@@ -592,6 +615,7 @@ class C0NNUE06(nn.Module):
                 self.psqt_main,
                 self.psqt_fact,
                 self._cuda_ext,
+                self._fused_cache,
             )
             psqt_diff = 0.5 * (psqt_persp[0] - psqt_persp[1]) if self.psqt_main is not None else None
         else:
@@ -1064,11 +1088,54 @@ def train_streaming(args) -> None:
                     return False
         return True
 
-    def export_weights():
+    soup_k = max(0, int(getattr(args, "soup_k", 0)))
+    soup_sum: Optional[Dict[str, torch.Tensor]] = None
+    soup_count = 0
+    soup_last_pos = -1
+    soup_start_pos = int(target * 0.85) if target > 0 else 0
+    soup_interval = max(100_000_000, int(target * 0.15) // max(1, soup_k)) if (target > 0 and soup_k > 0) else 0
+
+    def maybe_add_soup_snapshot(seen_pos: int, force: bool = False) -> None:
+        nonlocal soup_sum, soup_count, soup_last_pos
+        if not is_main or soup_k <= 1 or target <= 0:
+            return
+        if seen_pos < soup_start_pos:
+            return
+        if not force and soup_last_pos >= 0 and (seen_pos - soup_last_pos) < soup_interval:
+            return
+        if not model_is_finite():
+            return
+        with torch.no_grad():
+            if ema is not None:
+                backup = {k: v.detach().clone() for k, v in base_model.state_dict().items()}
+                ema.copy_to(base_model)
+                snap = {k: v.detach().cpu().float().clone() for k, v in base_model.state_dict().items()}
+                base_model.load_state_dict(backup)
+            else:
+                snap = {k: v.detach().cpu().float().clone() for k, v in base_model.state_dict().items()}
+            if soup_sum is None:
+                soup_sum = snap
+            else:
+                for k, v in snap.items():
+                    soup_sum[k].add_(v)
+            soup_count += 1
+            soup_last_pos = seen_pos
+            print(f"[soup] captured cooldown snapshot #{soup_count} at pos={seen_pos:,}", flush=True)
+
+    def export_weights(use_soup: bool = False):
         if not is_main:
             return
         if not model_is_finite():
             print("[warn] skipping export_weights: non-finite parameters detected", flush=True)
+            return
+        if use_soup and soup_sum is not None and soup_count >= 2:
+            backup = {k: v.detach().clone() for k, v in base_model.state_dict().items()}
+            inv_k = 1.0 / float(soup_count)
+            avg_sd = {k: (v * inv_k).to(device=backup[k].device, dtype=backup[k].dtype) for k, v in soup_sum.items()}
+            base_model.load_state_dict(avg_sd)
+            print(f"[soup] exporting Cooldown Model Soup average of {soup_count} snapshots", flush=True)
+            quantize_and_save_v6(base_model, args.out)
+            base_model.load_state_dict(backup)
             return
         if ema is not None:
             backup = {k: v.detach().clone() for k, v in base_model.state_dict().items()}
@@ -1108,8 +1175,11 @@ def train_streaming(args) -> None:
             flush=True,
         )
 
+    micro_i = 0
+    opt.zero_grad(set_to_none=True)
+
     def run_paths(paths: List[str]) -> bool:
-        nonlocal step, positions_seen, super_seen, ckpt_seen
+        nonlocal step, positions_seen, super_seen, ckpt_seen, micro_i
         seed = (args.seed + rank * 10007 + step) if world_size > 1 else (args.seed + step)
         ptr = feeder.create(
             paths,
@@ -1127,8 +1197,6 @@ def train_streaming(args) -> None:
             t0 = time.perf_counter()
             loss_acc = torch.zeros((), dtype=torch.float64, device=dev)
             seen = 0
-            micro_i = 0
-            opt.zero_grad(set_to_none=True)
             inv_accum = 1.0 / float(grad_accum)
             flags_buf = torch.zeros(2, dtype=torch.int32)
 
@@ -1236,6 +1304,7 @@ def train_streaming(args) -> None:
                             export_weights()
                             save_checkpoint(step, positions_seen)
                             ckpt_seen = 0
+                        maybe_add_soup_snapshot(positions_seen)
                         loss_acc.zero_()
                         seen = 0
                         super_seen = 0
@@ -1309,9 +1378,12 @@ def train_streaming(args) -> None:
             if prefetcher is not None:
                 prefetcher.close()
 
+    if ema is not None and step > start_step and (step & 3) != 0:
+        ema.update(base_model)
     base_model.clamp_weights_()
+    maybe_add_soup_snapshot(positions_seen, force=True)
     save_checkpoint(step, positions_seen)
-    export_weights()
+    export_weights(use_soup=True)
     if is_main and args.parity_check:
         print_v6_parity(args.out)
     if world_size > 1 and dist.is_initialized():
@@ -1355,6 +1427,7 @@ def main() -> None:
     ap.add_argument("--decay-frac", type=float, default=0.30)
     ap.add_argument("--checkpoint", default="")
     ap.add_argument("--resume", default="")
+    ap.add_argument("--soup-k", type=int, default=5, help="Cooldown Model Soup snapshot count (0/1 disables)")
     args = ap.parse_args()
 
     if args.smoke_export:

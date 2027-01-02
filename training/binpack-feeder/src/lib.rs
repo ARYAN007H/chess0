@@ -361,7 +361,6 @@ fn reader_loop(
                 }
             }
             InputReader::ZstBinpack(mut reader) => {
-                let mut scratch = Vec::with_capacity(1 << 20);
                 while !stop.load(Ordering::Relaxed) {
                     let Some(len) = read_binp_header(&mut reader)? else {
                         break;
@@ -369,8 +368,13 @@ fn reader_loop(
                     let idx = chunk_idx;
                     chunk_idx += 1;
                     if (idx % shard_world) != shard_rank {
-                        scratch.resize(len, 0);
-                        reader.read_exact(&mut scratch)?;
+                        let copied = std::io::copy(
+                            &mut (&mut reader).take(len as u64),
+                            &mut std::io::sink(),
+                        )?;
+                        if copied < len as u64 {
+                            break;
+                        }
                         continue;
                     }
                     let mut chunk = vec![0u8; len];
