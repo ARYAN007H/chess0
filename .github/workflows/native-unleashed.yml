@@ -112,3 +112,9 @@ jobs:
           python3 -m pip install -q numpy
           python3 scripts/verify-c0nnue06-parity.py /tmp/nu-bins/chess0-pgo 416
           python3 scripts/verify-c0nnue06-parity.py /tmp/nu-bins/chess0-pgo 1024
+
+      - name: Verify Sharded Rust Binpack Feeder (0-Warning Release Build) & Trainer Syntax
+        run: |
+          RUSTFLAGS="-D warnings" cargo build --release --manifest-path training/binpack-feeder/Cargo.toml
+          python3 -m py_compile training/train_c0nnue06.py training/kaggle/chess0-c0nnue06-1024/train_c0nnue06_1024.py scripts/verify-c0nnue06-parity.py
+          nm -D training/binpack-feeder/target/release/libchess0_feeder.so | grep -E "feeder_create|feeder_create_sharded"

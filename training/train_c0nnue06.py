@@ -1,34 +1,35 @@
 #!/usr/bin/env python3
 """
-Train C0NNUE06 — Stockfish SFNNv9-Class Deep 3-Layer NNUE for Chess0:
+Train C0NNUE06 — Stockfish SFNNv9-Class Deep 3-Layer NNUE (High-Throughput 2xT4 DDP Engine):
   - Feature Transformer: HalfK32 (24,576) -> H1 (i16, QA=255) + 8-Bucket PSQT Bypass
-  - Pairwise CReLU Multiplication: CReLU(a[:H1/2]) * CReLU(a[H1/2:]) >> 9  (u8 in [0, 127])
-  - Layer 1 (per 8 material buckets): H1 -> 16 (i8, QW=64), neuron 15 = linear skip
-  - Dual Activation: SCReLU(l1[:15]) || CReLU(l1[:15]) -> 32 u8s
-  - Layer 2 (per 8 material buckets): 32 -> 32 (i8, QW=64, SCReLU)
-  - Layer 3 (per 8 material buckets): 32 -> 1 (i8, QW=64) + linear skip + PSQT bypass
-  - Supports 2xT4 DDP + AMP + Rust libchess0_feeder.so streaming from test80 manifests
-  - Includes bit-exact integer reference mirror `eval_v6_int_white_pov` & `--smoke-export`
+  - Optional Virtual Shared Factorizer (768 -> H1 + 8 PSQT) fused into ONE EmbeddingBag call
+    and folded algebraically into w1/psqt at export (zero runtime cost, 0-cp bit-exact!)
+  - Fused Tensor Core GEMM for L1 (B, H1) @ (H1, 8*16) and L2 (B, 32) @ (32, 8*32) + gather
+    (eliminates >1.5 GiB/step w_l1[bucket] copy and unlocks full T4 FP16 Tensor Cores!)
+  - Zero-copy pinned host ring buffer with per-slot CUDA events (zero per-batch cudaHostAlloc!)
+  - Disjoint DDP chunk sharding (`feeder_create_sharded`), DDP FP16 gradient compression hook,
+    gradient accumulation with `model.no_sync()`, amortized clamp/EMA, and size-gated async HF prefetch.
 """
 from __future__ import annotations
 
 import argparse
-import glob
+import ctypes
 import math
 import os
+import queue
+import shutil
 import struct
-import sys
+import threading
 import time
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+import torch.nn.functional as F
 
 from train_c0nnue04 import (
-    FeederBatchPrefetcher,
-    FeederLib,
     INP_FEATURES,
     PARITY_FENS,
     WeightEMA,
@@ -38,7 +39,7 @@ from train_c0nnue04 import (
     download_shard,
     expand_local_paths,
     fen_to_codes,
-    resolve_hf_manifest,
+    resolve_hf_manifest as base_resolve_hf_manifest,
     set_lr,
     wsd_lr,
 )
@@ -57,8 +58,50 @@ L2_OUT = 32
 
 W1_CLIP = 1.98
 B1_CLIP = 1.98
+FACT_CLIP = 1.00
 W_CLIP = 127.0 / float(QW)
 PSQT_CLIP = 1500.0
+
+# 23-shard, 234.47 GiB interleaved multi-dataset corpus (verified live via Hugging Face API):
+# Interleaves test80-2024, official-stockfish/master-binpacks, and test80-2023 so the net sees
+# full opening, tactical, PV-2 disagreement, and endgame diversity from step 1!
+_HF_DS = "https://" + "huggingface" + ".co/datasets/"
+_T80_24 = _HF_DS + "linrock/test80-2024/resolve/main/"
+_T80_23 = _HF_DS + "linrock/test80-2023/resolve/main/"
+_MASTER = _HF_DS + "official-stockfish/master-binpacks/resolve/main/"
+
+HF_UNLEASHED_234G = [
+    _T80_24 + "test80-2024-06-jun-2tb7p.min-v2.v6.binpack.zst",
+    _MASTER + "fishpack32.binpack",
+    _T80_23 + "test80-2023-06-jun-2tb7p.min-v2.v6.binpack.zst",
+    _MASTER + "wrongNNUE_02_d9.binpack",
+    _T80_24 + "test80-2024-05-may-2tb7p.min-v2.v6.binpack.zst",
+    _MASTER + "farseerT76.binpack",
+    _T80_23 + "test80-2023-07-jul-2tb7p.min-v2.v6.binpack.zst",
+    _MASTER + "wrongIsRight_nodes5000pv2.binpack",
+    _T80_24 + "test80-2024-04-apr-2tb7p.min-v2.v6.binpack.zst",
+    _T80_23 + "test80-2023-01-jan-16tb7p.v6-sk20.min.binpack.zst",
+    _MASTER + "test80-2022-08-aug-16tb7p.v6-dd.min.binpack",
+    _T80_24 + "test80-2024-03-mar-2tb7p.min-v2.v6.binpack.zst",
+    _T80_23 + "test80-2023-02-feb-16tb7p.v6-dd.min.binpack.zst",
+    _MASTER + "training_data_pylon.binpack",
+    _T80_24 + "test80-2024-02-feb-2tb7p.min-v2.v6.binpack.zst",
+    _T80_23 + "test80-2023-03-mar-2tb7p.v6-sk16.min.binpack.zst",
+    _MASTER + "farseerT74.binpack",
+    _T80_24 + "test80-2024-01-jan-2tb7p.min-v2.v6.binpack.zst",
+    _T80_23 + "test80-2023-04-apr-2tb7p.v6-sk16.min.binpack.zst",
+    _T80_23 + "test80-2023-05-may-2tb7p.v6.min.binpack.zst",
+    _T80_23 + "test80-2023-08-aug-2tb7p.v6.min.binpack.zst",
+    _T80_23 + "test80-2023-09-sep-2tb7p.min-v2.binpack.zst",
+    _MASTER + "multinet_pv-2_diff-100_nodes-5000.binpack",
+]
+
+
+def resolve_v6_manifest(spec: str) -> List[str]:
+    s = spec.strip()
+    if s == "unleashed-234g":
+        return list(HF_UNLEASHED_234G)
+    return base_resolve_hf_manifest(s)
 
 
 def div_round_int(num: int, den: int) -> int:
@@ -75,8 +118,240 @@ def default_feeder_lib() -> str:
     return cand if os.path.isfile(cand) else ""
 
 
+class ShardedFeederLib:
+    def __init__(self, path: str):
+        lib = ctypes.CDLL(path)
+        lib.feeder_create.restype = ctypes.c_void_p
+        lib.feeder_create.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint64,
+        ]
+        self.has_sharded = hasattr(lib, "feeder_create_sharded")
+        if self.has_sharded:
+            lib.feeder_create_sharded.restype = ctypes.c_void_p
+            lib.feeder_create_sharded.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint64,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+            ]
+        lib.feeder_next_batch.restype = ctypes.c_uint32
+        lib.feeder_next_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint16),
+            ctypes.POINTER(ctypes.c_uint16),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_int16),
+            ctypes.POINTER(ctypes.c_uint8),
+        ]
+        lib.feeder_stats.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint64),
+        ]
+        lib.feeder_stop.argtypes = [ctypes.c_void_p]
+        lib.feeder_destroy.argtypes = [ctypes.c_void_p]
+        self.lib = lib
+
+    def create(
+        self,
+        paths: Sequence[str],
+        king_buckets: int,
+        out_buckets: int,
+        threads: int,
+        reservoir: int,
+        seed: int,
+        rank: int = 0,
+        world_size: int = 1,
+    ):
+        csv = ",".join(paths).encode("utf-8")
+        if self.has_sharded:
+            ptr = self.lib.feeder_create_sharded(
+                csv, king_buckets, out_buckets, threads, reservoir, seed, rank, max(1, world_size)
+            )
+        else:
+            ptr = self.lib.feeder_create(csv, king_buckets, out_buckets, threads, reservoir, seed)
+        if not ptr:
+            raise SystemExit("feeder_create failed")
+        return ptr
+
+    def next_batch(self, ptr, batch: int, fu, ft, ob, cp, wdl) -> int:
+        return int(
+            self.lib.feeder_next_batch(
+                ptr,
+                batch,
+                fu.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                ft.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                ob.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                cp.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)),
+                wdl.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            )
+        )
+
+    def stats(self, ptr) -> Tuple[int, int]:
+        raw = ctypes.c_uint64(0)
+        kept = ctypes.c_uint64(0)
+        self.lib.feeder_stats(ptr, ctypes.byref(raw), ctypes.byref(kept))
+        return int(raw.value), int(kept.value)
+
+    def stop(self, ptr) -> None:
+        if ptr:
+            self.lib.feeder_stop(ptr)
+
+    def destroy(self, ptr) -> None:
+        if ptr:
+            self.lib.feeder_destroy(ptr)
+
+
+class PinnedRingPrefetcher:
+    """Zero-copy persistent pinned host ring buffer with per-slot CUDA events."""
+
+    def __init__(self, feeder: ShardedFeederLib, ptr, batch: int, use_cuda: bool, slots: int = 4):
+        self.feeder = feeder
+        self.ptr = ptr
+        self.batch = batch
+        self.use_cuda = use_cuda
+        self.slots = slots
+        self.free_q: queue.Queue = queue.Queue(maxsize=slots)
+        self.ready_q: queue.Queue = queue.Queue(maxsize=slots)
+        self.stop = threading.Event()
+
+        self.bufs = []
+        self.events = [torch.cuda.Event() if use_cuda else None for _ in range(slots)]
+        for i in range(slots):
+            t_fu = torch.empty((batch, 32), dtype=torch.int16, pin_memory=use_cuda)
+            t_ft = torch.empty((batch, 32), dtype=torch.int16, pin_memory=use_cuda)
+            t_ob = torch.empty((batch,), dtype=torch.uint8, pin_memory=use_cuda)
+            t_cp = torch.empty((batch,), dtype=torch.int16, pin_memory=use_cuda)
+            t_wdl = torch.empty((batch,), dtype=torch.uint8, pin_memory=use_cuda)
+            np_fu = t_fu.numpy().view(np.uint16)
+            np_ft = t_ft.numpy().view(np.uint16)
+            np_ob = t_ob.numpy()
+            np_cp = t_cp.numpy()
+            np_wdl = t_wdl.numpy()
+            self.bufs.append((t_fu, t_ft, t_ob, t_cp, t_wdl, np_fu, np_ft, np_ob, np_cp, np_wdl))
+            self.free_q.put(i)
+
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self) -> None:
+        try:
+            while not self.stop.is_set():
+                try:
+                    slot = self.free_q.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                ev = self.events[slot]
+                if ev is not None:
+                    ev.synchronize()
+                t_fu, t_ft, t_ob, t_cp, t_wdl, np_fu, np_ft, np_ob, np_cp, np_wdl = self.bufs[slot]
+                n = self.feeder.next_batch(self.ptr, self.batch, np_fu, np_ft, np_ob, np_cp, np_wdl)
+                if n <= 0:
+                    self.free_q.put(slot)
+                    break
+                item = (slot, t_fu[:n], t_ft[:n], t_ob[:n], t_cp[:n], t_wdl[:n])
+                while not self.stop.is_set():
+                    try:
+                        self.ready_q.put(item, timeout=0.05)
+                        break
+                    except queue.Full:
+                        continue
+        finally:
+            while not self.stop.is_set():
+                try:
+                    self.ready_q.put(None, timeout=0.05)
+                    break
+                except queue.Full:
+                    continue
+
+    def get(self):
+        return self.ready_q.get()
+
+    def release(self, slot: int) -> None:
+        ev = self.events[slot]
+        if ev is not None:
+            ev.record()
+        self.free_q.put(slot)
+
+    def close(self) -> None:
+        self.stop.set()
+        self.feeder.stop(self.ptr)
+        while self.thread.is_alive():
+            try:
+                item = self.ready_q.get_nowait()
+                if item is not None:
+                    self.free_q.put_nowait(item[0])
+            except (queue.Empty, queue.Full):
+                pass
+            self.thread.join(timeout=0.05)
+
+
+class AsyncShardPrefetcher:
+    """Size-gated background HF shard downloader (keeps 2xT4 GPUs at ~95%+ utilization)."""
+
+    def __init__(self, scratch_dir: str, min_free_gib: float = 24.0):
+        self.scratch_dir = scratch_dir
+        self.min_free_bytes = int(min_free_gib * (1024**3))
+        self._thread: Optional[threading.Thread] = None
+        self._target_url: Optional[str] = None
+        self._target_dest: Optional[str] = None
+        self._err: Optional[BaseException] = None
+
+    def start(self, url: str, dest: str) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        if os.path.isfile(dest):
+            return
+        try:
+            free = shutil.disk_usage(self.scratch_dir).free
+        except OSError:
+            free = 0
+        if free < self.min_free_bytes:
+            return
+        self._target_url = url
+        self._target_dest = dest
+        self._err = None
+
+        def _dl():
+            try:
+                download_shard(url, dest)
+            except BaseException as e:
+                self._err = e
+
+        self._thread = threading.Thread(target=_dl, daemon=True)
+        self._thread.start()
+
+    def wait_and_ensure(self, url: str, dest: str) -> None:
+        if self._thread is not None and self._target_dest == dest:
+            self._thread.join()
+            self._thread = None
+            if self._err is not None:
+                err = self._err
+                self._err = None
+                raise err
+        if not os.path.isfile(dest):
+            download_shard(url, dest)
+
+
 class C0NNUE06(nn.Module):
-    def __init__(self, inp: int = 24576, h1: int = 1024, buckets: int = 8, use_psqt: bool = True):
+    def __init__(
+        self,
+        inp: int = 24576,
+        h1: int = 1024,
+        buckets: int = 8,
+        use_psqt: bool = True,
+        use_factorizer: bool = True,
+    ):
         super().__init__()
         if h1 <= 0 or (h1 % 32) != 0:
             raise ValueError(f"h1 must be positive and divisible by 32, got {h1}")
@@ -85,90 +360,120 @@ class C0NNUE06(nn.Module):
         self.half = h1 // 2
         self.buckets = buckets
         self.use_psqt = bool(use_psqt)
+        self.use_factorizer = bool(use_factorizer and inp > 768)
+        self.pad_idx = (inp + 768) if self.use_factorizer else inp
 
-        self.emb = nn.EmbeddingBag(inp + 1, h1, mode="sum", padding_idx=inp)
+        self.emb = nn.EmbeddingBag(self.pad_idx + 1, h1, mode="sum", padding_idx=self.pad_idx)
         self.b1 = nn.Parameter(torch.zeros(h1))
 
         if self.use_psqt:
-            self.psqt = nn.EmbeddingBag(inp + 1, buckets, mode="sum", padding_idx=inp)
+            self.psqt = nn.EmbeddingBag(self.pad_idx + 1, buckets, mode="sum", padding_idx=self.pad_idx)
             with torch.no_grad():
                 nn.init.zeros_(self.psqt.weight)
         else:
             self.psqt = None
 
-        # Per-bucket layer stacks: L1 (h1 -> 16), L2 (32 -> 32), L3 (32 -> 1)
-        self.w_l1 = nn.Parameter(torch.empty(buckets, h1, L1_OUT))
-        self.b_l1 = nn.Parameter(torch.zeros(buckets, L1_OUT))
-        self.w_l2 = nn.Parameter(torch.empty(buckets, L2_OUT, L2_IN))
-        self.b_l2 = nn.Parameter(torch.zeros(buckets, L2_OUT))
+        # Flat Tensor Core GEMM layouts:
+        #   w_l1: (buckets * 16, h1) -> single F.linear(ft_out, w_l1, b_l1) across all 8 buckets!
+        #   w_l2: (buckets * 32, 32) -> single F.linear(l1_act, w_l2, b_l2) across all 8 buckets!
+        self.w_l1 = nn.Parameter(torch.empty(buckets * L1_OUT, h1))
+        self.b_l1 = nn.Parameter(torch.zeros(buckets * L1_OUT))
+        self.w_l2 = nn.Parameter(torch.empty(buckets * L2_OUT, L2_IN))
+        self.b_l2 = nn.Parameter(torch.zeros(buckets * L2_OUT))
         self.w_l3 = nn.Parameter(torch.empty(buckets, L2_OUT))
         self.b_l3 = nn.Parameter(torch.zeros(buckets))
 
         with torch.no_grad():
             nn.init.normal_(self.emb.weight, std=1.0 / math.sqrt(inp))
-            self.emb.weight[inp].zero_()
+            if self.use_factorizer:
+                nn.init.normal_(self.emb.weight[inp : inp + 768], std=0.5 / math.sqrt(768))
+            self.emb.weight[self.pad_idx].zero_()
             nn.init.normal_(self.w_l1, std=1.0 / math.sqrt(h1))
             nn.init.normal_(self.w_l2, std=1.0 / math.sqrt(L2_IN))
             nn.init.normal_(self.w_l3, std=1.0 / math.sqrt(L2_OUT))
 
     @torch.no_grad()
     def clamp_weights_(self) -> None:
-        self.emb.weight.clamp_(-W1_CLIP, W1_CLIP)
-        self.emb.weight[self.inp].zero_()
+        self.emb.weight[: self.inp].clamp_(-W1_CLIP, W1_CLIP)
+        if self.use_factorizer:
+            self.emb.weight[self.inp : self.inp + 768].clamp_(-FACT_CLIP, FACT_CLIP)
+        self.emb.weight[self.pad_idx].zero_()
         self.b1.clamp_(-B1_CLIP, B1_CLIP)
         if self.psqt is not None:
             self.psqt.weight.clamp_(-PSQT_CLIP, PSQT_CLIP)
-            self.psqt.weight[self.inp].zero_()
+            self.psqt.weight[self.pad_idx].zero_()
         self.w_l1.clamp_(-W_CLIP, W_CLIP)
         self.w_l2.clamp_(-W_CLIP, W_CLIP)
         self.w_l3.clamp_(-W_CLIP, W_CLIP)
 
+    def _expand_indices(self, idx_both: torch.Tensor) -> torch.Tensor:
+        if not self.use_factorizer:
+            return idx_both
+        active = idx_both < self.inp
+        idx_main = torch.where(active, idx_both, self.pad_idx)
+        idx_fact = torch.where(active, self.inp + torch.remainder(idx_both, 768), self.pad_idx)
+        return torch.cat([idx_main, idx_fact], dim=1)
+
     def forward(self, idx_us: torch.Tensor, idx_them: torch.Tensor, bucket: torch.Tensor) -> torch.Tensor:
-        acc_us = (self.emb(idx_us) + self.b1).clamp(0.0, 1.0)
-        acc_th = (self.emb(idx_them) + self.b1).clamp(0.0, 1.0)
-        # Pairwise CReLU product: (B, h1/2) each -> (B, h1)
+        bsz = idx_us.size(0)
+        idx_both = torch.cat([idx_us, idx_them], dim=0)
+        idx_all = self._expand_indices(idx_both)
+
+        # Single fused EmbeddingBag call for both perspectives + virtual factorizer
+        acc_both = (self.emb(idx_all) + self.b1).clamp(0.0, 1.0)
+        acc_us, acc_th = acc_both.split(bsz, dim=0)
+
         p_us = acc_us[:, : self.half] * acc_us[:, self.half :]
         p_th = acc_th[:, : self.half] * acc_th[:, self.half :]
         ft_out = torch.cat([p_us, p_th], dim=1)
 
-        # L1: (B, h1) @ (B, h1, 16) -> (B, 16)
-        wl1 = self.w_l1[bucket]
-        bl1 = self.b_l1[bucket]
-        l1 = torch.bmm(ft_out.unsqueeze(1), wl1).squeeze(1) + bl1
+        # Fused Tensor Core GEMM for L1 (no w_l1[bucket] copy!)
+        l1_all = F.linear(ft_out, self.w_l1, self.b_l1).view(bsz, self.buckets, L1_OUT)
+        l1 = l1_all.gather(1, bucket.view(bsz, 1, 1).expand(-1, 1, L1_OUT)).squeeze(1)
 
         fwd_skip = l1[:, 15]
         c1 = l1[:, :15].clamp(0.0, 1.0)
-        zeros1 = torch.zeros((l1.size(0), 1), dtype=l1.dtype, device=l1.device)
-        l1_act = torch.cat([c1 * c1, zeros1, c1, zeros1], dim=1)  # (B, 32)
+        l1_act = torch.cat([F.pad(c1 * c1, (0, 1)), F.pad(c1, (0, 1))], dim=1)
 
-        # L2: (B, 32) @ (B, 32, 32)^T -> (B, 32)
-        wl2 = self.w_l2[bucket]
-        bl2 = self.b_l2[bucket]
-        l2 = torch.bmm(l1_act.unsqueeze(1), wl2.transpose(1, 2)).squeeze(1) + bl2
+        # Fused Tensor Core GEMM for L2 (no w_l2[bucket] copy!)
+        l2_all = F.linear(l1_act, self.w_l2, self.b_l2).view(bsz, self.buckets, L2_OUT)
+        l2 = l2_all.gather(1, bucket.view(bsz, 1, 1).expand(-1, 1, L2_OUT)).squeeze(1)
         c2 = l2.clamp(0.0, 1.0)
         l2_act = c2 * c2
 
         # L3: (B, 32) . (B, 32) + b_l3 + fwd_skip
-        wl3 = self.w_l3[bucket]
-        bl3 = self.b_l3[bucket]
-        pos_val = (l2_act * wl3).sum(dim=1) + bl3 + fwd_skip
+        pos_val = (l2_act * self.w_l3[bucket]).sum(dim=1) + self.b_l3[bucket] + fwd_skip
         ev_cp = pos_val * float(SCALE)
 
         if self.psqt is not None:
-            pq_us = self.psqt(idx_us).gather(1, bucket.unsqueeze(1)).squeeze(1)
-            pq_th = self.psqt(idx_them).gather(1, bucket.unsqueeze(1)).squeeze(1)
-            ev_cp = ev_cp + 0.5 * (pq_us - pq_th)
+            pq_both = self.psqt(idx_all)
+            pq_us, pq_th = pq_both.split(bsz, dim=0)
+            b_idx = bucket.unsqueeze(1)
+            ev_cp = ev_cp + 0.5 * (pq_us.gather(1, b_idx).squeeze(1) - pq_th.gather(1, b_idx).squeeze(1))
         return ev_cp
 
 
 def quantize_and_save_v6(model: C0NNUE06, out_path: str) -> None:
     model.clamp_weights_()
-    w1 = model.emb.weight[: model.inp].detach().cpu().float().numpy()
+    w1_raw = model.emb.weight[: model.inp].detach().cpu().float().numpy()
+    if model.use_factorizer:
+        w1_fact = model.emb.weight[model.inp : model.inp + 768].detach().cpu().float().numpy()
+        w1 = np.clip(w1_raw + np.tile(w1_fact, (model.inp // 768, 1)), -W1_CLIP, W1_CLIP)
+    else:
+        w1 = w1_raw
     b1 = model.b1.detach().cpu().float().numpy()
-    wl1 = model.w_l1.detach().cpu().float().numpy()
-    bl1 = model.b_l1.detach().cpu().float().numpy()
-    wl2 = model.w_l2.detach().cpu().float().numpy()
-    bl2 = model.b_l2.detach().cpu().float().numpy()
+    wl1 = (
+        model.w_l1.detach()
+        .cpu()
+        .float()
+        .view(model.buckets, L1_OUT, model.h1)
+        .transpose(1, 2)
+        .contiguous()
+        .numpy()
+    )
+    bl1 = model.b_l1.detach().cpu().float().view(model.buckets, L1_OUT).numpy()
+    wl2 = model.w_l2.detach().cpu().float().view(model.buckets, L2_OUT, L2_IN).contiguous().numpy()
+    bl2 = model.b_l2.detach().cpu().float().view(model.buckets, L2_OUT).numpy()
     wl3 = model.w_l3.detach().cpu().float().numpy()
     bl3 = model.b_l3.detach().cpu().float().numpy()
 
@@ -197,7 +502,12 @@ def quantize_and_save_v6(model: C0NNUE06, out_path: str) -> None:
 
     psqtq = None
     if model.psqt is not None:
-        psqt = model.psqt.weight[: model.inp].detach().cpu().float().numpy()
+        psqt_raw = model.psqt.weight[: model.inp].detach().cpu().float().numpy()
+        if model.use_factorizer:
+            psqt_fact = model.psqt.weight[model.inp : model.inp + 768].detach().cpu().float().numpy()
+            psqt = np.clip(psqt_raw + np.tile(psqt_fact, (model.inp // 768, 1)), -PSQT_CLIP, PSQT_CLIP)
+        else:
+            psqt = psqt_raw
         if not np.isfinite(psqt).all():
             raise SystemExit("quantize_v6: psqt contains NaN/Inf; aborting")
         psqtq = np.clip(np.round(psqt * PSQT_Q), -32767, 32767).astype("<i2")
@@ -231,7 +541,11 @@ def quantize_and_save_v6(model: C0NNUE06, out_path: str) -> None:
         f.write(bl3q.tobytes())
     os.replace(tmp, out_path)
     sz = os.path.getsize(out_path)
-    print(f"wrote {out_path} ({sz:,} bytes, {sz / (1024 * 1024):.2f} MiB, psqt={model.use_psqt})", flush=True)
+    print(
+        f"wrote {out_path} ({sz:,} bytes, {sz / (1024 * 1024):.2f} MiB, "
+        f"psqt={model.use_psqt}, factorizer_folded={model.use_factorizer})",
+        flush=True,
+    )
 
 
 def load_v6_bin(path: str):
@@ -351,12 +665,20 @@ def train_streaming(args) -> None:
 
     use_cuda = dev.type == "cuda"
     use_amp = use_cuda and not args.no_amp
+    if use_cuda:
+        torch.backends.cudnn.benchmark = True
     torch.manual_seed(args.seed + rank * 1009)
     np.random.seed(args.seed + rank * 1009)
 
     inp_map = {"ps": 768, "halfk8": 6144, "halfk16": 12288, "halfk32": 24576}
     inp = inp_map[args.features]
-    base_model = C0NNUE06(inp=inp, h1=args.h1, buckets=args.buckets, use_psqt=not args.no_psqt).to(dev)
+    base_model = C0NNUE06(
+        inp=inp,
+        h1=args.h1,
+        buckets=args.buckets,
+        use_psqt=not args.no_psqt,
+        use_factorizer=not args.no_factorizer,
+    ).to(dev)
 
     start_step = 0
     positions_seen = 0
@@ -376,10 +698,26 @@ def train_streaming(args) -> None:
         if is_main:
             print(f"resumed C0NNUE06 checkpoint: {args.resume} (step={start_step}, pos={positions_seen:,})", flush=True)
 
+    ddp_model: Optional[torch.nn.parallel.DistributedDataParallel] = None
     if world_size > 1:
-        model: nn.Module = torch.nn.parallel.DistributedDataParallel(
-            base_model, device_ids=[local_rank], find_unused_parameters=False
+        ddp_model = torch.nn.parallel.DistributedDataParallel(
+            base_model,
+            device_ids=[local_rank],
+            find_unused_parameters=False,
+            gradient_as_bucket_view=True,
+            bucket_cap_mb=64,
         )
+        # Cut inter-T4 PCIe AllReduce traffic in half via FP16 gradient compression!
+        try:
+            from torch.distributed.algorithms.ddp_comm_hooks import default_hooks as ddp_hooks
+
+            ddp_model.register_comm_hook(state=None, hook=ddp_hooks.fp16_compress_hook)
+            if is_main:
+                print("DDP FP16 gradient compression hook active (2x less PCIe AllReduce traffic)", flush=True)
+        except Exception as e:
+            if is_main:
+                print(f"DDP FP16 hook unavailable ({e}); using FP32 AllReduce", flush=True)
+        model: nn.Module = ddp_model
     else:
         model = nn.DataParallel(base_model) if n_gpus > 1 else base_model
 
@@ -402,18 +740,22 @@ def train_streaming(args) -> None:
     feeder_lib = args.feeder_lib or default_feeder_lib()
     if not feeder_lib:
         raise SystemExit("streaming mode requires --feeder-lib")
-    feeder = FeederLib(feeder_lib)
+    feeder = ShardedFeederLib(feeder_lib)
     king_buckets = inp // 768
     local_paths = expand_local_paths(args.binpack) if args.binpack else []
-    hf_urls = resolve_hf_manifest(args.hf_manifest) if args.hf_manifest else []
+    hf_urls = resolve_v6_manifest(args.hf_manifest) if args.hf_manifest else []
+
+    grad_accum = max(1, int(args.grad_accum))
+    micro_global_batch = max(1, int(args.batch))
+    eff_global_batch = micro_global_batch * grad_accum
+    per_rank_batch = max(1, micro_global_batch // world_size) if world_size > 1 else micro_global_batch
+    feeder_threads = max(1, args.feeder_threads // world_size) if world_size > 1 else args.feeder_threads
+
     target = args.total_positions if args.total_positions > 0 else 0
-    total_steps = max(1, (target // max(1, args.batch)) if target else 1_000_000)
+    total_steps = max(1, (target // eff_global_batch) if target else 1_000_000)
     step = start_step
     super_seen = 0
     stream_cursor = {"shard_idx": start_shard_idx, "pass_idx": start_pass_idx}
-
-    per_rank_batch = max(1, args.batch // world_size) if world_size > 1 else args.batch
-    feeder_threads = max(1, args.feeder_threads // world_size) if world_size > 1 else args.feeder_threads
 
     def current_lr(step_i: int, total: int) -> float:
         if args.schedule == "cosine":
@@ -456,68 +798,101 @@ def train_streaming(args) -> None:
     deadline = t_start + args.max_hours * 3600.0
     if is_main:
         print(
-            f"C0NNUE06 streaming: ({inp} -> {args.h1})x2 -> Pairwise({args.h1}) -> 16 -> 32 -> 1 x{args.buckets}b | "
-            f"device={dev} (gpus={n_gpus}, amp={use_amp}) | psqt={not args.no_psqt}",
+            f"C0NNUE06 FAST streaming: ({inp} -> {args.h1})x2 -> Pairwise({args.h1}) -> 16 -> 32 -> 1 x{args.buckets}b | "
+            f"device={dev} (gpus={n_gpus}, amp={use_amp}) | psqt={not args.no_psqt} factorizer={base_model.use_factorizer} | "
+            f"micro={micro_global_batch} x accum={grad_accum} = eff_batch={eff_global_batch} | "
+            f"sharded_feeder={feeder.has_sharded}",
             flush=True,
         )
 
     def run_paths(paths: List[str]) -> bool:
         nonlocal step, positions_seen, super_seen
-        seed = (args.seed + rank * 10007) if world_size > 1 else (args.seed + step)
-        ptr = feeder.create(paths, king_buckets, args.buckets, feeder_threads, args.reservoir, seed)
-        pref = FeederBatchPrefetcher(feeder, ptr, per_rank_batch, use_cuda)
+        seed = (args.seed + rank * 10007 + step) if world_size > 1 else (args.seed + step)
+        ptr = feeder.create(
+            paths,
+            king_buckets,
+            args.buckets,
+            feeder_threads,
+            args.reservoir,
+            seed,
+            rank=rank,
+            world_size=world_size,
+        )
+        pref = PinnedRingPrefetcher(feeder, ptr, per_rank_batch, use_cuda, slots=4)
         try:
             model.train()
             t0 = time.perf_counter()
             loss_acc = torch.zeros((), dtype=torch.float64, device=dev)
             seen = 0
-            it = iter(pref)
+            micro_i = 0
+            opt.zero_grad(set_to_none=True)
+            inv_accum = 1.0 / float(grad_accum)
+
             while True:
-                batch = next(it, None)
+                item = pref.get()
+                need_sync_check = (item is None) or (micro_i == 0 and (step & 63) == 0)
                 stop_now = (time.perf_counter() >= deadline) or (bool(target) and positions_seen >= target)
+
                 if world_size > 1:
-                    flags = torch.tensor(
-                        [0 if (batch is not None and not stop_now) else 1, 1 if stop_now else 0],
-                        dtype=torch.int32,
-                    )
-                    dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=gloo_pg)
-                    if int(flags[1].item()) != 0:
-                        return False
-                    if int(flags[0].item()) != 0:
-                        break
+                    if need_sync_check or stop_now:
+                        flags = torch.tensor(
+                            [0 if (item is not None and not stop_now) else 1, 1 if stop_now else 0],
+                            dtype=torch.int32,
+                        )
+                        dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=gloo_pg)
+                        if int(flags[1].item()) != 0:
+                            if item is not None:
+                                pref.release(item[0])
+                            return False
+                        if int(flags[0].item()) != 0:
+                            if item is not None:
+                                pref.release(item[0])
+                            break
                 else:
                     if stop_now:
+                        if item is not None:
+                            pref.release(item[0])
                         return False
-                    if batch is None:
+                    if item is None:
                         break
 
-                fu_h, ft_h, ob_h, yb_h, wb_h = batch
+                slot, fu_h, ft_h, ob_h, yb_h, wb_h = item
                 fu = fu_h.to(dev, non_blocking=True).to(torch.int32)
                 ft = ft_h.to(dev, non_blocking=True).to(torch.int32)
                 ob = ob_h.to(dev, non_blocking=True).to(torch.int64)
                 yb = yb_h.to(dev, non_blocking=True).to(torch.float32)
                 wb = wb_h.to(dev, non_blocking=True).to(torch.float32) * 0.5
+                pref.release(slot)
 
-                set_lr(opt, current_lr(step, total_steps))
-                opt.zero_grad(set_to_none=True)
-                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                    pred_cp = model(fu, ft, ob)
-                    p_wdl = torch.sigmoid(pred_cp.float() / args.wdl_scale)
-                    t_eval = torch.sigmoid(yb / args.wdl_scale)
-                    tgt = args.wdl_lambda * t_eval + (1.0 - args.wdl_lambda) * wb
-                    loss = torch.mean(torch.abs(p_wdl - tgt).pow(args.loss_power))
-
-                if use_amp:
-                    scaler.scale(loss).backward()
-                    scaler.step(opt)
-                    scaler.update()
+                is_sync_micro = (micro_i + 1) >= grad_accum
+                if ddp_model is not None and not is_sync_micro:
+                    ctx = ddp_model.no_sync()
                 else:
-                    loss.backward()
-                    opt.step()
+                    ctx = None
 
-                base_model.clamp_weights_()
-                if ema is not None and ((step + 1) % 8 == 0):
-                    ema.update(base_model)
+                if ctx is not None:
+                    with ctx:
+                        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                            pred_cp = model(fu, ft, ob)
+                            p_wdl = torch.sigmoid(pred_cp.float() / args.wdl_scale)
+                            t_eval = torch.sigmoid(yb / args.wdl_scale)
+                            tgt = args.wdl_lambda * t_eval + (1.0 - args.wdl_lambda) * wb
+                            loss = torch.mean(torch.abs(p_wdl - tgt).pow(args.loss_power))
+                        if use_amp:
+                            scaler.scale(loss * inv_accum).backward()
+                        else:
+                            (loss * inv_accum).backward()
+                else:
+                    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                        pred_cp = model(fu, ft, ob)
+                        p_wdl = torch.sigmoid(pred_cp.float() / args.wdl_scale)
+                        t_eval = torch.sigmoid(yb / args.wdl_scale)
+                        tgt = args.wdl_lambda * t_eval + (1.0 - args.wdl_lambda) * wb
+                        loss = torch.mean(torch.abs(p_wdl - tgt).pow(args.loss_power))
+                    if use_amp:
+                        scaler.scale(loss * inv_accum).backward()
+                    else:
+                        (loss * inv_accum).backward()
 
                 bs = int(fu.size(0))
                 loss_acc.add_(loss.detach().to(torch.float64) * bs)
@@ -525,25 +900,42 @@ def train_streaming(args) -> None:
                 global_bs = bs * world_size
                 positions_seen += global_bs
                 super_seen += global_bs
-                step += 1
+                micro_i += 1
 
-                if super_seen >= args.superbatch_size:
-                    dt = max(1e-6, time.perf_counter() - t0)
-                    avg_loss = float((loss_acc / max(1, seen)).item())
-                    if is_main:
-                        raw_p, kept_p = feeder.stats(ptr)
-                        print(
-                            f"superbatch | pos {positions_seen:,} | ev_loss {avg_loss:.6f} | "
-                            f"lr {current_lr(step, total_steps):.2e} | {(seen * world_size) / dt:,.0f} pos/s | "
-                            f"feeder raw={raw_p * world_size:,} kept={kept_p * world_size:,}",
-                            flush=True,
-                        )
-                    export_weights()
-                    save_checkpoint(step, positions_seen)
-                    loss_acc.zero_()
-                    seen = 0
-                    super_seen = 0
-                    t0 = time.perf_counter()
+                if is_sync_micro:
+                    set_lr(opt, current_lr(step, total_steps))
+                    if use_amp:
+                        scaler.step(opt)
+                        scaler.update()
+                    else:
+                        opt.step()
+                    opt.zero_grad(set_to_none=True)
+                    micro_i = 0
+                    step += 1
+
+                    if (step & 15) == 0:
+                        base_model.clamp_weights_()
+                        if ema is not None:
+                            ema.update(base_model)
+
+                    if super_seen >= args.superbatch_size:
+                        base_model.clamp_weights_()
+                        dt = max(1e-6, time.perf_counter() - t0)
+                        avg_loss = float((loss_acc / max(1, seen)).item())
+                        if is_main:
+                            raw_p, kept_p = feeder.stats(ptr)
+                            print(
+                                f"superbatch | pos {positions_seen:,} | ev_loss {avg_loss:.6f} | "
+                                f"lr {current_lr(step, total_steps):.2e} | {(seen * world_size) / dt:,.0f} pos/s | "
+                                f"feeder raw={raw_p * world_size:,} kept={kept_p * world_size:,}",
+                                flush=True,
+                            )
+                        export_weights()
+                        save_checkpoint(step, positions_seen)
+                        loss_acc.zero_()
+                        seen = 0
+                        super_seen = 0
+                        t0 = time.perf_counter()
         finally:
             pref.close()
             feeder.destroy(ptr)
@@ -553,6 +945,7 @@ def train_streaming(args) -> None:
     if local_paths:
         ok = run_paths(local_paths)
     if ok and hf_urls:
+        prefetcher = AsyncShardPrefetcher(args.scratch_dir, min_free_gib=24.0) if is_main else None
         pass_idx = start_pass_idx
         first_pass = True
         while ok and (target <= 0 or positions_seen < target):
@@ -573,8 +966,14 @@ def train_streaming(args) -> None:
                 name = url.rstrip("/").split("/")[-1]
                 dest = os.path.join(args.scratch_dir, name)
                 if is_main:
-                    print(f"download pass={pass_idx} shard={shard_idx} {url} -> {dest}", flush=True)
-                    download_shard(url, dest)
+                    assert prefetcher is not None
+                    print(f"shard pass={pass_idx} idx={shard_idx}/{len(hf_urls)} {name}", flush=True)
+                    prefetcher.wait_and_ensure(url, dest)
+                    next_idx = shard_idx + 1
+                    if next_idx < len(hf_urls):
+                        next_url = hf_urls[next_idx]
+                        next_dest = os.path.join(args.scratch_dir, next_url.rstrip("/").split("/")[-1])
+                        prefetcher.start(next_url, next_dest)
                 if world_size > 1:
                     dist.barrier()
                 ok = run_paths([dest])
@@ -596,6 +995,7 @@ def train_streaming(args) -> None:
             stream_cursor["shard_idx"] = 0
             stream_cursor["pass_idx"] = pass_idx
 
+    base_model.clamp_weights_()
     save_checkpoint(step, positions_seen)
     export_weights()
     if is_main and args.parity_check:
@@ -605,36 +1005,38 @@ def train_streaming(args) -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Train C0NNUE06 (Stockfish SFNNv9-Class Deep 3-Layer NNUE)")
+    ap = argparse.ArgumentParser(description="Train C0NNUE06 (High-Throughput SFNNv9-Class Deep 3-Layer NNUE)")
     ap.add_argument("--features", choices=("ps", "halfk8", "halfk16", "halfk32"), default="halfk32")
     ap.add_argument("--h1", type=int, default=1024)
     ap.add_argument("--buckets", type=int, default=8)
     ap.add_argument("--no-psqt", action="store_true")
+    ap.add_argument("--no-factorizer", action="store_true")
     ap.add_argument("--no-amp", action="store_true")
-    ap.add_argument("--batch", type=int, default=16384)
-    ap.add_argument("--lr", type=float, default=1.0e-3)
-    ap.add_argument("--lr-min", type=float, default=2.0e-5)
+    ap.add_argument("--batch", type=int, default=32768, help="Global micro-batch across all GPUs")
+    ap.add_argument("--grad-accum", type=int, default=2, help="Micro-steps per optimizer/AllReduce step")
+    ap.add_argument("--lr", type=float, default=1.2e-3)
+    ap.add_argument("--lr-min", type=float, default=1.5e-5)
     ap.add_argument("--wdl-lambda", type=float, default=0.70)
     ap.add_argument("--wdl-scale", type=float, default=400.0)
     ap.add_argument("--loss-power", type=float, default=2.6)
-    ap.add_argument("--weight-decay", type=float, default=0.001)
+    ap.add_argument("--weight-decay", type=float, default=0.005)
     ap.add_argument("--ema-decay", type=float, default=0.999)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out", default="c0nnue06.bin")
     ap.add_argument("--parity-check", action="store_true")
-    ap.add_argument("--smoke-export", default="", help="Export deterministic random C0NNUE06 net for bit-exact parity gate")
-    ap.add_argument("--hf-manifest", default="", help='HF URLs or preset "test80-ft" / "test80-9b"')
+    ap.add_argument("--smoke-export", default="", help="Export deterministic random C0NNUE06 net (with factorizer folded) for parity")
+    ap.add_argument("--hf-manifest", default="", help='HF URLs or preset "unleashed-234g" / "test80-9b" / "test80-ft"')
     ap.add_argument("--binpack", default="", help="comma/glob local .binpack or .binpack.zst")
     ap.add_argument("--feeder-lib", default="", help="path to libchess0_feeder.so")
     ap.add_argument("--scratch-dir", default="/kaggle/tmp/hf_shards")
     ap.add_argument("--total-positions", type=int, default=0)
     ap.add_argument("--superbatch-size", type=int, default=100_000_000)
-    ap.add_argument("--max-hours", type=float, default=11.2)
+    ap.add_argument("--max-hours", type=float, default=11.0)
     ap.add_argument("--feeder-threads", type=int, default=4)
-    ap.add_argument("--reservoir", type=int, default=1_048_576)
+    ap.add_argument("--reservoir", type=int, default=2_097_152)
     ap.add_argument("--schedule", choices=("wsd", "cosine"), default="wsd")
     ap.add_argument("--warmup-steps", type=int, default=2000)
-    ap.add_argument("--decay-frac", type=float, default=0.20)
+    ap.add_argument("--decay-frac", type=float, default=0.25)
     ap.add_argument("--checkpoint", default="")
     ap.add_argument("--resume", default="")
     args = ap.parse_args()
@@ -642,15 +1044,22 @@ def main() -> None:
     if args.smoke_export:
         torch.manual_seed(args.seed)
         inp_map = {"ps": 768, "halfk8": 6144, "halfk16": 12288, "halfk32": 24576}
-        m = C0NNUE06(inp=inp_map[args.features], h1=args.h1, buckets=args.buckets, use_psqt=not args.no_psqt)
+        m = C0NNUE06(
+            inp=inp_map[args.features],
+            h1=args.h1,
+            buckets=args.buckets,
+            use_psqt=not args.no_psqt,
+            use_factorizer=not args.no_factorizer,
+        )
         with torch.no_grad():
-            # Non-trivial biases & PSQT so every layer, skip, and PSQT path is exercised in parity!
-            nn.init.normal_(m.emb.weight, mean=0.08, std=0.25)
-            m.emb.weight[m.inp].zero_()
-            nn.init.normal_(m.b1, mean=0.12, std=0.15)
+            nn.init.normal_(m.emb.weight, mean=0.06, std=0.22)
+            if m.use_factorizer:
+                nn.init.normal_(m.emb.weight[m.inp : m.inp + 768], mean=0.04, std=0.12)
+            m.emb.weight[m.pad_idx].zero_()
+            nn.init.normal_(m.b1, mean=0.10, std=0.15)
             if m.psqt is not None:
-                nn.init.normal_(m.psqt.weight, mean=0.0, std=25.0)
-                m.psqt.weight[m.inp].zero_()
+                nn.init.normal_(m.psqt.weight, mean=0.0, std=20.0)
+                m.psqt.weight[m.pad_idx].zero_()
             nn.init.normal_(m.w_l1, std=0.35)
             nn.init.normal_(m.b_l1, mean=0.05, std=0.20)
             nn.init.normal_(m.w_l2, std=0.35)

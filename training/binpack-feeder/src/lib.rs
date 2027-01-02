@@ -117,33 +117,27 @@ fn halfk_bucket_mirror(king_sq: usize, persp_white: bool, king_buckets: usize) -
     (bucket, mirror)
 }
 
-fn feature_index(
+#[inline(always)]
+fn feature_index_pre(
     pc: usize,
     color_white: bool,
     sq: usize,
     persp_white: bool,
-    king_sq: usize,
-    king_buckets: usize,
+    bucket_base: usize,
+    mirror: bool,
 ) -> u16 {
     let own = color_white == persp_white;
     let mut oriented = if persp_white { sq } else { sq ^ 56 };
-    if king_buckets <= 1 {
-        return ((if own { pc } else { pc + 6 }) * 64 + oriented) as u16;
-    }
-    let (bucket, mirror) = halfk_bucket_mirror(king_sq, persp_white, king_buckets);
     if mirror {
         oriented ^= 7;
     }
-    (bucket * 768 + (if own { pc } else { pc + 6 }) * 64 + oriented) as u16
+    (bucket_base + (if own { pc } else { pc + 6 }) * 64 + oriented) as u16
 }
 
 fn encode_sf_entry(entry: &TrainingDataEntry, cfg: EncCfg) -> Option<Sample> {
     let score = entry.score;
     let s32 = entry.score as i32;
-    if s32.abs() > 2500 {
-        return None;
-    }
-    if entry.ply < 16 {
+    if s32.abs() > 2500 || entry.ply < 16 {
         return None;
     }
     let stm = entry.pos.side_to_move();
@@ -167,6 +161,10 @@ fn encode_sf_entry(entry: &TrainingDataEntry, cfg: EncCfg) -> Option<Sample> {
     let bk = entry.pos.king_sq(Color::Black).index() as usize;
     let k_us = if persp_white { wk } else { bk };
     let k_them = if persp_white { bk } else { wk };
+    let (b_us, m_us) = halfk_bucket_mirror(k_us, persp_white, cfg.king_buckets);
+    let (b_th, m_th) = halfk_bucket_mirror(k_them, !persp_white, cfg.king_buckets);
+    let base_us = b_us * 768;
+    let base_th = b_th * 768;
 
     let mut sample = Sample::padding(cfg.inp);
     let mut n = 0usize;
@@ -183,9 +181,8 @@ fn encode_sf_entry(entry: &TrainingDataEntry, cfg: EncCfg) -> Option<Sample> {
         let pc = piece.piece_type().ordinal() as usize;
         let color_white = piece.color() == Color::White;
         let sqi = sq.index() as usize;
-        sample.feat_us[n] = feature_index(pc, color_white, sqi, persp_white, k_us, cfg.king_buckets);
-        sample.feat_them[n] =
-            feature_index(pc, color_white, sqi, !persp_white, k_them, cfg.king_buckets);
+        sample.feat_us[n] = feature_index_pre(pc, color_white, sqi, persp_white, base_us, m_us);
+        sample.feat_them[n] = feature_index_pre(pc, color_white, sqi, !persp_white, base_th, m_th);
         n += 1;
     }
 
@@ -229,6 +226,11 @@ fn encode_ndd1_record(rec: &[u8], cfg: EncCfg) -> Option<Sample> {
     let persp_white = stm == 0;
     let k_us = if persp_white { wk } else { bk };
     let k_them = if persp_white { bk } else { wk };
+    let (b_us, m_us) = halfk_bucket_mirror(k_us, persp_white, cfg.king_buckets);
+    let (b_th, m_th) = halfk_bucket_mirror(k_them, !persp_white, cfg.king_buckets);
+    let base_us = b_us * 768;
+    let base_th = b_th * 768;
+
     let mut sample = Sample::padding(cfg.inp);
     let mut n = 0usize;
     for (sq, &code) in codes.iter().enumerate() {
@@ -240,9 +242,8 @@ fn encode_ndd1_record(rec: &[u8], cfg: EncCfg) -> Option<Sample> {
         }
         let pc = (code % 6) as usize;
         let color_white = code < 6;
-        sample.feat_us[n] = feature_index(pc, color_white, sq, persp_white, k_us, cfg.king_buckets);
-        sample.feat_them[n] =
-            feature_index(pc, color_white, sq, !persp_white, k_them, cfg.king_buckets);
+        sample.feat_us[n] = feature_index_pre(pc, color_white, sq, persp_white, base_us, m_us);
+        sample.feat_them[n] = feature_index_pre(pc, color_white, sq, !persp_white, base_th, m_th);
         n += 1;
     }
     sample.bucket = ((pcs.saturating_sub(2) / 4).min(cfg.out_buckets.saturating_sub(1))) as u8;
@@ -298,7 +299,10 @@ fn reader_loop(
     paths: Vec<String>,
     tx: SyncSender<RawJob>,
     stop: Arc<AtomicBool>,
+    shard_rank: u64,
+    shard_world: u64,
 ) -> std::io::Result<()> {
+    let mut chunk_idx: u64 = 0;
     for path in paths {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -318,18 +322,30 @@ fn reader_loop(
                 let take = left.min(NDD1_BLOCK);
                 let mut block = vec![0u8; take * NDD1_RECORD];
                 reader.read_exact(&mut block)?;
+                let idx = chunk_idx;
+                chunk_idx += 1;
+                if (idx % shard_world) != shard_rank {
+                    left -= take;
+                    continue;
+                }
                 if tx.send(RawJob::Ndd1(block)).is_err() {
                     return Ok(());
                 }
                 left -= take;
             }
         } else {
-            let mut chunk = Vec::new();
+            let mut chunk = Vec::with_capacity(1 << 20);
             while !stop.load(Ordering::Relaxed) {
                 if !read_binp_chunk(&mut reader, &mut chunk)? {
                     break;
                 }
-                if tx.send(RawJob::Binpack(chunk.clone())).is_err() {
+                let idx = chunk_idx;
+                chunk_idx += 1;
+                if (idx % shard_world) != shard_rank {
+                    continue;
+                }
+                let owned = std::mem::replace(&mut chunk, Vec::with_capacity(1 << 20));
+                if tx.send(RawJob::Binpack(owned)).is_err() {
                     return Ok(());
                 }
             }
@@ -366,12 +382,13 @@ fn worker_loop(
             RawJob::Binpack(chunk) => {
                 let entries = parse_chunk(&chunk);
                 raw.fetch_add(entries.len() as u64, Ordering::Relaxed);
+                let mut local_kept: u64 = 0;
                 for entry in &entries {
                     if let Some(sample) = encode_sf_entry(entry, cfg) {
                         if sample.cp.abs() >= 1000 && !rng.keep_35pct() {
                             continue;
                         }
-                        kept.fetch_add(1, Ordering::Relaxed);
+                        local_kept += 1;
                         batch.push(sample);
                         if batch.len() == BATCH {
                             if tx.send(std::mem::take(&mut batch)).is_err() {
@@ -381,17 +398,19 @@ fn worker_loop(
                         }
                     }
                 }
+                kept.fetch_add(local_kept, Ordering::Relaxed);
             }
             RawJob::Ndd1(block) => {
                 let n = block.len() / NDD1_RECORD;
                 raw.fetch_add(n as u64, Ordering::Relaxed);
+                let mut local_kept: u64 = 0;
                 for i in 0..n {
                     let rec = &block[i * NDD1_RECORD..(i + 1) * NDD1_RECORD];
                     if let Some(sample) = encode_ndd1_record(rec, cfg) {
                         if sample.cp.abs() >= 1000 && !rng.keep_35pct() {
                             continue;
                         }
-                        kept.fetch_add(1, Ordering::Relaxed);
+                        local_kept += 1;
                         batch.push(sample);
                         if batch.len() == BATCH {
                             if tx.send(std::mem::take(&mut batch)).is_err() {
@@ -401,6 +420,7 @@ fn worker_loop(
                         }
                     }
                 }
+                kept.fetch_add(local_kept, Ordering::Relaxed);
             }
         }
     }
@@ -492,6 +512,20 @@ pub extern "C" fn feeder_create(
     reservoir_size: u32,
     seed: u64,
 ) -> *mut Feeder {
+    feeder_create_sharded(paths_csv, king_buckets, out_buckets, threads, reservoir_size, seed, 0, 1)
+}
+
+#[no_mangle]
+pub extern "C" fn feeder_create_sharded(
+    paths_csv: *const c_char,
+    king_buckets: u32,
+    out_buckets: u32,
+    threads: u32,
+    reservoir_size: u32,
+    seed: u64,
+    shard_rank: u32,
+    shard_world: u32,
+) -> *mut Feeder {
     if paths_csv.is_null() {
         return std::ptr::null_mut();
     }
@@ -527,8 +561,10 @@ pub extern "C" fn feeder_create(
     let mut handles = Vec::new();
     {
         let stop_r = Arc::clone(&stop);
+        let world = (shard_world.max(1)) as u64;
+        let rank = (shard_rank as u64) % world;
         handles.push(thread::spawn(move || {
-            if let Err(e) = reader_loop(paths, raw_tx, stop_r) {
+            if let Err(e) = reader_loop(paths, raw_tx, stop_r, rank, world) {
                 eprintln!("binpack-feeder I/O error: {e}");
             }
         }));
