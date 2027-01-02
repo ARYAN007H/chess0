@@ -571,6 +571,9 @@ class C0NNUE06(nn.Module):
             else:
                 psqt_diff = None
 
+        if not torch.is_autocast_enabled() and ft_out.dtype != self.w_l1.dtype:
+            ft_out = ft_out.to(self.w_l1.dtype)
+
         # Fused Tensor Core GEMM for L1 (B, H1) @ (H1, 8*16) -> gather
         l1_all = F.linear(ft_out, self.w_l1, self.b_l1).view(bsz, self.buckets, L1_OUT)
         l1 = l1_all.gather(1, bucket.view(bsz, 1, 1).expand(-1, 1, L1_OUT)).squeeze(1)
