@@ -25,6 +25,7 @@ use native_pool::NativeSmpPool;
 
 static UCI_STOP: AtomicBool = AtomicBool::new(false);
 static UCI_PONDERING: AtomicBool = AtomicBool::new(false);
+static UCI_HELPER_STOP: AtomicBool = AtomicBool::new(false);
 
 fn uci_is_pondering() -> bool {
     UCI_PONDERING.load(Ordering::Relaxed)
@@ -33,15 +34,20 @@ static SEARCH_HANDLE: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 static SMP_POOL: OnceLock<Mutex<NativeSmpPool>> = OnceLock::new();
 
 fn smp_pool() -> &'static Mutex<NativeSmpPool> {
-    SMP_POOL.get_or_init(|| Mutex::new(NativeSmpPool::new(uci_should_stop, now_ms)))
+    SMP_POOL.get_or_init(|| Mutex::new(NativeSmpPool::new(uci_helper_should_stop, now_ms)))
 }
 
 fn uci_should_stop() -> bool {
     UCI_STOP.load(Ordering::Relaxed)
 }
 
+fn uci_helper_should_stop() -> bool {
+    UCI_STOP.load(Ordering::Relaxed) || UCI_HELPER_STOP.load(Ordering::Relaxed)
+}
+
 fn stop_and_join_search() {
     UCI_PONDERING.store(false, Ordering::Release);
+    UCI_HELPER_STOP.store(true, Ordering::Release);
     UCI_STOP.store(true, Ordering::Release);
     if let Ok(mut slot) = SEARCH_HANDLE.lock() {
         if let Some(handle) = slot.take() {
@@ -786,6 +792,7 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
             "go" => {
                 stop_and_join_search();
                 UCI_STOP.store(false, Ordering::Release);
+                UCI_HELPER_STOP.store(false, Ordering::Release);
 
                 let mut depth = 0i32;
                 let mut movetime = 0u64;
@@ -922,7 +929,7 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                         let _ = out.flush();
                     });
 
-                    UCI_STOP.store(true, Ordering::Release);
+                    UCI_HELPER_STOP.store(true, Ordering::Release);
                     let helper_nodes = if helper_count > 0 {
                         smp_pool().lock().map(|p| p.wait_search()).unwrap_or(0)
                     } else {
@@ -930,7 +937,9 @@ fn run_uci(mut use_nnue: bool, mut eval_file: String) {
                     };
                     let _ = res.nodes.saturating_add(helper_nodes);
 
-                    while UCI_PONDERING.load(Ordering::Acquire) && !UCI_STOP.load(Ordering::Acquire) {
+                    while (UCI_PONDERING.load(Ordering::Acquire) || infinite)
+                        && !UCI_STOP.load(Ordering::Acquire)
+                    {
                         thread::sleep(std::time::Duration::from_millis(2));
                     }
                     let mut out = io::stdout();
@@ -1062,6 +1071,7 @@ fn main() {
             for (name, fen) in fens {
                 SHARED_TT.clear();
                 UCI_STOP.store(false, Ordering::Release);
+                UCI_HELPER_STOP.store(false, Ordering::Release);
                 let b = Board::from_fen(fen);
                 let limits = SearchLimits { max_depth: d, soft_ms: 0, hard_ms: 0, max_nodes: 0 };
                 let eng = engine_mut();
@@ -1076,6 +1086,7 @@ fn main() {
                 let mut mb = b;
                 let res = eng.search(&mut mb, limits, Some(now_ms), |_| {});
                 UCI_STOP.store(true, Ordering::Release);
+                UCI_HELPER_STOP.store(true, Ordering::Release);
                 let hn = smp_pool().lock().map(|p| p.wait_search()).unwrap_or(0);
                 let dt = t0.elapsed().as_secs_f64().max(1e-6);
                 total_secs += dt;

@@ -446,14 +446,21 @@ impl EngineState {
     }
 
     #[inline(always)]
+    fn gravity_corr(entry: &mut i32, delta: i32) {
+        let cur = *entry;
+        let next = cur + delta - (((cur as i64) * (delta.abs() as i64)) / (CORR_MAX as i64)) as i32;
+        *entry = next.clamp(-CORR_MAX, CORR_MAX);
+    }
+
+    #[inline(always)]
     fn update_corr(&mut self, b: &Board, ply: usize, diff: i32, depth: i32) {
         let us = b.stm as usize;
         let w = (depth + 1).min(16);
-        let d = diff.clamp(-512, 512) * w;
+        let d = (diff.clamp(-256, 256) * w).clamp(-CORR_MAX / 4, CORR_MAX / 4);
 
         let p_idx = (b.pawn_hash as usize) & CORR_MASK;
         let pe = unsafe { self.pawn_corr.get_unchecked_mut(us).get_unchecked_mut(p_idx) };
-        *pe = (*pe + d).clamp(-CORR_MAX, CORR_MAX);
+        Self::gravity_corr(pe, d);
 
         let w_idx = (b.non_pawn_hash[WHITE] as usize) & CORR_MASK;
         let we = unsafe {
@@ -462,7 +469,7 @@ impl EngineState {
                 .get_unchecked_mut(WHITE)
                 .get_unchecked_mut(w_idx)
         };
-        *we = (*we + d).clamp(-CORR_MAX, CORR_MAX);
+        Self::gravity_corr(we, d);
 
         let b_idx = (b.non_pawn_hash[BLACK] as usize) & CORR_MASK;
         let be = unsafe {
@@ -471,20 +478,20 @@ impl EngineState {
                 .get_unchecked_mut(BLACK)
                 .get_unchecked_mut(b_idx)
         };
-        *be = (*be + d).clamp(-CORR_MAX, CORR_MAX);
+        Self::gravity_corr(be, d);
 
         let mi_idx = (b.minor_hash as usize) & CORR_MASK;
         let mie = unsafe { self.minor_corr.get_unchecked_mut(us).get_unchecked_mut(mi_idx) };
-        *mie = (*mie + d).clamp(-CORR_MAX, CORR_MAX);
+        Self::gravity_corr(mie, d);
 
         let ma_idx = (b.major_hash as usize) & CORR_MASK;
         let mae = unsafe { self.major_corr.get_unchecked_mut(us).get_unchecked_mut(ma_idx) };
-        *mae = (*mae + d).clamp(-CORR_MAX, CORR_MAX);
+        Self::gravity_corr(mae, d);
 
         let prev1 = if ply >= 1 { self.ply_pt1[ply - 1] as usize } else { 0 };
         if prev1 > 0 {
             let ce = unsafe { self.cont_corr.get_unchecked_mut(prev1 - 1) };
-            *ce = (*ce + d).clamp(-CORR_MAX, CORR_MAX);
+            Self::gravity_corr(ce, d);
         }
     }
 
@@ -778,15 +785,12 @@ impl EngineState {
                 if prev4 > 0 {
                     s += (self.cont_hist_2[prev4 - 1][pt] as i32) >> 2;
                 }
-                scores.set(i, s);
-            }
-
-            if !is_cap && !is_promo && pc != PAWN as usize {
-                let mut s = scores.get(i);
-                if ((pawn_threats >> from) & 1) != 0 && ((pawn_threats >> to) & 1) == 0 {
-                    s += 3500;
-                } else if ((pawn_threats >> to) & 1) != 0 {
-                    s -= 3500;
+                if pc != PAWN as usize {
+                    if ((pawn_threats >> from) & 1) != 0 && ((pawn_threats >> to) & 1) == 0 {
+                        s += 3500;
+                    } else if ((pawn_threats >> to) & 1) != 0 {
+                        s -= 3500;
+                    }
                 }
                 scores.set(i, s);
             }
@@ -821,6 +825,15 @@ impl EngineState {
         }
         if ply >= MAX_PLY - 1 {
             return self.eval_raw(b, ply) + self.corr_at(b, ply);
+        }
+
+        let hist_idx = self.record_hash(ply, b.hash);
+        if ply > 0
+            && (b.halfmove >= 100
+                || b.is_insufficient_material()
+                || self.is_repetition(b.hash, b.halfmove, hist_idx))
+        {
+            return 0;
         }
 
         let (checkers, pinned) = checkers_and_pinned_pub(b);
@@ -1212,7 +1225,7 @@ impl EngineState {
             let pb_beta = beta + params::probcut_margin();
             if depth >= 5
                 && beta.abs() < MATE_BOUND
-                && !(tt_hit && tt_depth >= depth - 3 && tt_score < pb_beta)
+                && !(tt_hit && tt_depth >= depth - 3 && tt_bound != BOUND_LOWER && tt_score < pb_beta)
             {
                 gen_captures_cp(b, &mut list, 0, pinned);
                 self.score_captures(b, &list, &mut scores, tt_move);
@@ -1249,10 +1262,16 @@ impl EngineState {
                         return 0;
                     }
                     if s >= pb_beta {
+                        let mut store_s = s;
+                        if store_s > MATE_BOUND {
+                            store_s += ply as i32;
+                        } else if store_s < -MATE_BOUND {
+                            store_s -= ply as i32;
+                        }
                         SHARED_TT.store(
                             b.hash,
                             m,
-                            s.clamp(-31000, 31000) as i16,
+                            store_s.clamp(-31000, 31000) as i16,
                             raw_eval,
                             has_raw_eval,
                             (depth - 3).clamp(0, 127) as i8,
@@ -1693,7 +1712,11 @@ impl EngineState {
                     if depth <= 6 && !b.see_ge(mv, -params::see_quiet_mult() * depth) {
                         continue;
                     }
-                } else if depth <= 4 && m_score < 0 {
+                } else if depth <= 4
+                    && m_score < 0
+                    && !mv.is_promo()
+                    && !b.see_ge(mv, -80 * depth * depth)
+                {
                     continue;
                 }
             }
@@ -1813,9 +1836,13 @@ impl EngineState {
                     true,
                     true,
                 );
+                let mut pv_depth = new_depth;
                 if score > alpha && reduce > 0 {
                     let do_deeper = score > best_score + params::lmr_deeper_margin() + 2 * new_depth;
                     let do_shallower = score < best_score + new_depth;
+                    if do_deeper {
+                        pv_depth = new_depth + 1;
+                    }
                     let research_depth = (new_depth + i32::from(do_deeper) - i32::from(do_shallower)).max(1);
                     score = -self.negamax::<false>(
                         b,
@@ -1831,7 +1858,7 @@ impl EngineState {
                     self.pv_len[next_ply] = 0;
                     score = -self.negamax::<true>(
                         b,
-                        new_depth,
+                        pv_depth,
                         -beta,
                         -alpha,
                         next_ply,

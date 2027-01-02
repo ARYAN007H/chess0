@@ -2029,6 +2029,50 @@ fn dot_u8_i8_32(x: &[u8; 32], w: &[i8]) -> i32 {
     }
 }
 
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+const fn build_nnz8_offsets() -> [[u16; 8]; 256] {
+    let mut lut = [[0u16; 8]; 256];
+    let mut mask = 0usize;
+    while mask < 256 {
+        let mut cnt = 0usize;
+        let mut bit = 0usize;
+        while bit < 8 {
+            if (mask & (1 << bit)) != 0 {
+                lut[mask][cnt] = bit as u16;
+                cnt += 1;
+            }
+            bit += 1;
+        }
+        mask += 1;
+    }
+    lut
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+static NNZ8_OFFSETS: [[u16; 8]; 256] = build_nnz8_offsets();
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+const fn build_nnz4_offsets() -> [[u16; 4]; 16] {
+    let mut lut = [[0u16; 4]; 16];
+    let mut mask = 0usize;
+    while mask < 16 {
+        let mut cnt = 0usize;
+        let mut bit = 0usize;
+        while bit < 4 {
+            if (mask & (1 << bit)) != 0 {
+                lut[mask][cnt] = bit as u16;
+                cnt += 1;
+            }
+            bit += 1;
+        }
+        mask += 1;
+    }
+    lut
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+static NNZ4_OFFSETS: [[u16; 4]; 16] = build_nnz4_offsets();
+
 #[inline(always)]
 fn eval_v6_bucket(
     net: &NnueNet,
@@ -2056,14 +2100,34 @@ fn eval_v6_bucket(
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     unsafe {
         use core::arch::x86_64::*;
+        let zero = _mm256_setzero_si256();
+        let mut nnz_buf = [0u16; (MAX_H1_V4 / 4) + 8];
+        let mut nnz_len = 0usize;
+        let mut base = 0usize;
+        while base + 8 <= chunks {
+            let v = _mm256_loadu_si256(xp_u32.add(base) as *const __m256i);
+            let is_zero = _mm256_cmpeq_epi32(v, zero);
+            let nz_mask = ((!_mm256_movemask_ps(_mm256_castsi256_ps(is_zero))) as usize) & 0xFF;
+            let offs = _mm_loadu_si128(NNZ8_OFFSETS.get_unchecked(nz_mask).as_ptr() as *const __m128i);
+            let idxs = _mm_add_epi16(offs, _mm_set1_epi16(base as i16));
+            _mm_storeu_si128(nnz_buf.as_mut_ptr().add(nnz_len) as *mut __m128i, idxs);
+            nnz_len += (nz_mask as u32).count_ones() as usize;
+            base += 8;
+        }
+        while base < chunks {
+            if core::ptr::read_unaligned(xp_u32.add(base)) != 0 {
+                *nnz_buf.get_unchecked_mut(nnz_len) = base as u16;
+                nnz_len += 1;
+            }
+            base += 1;
+        }
+
         let ones = _mm256_set1_epi16(1);
         let mut acc0 = _mm256_loadu_si256(l1_raw.as_ptr() as *const __m256i);
         let mut acc1 = _mm256_loadu_si256(l1_raw.as_ptr().add(8) as *const __m256i);
-        for c in 0..chunks {
+        for k in 0..nnz_len {
+            let c = *nnz_buf.get_unchecked(k) as usize;
             let x4 = core::ptr::read_unaligned(xp_u32.add(c));
-            if x4 == 0 {
-                continue;
-            }
             let xv = _mm256_set1_epi32(x4 as i32);
             let col = wp_l1.add(c * 64);
             let w0 = _mm256_loadu_si256(col as *const __m256i);
@@ -2078,63 +2142,90 @@ fn eval_v6_bucket(
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     unsafe {
         use core::arch::wasm32::*;
-        let mut a0 = v128_load(l1_raw.as_ptr() as *const v128);
-        let mut a1 = v128_load(l1_raw.as_ptr().add(4) as *const v128);
-        let mut a2 = v128_load(l1_raw.as_ptr().add(8) as *const v128);
-        let mut a3 = v128_load(l1_raw.as_ptr().add(12) as *const v128);
-        for c in 0..chunks {
-            let x4 = core::ptr::read_unaligned(xp_u32.add(c));
-            if x4 == 0 {
-                continue;
+        let zero = i32x4_splat(0);
+        let mut nnz_buf = [0u16; (MAX_H1_V4 / 4) + 8];
+        let mut nnz_len = 0usize;
+        let mut base = 0usize;
+        while base + 4 <= chunks {
+            let v = v128_load(xp_u32.add(base) as *const v128);
+            let nz_mask = ((!i32x4_bitmask(i32x4_eq(v, zero))) as usize) & 0xF;
+            let offs = NNZ4_OFFSETS.get_unchecked(nz_mask);
+            let base16 = base as u16;
+            *nnz_buf.get_unchecked_mut(nnz_len) = base16 + offs[0];
+            *nnz_buf.get_unchecked_mut(nnz_len + 1) = base16 + offs[1];
+            *nnz_buf.get_unchecked_mut(nnz_len + 2) = base16 + offs[2];
+            *nnz_buf.get_unchecked_mut(nnz_len + 3) = base16 + offs[3];
+            nnz_len += (nz_mask as u32).count_ones() as usize;
+            base += 4;
+        }
+        while base < chunks {
+            if core::ptr::read_unaligned(xp_u32.add(base)) != 0 {
+                *nnz_buf.get_unchecked_mut(nnz_len) = base as u16;
+                nnz_len += 1;
             }
+            base += 1;
+        }
+
+        let mut s00 = i32x4_splat(0);
+        let mut s01 = i32x4_splat(0);
+        let mut s10 = i32x4_splat(0);
+        let mut s11 = i32x4_splat(0);
+        let mut s20 = i32x4_splat(0);
+        let mut s21 = i32x4_splat(0);
+        let mut s30 = i32x4_splat(0);
+        let mut s31 = i32x4_splat(0);
+        for k in 0..nnz_len {
+            let c = *nnz_buf.get_unchecked(k) as usize;
+            let x4 = core::ptr::read_unaligned(xp_u32.add(c));
             let xv8 = u32x4_splat(x4);
             let xv16 = i16x8_extend_low_u8x16(xv8);
             let col = wp_l1.add(c * 64);
 
             let w0 = v128_load(col as *const v128);
-            let d00 = i32x4_dot_i16x8(xv16, i16x8_extend_low_i8x16(w0));
-            let d01 = i32x4_dot_i16x8(xv16, i16x8_extend_high_i8x16(w0));
-            a0 = i32x4_add(
-                a0,
-                i32x4_add(
-                    i32x4_shuffle::<0, 2, 4, 6>(d00, d01),
-                    i32x4_shuffle::<1, 3, 5, 7>(d00, d01),
-                ),
-            );
+            s00 = i32x4_add(s00, i32x4_dot_i16x8(xv16, i16x8_extend_low_i8x16(w0)));
+            s01 = i32x4_add(s01, i32x4_dot_i16x8(xv16, i16x8_extend_high_i8x16(w0)));
 
             let w1 = v128_load(col.add(16) as *const v128);
-            let d10 = i32x4_dot_i16x8(xv16, i16x8_extend_low_i8x16(w1));
-            let d11 = i32x4_dot_i16x8(xv16, i16x8_extend_high_i8x16(w1));
-            a1 = i32x4_add(
-                a1,
-                i32x4_add(
-                    i32x4_shuffle::<0, 2, 4, 6>(d10, d11),
-                    i32x4_shuffle::<1, 3, 5, 7>(d10, d11),
-                ),
-            );
+            s10 = i32x4_add(s10, i32x4_dot_i16x8(xv16, i16x8_extend_low_i8x16(w1)));
+            s11 = i32x4_add(s11, i32x4_dot_i16x8(xv16, i16x8_extend_high_i8x16(w1)));
 
             let w2 = v128_load(col.add(32) as *const v128);
-            let d20 = i32x4_dot_i16x8(xv16, i16x8_extend_low_i8x16(w2));
-            let d21 = i32x4_dot_i16x8(xv16, i16x8_extend_high_i8x16(w2));
-            a2 = i32x4_add(
-                a2,
-                i32x4_add(
-                    i32x4_shuffle::<0, 2, 4, 6>(d20, d21),
-                    i32x4_shuffle::<1, 3, 5, 7>(d20, d21),
-                ),
-            );
+            s20 = i32x4_add(s20, i32x4_dot_i16x8(xv16, i16x8_extend_low_i8x16(w2)));
+            s21 = i32x4_add(s21, i32x4_dot_i16x8(xv16, i16x8_extend_high_i8x16(w2)));
 
             let w3 = v128_load(col.add(48) as *const v128);
-            let d30 = i32x4_dot_i16x8(xv16, i16x8_extend_low_i8x16(w3));
-            let d31 = i32x4_dot_i16x8(xv16, i16x8_extend_high_i8x16(w3));
-            a3 = i32x4_add(
-                a3,
-                i32x4_add(
-                    i32x4_shuffle::<0, 2, 4, 6>(d30, d31),
-                    i32x4_shuffle::<1, 3, 5, 7>(d30, d31),
-                ),
-            );
+            s30 = i32x4_add(s30, i32x4_dot_i16x8(xv16, i16x8_extend_low_i8x16(w3)));
+            s31 = i32x4_add(s31, i32x4_dot_i16x8(xv16, i16x8_extend_high_i8x16(w3)));
         }
+
+        let a0 = i32x4_add(
+            v128_load(l1_raw.as_ptr() as *const v128),
+            i32x4_add(
+                i32x4_shuffle::<0, 2, 4, 6>(s00, s01),
+                i32x4_shuffle::<1, 3, 5, 7>(s00, s01),
+            ),
+        );
+        let a1 = i32x4_add(
+            v128_load(l1_raw.as_ptr().add(4) as *const v128),
+            i32x4_add(
+                i32x4_shuffle::<0, 2, 4, 6>(s10, s11),
+                i32x4_shuffle::<1, 3, 5, 7>(s10, s11),
+            ),
+        );
+        let a2 = i32x4_add(
+            v128_load(l1_raw.as_ptr().add(8) as *const v128),
+            i32x4_add(
+                i32x4_shuffle::<0, 2, 4, 6>(s20, s21),
+                i32x4_shuffle::<1, 3, 5, 7>(s20, s21),
+            ),
+        );
+        let a3 = i32x4_add(
+            v128_load(l1_raw.as_ptr().add(12) as *const v128),
+            i32x4_add(
+                i32x4_shuffle::<0, 2, 4, 6>(s30, s31),
+                i32x4_shuffle::<1, 3, 5, 7>(s30, s31),
+            ),
+        );
         v128_store(l1_raw.as_mut_ptr() as *mut v128, a0);
         v128_store(l1_raw.as_mut_ptr().add(4) as *mut v128, a1);
         v128_store(l1_raw.as_mut_ptr().add(8) as *mut v128, a2);

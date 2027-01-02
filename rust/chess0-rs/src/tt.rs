@@ -461,6 +461,24 @@ impl TranspositionTable {
         }
 
         if same_key && bound != BOUND_EXACT && old.age() == cur_age && depth < old.depth - 3 {
+            if mv != Move::NULL && old.mv == 0 {
+                let (kept_eval, kept_has_eval) = if has_eval {
+                    (static_eval, true)
+                } else if old.has_eval() {
+                    (old.static_eval, true)
+                } else {
+                    (0, false)
+                };
+                let kept_pv = tt_pv || old.is_pv();
+                let gen_bound = (cur_age << AGE_SHIFT)
+                    | (if kept_pv { TT_PV_BIT } else { 0 })
+                    | (if kept_has_eval { HAS_EVAL_BIT } else { 0 })
+                    | (old.bound() & BOUND_MASK);
+                let d = pack_data(mv.0, old.score, kept_eval, old.depth, gen_bound);
+                let slot = unsafe { bucket.slots.get_unchecked(replace_idx) };
+                slot.key_xor.store(hash ^ d, Ordering::Relaxed);
+                slot.data.store(d, Ordering::Relaxed);
+            }
             return;
         }
 
